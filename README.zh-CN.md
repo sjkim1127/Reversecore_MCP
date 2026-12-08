@@ -52,6 +52,8 @@ npx skills add sjkim1127/Reversecore_MCP
 
 > 💡 **降低 94.4% 的 LLM 上下文 Token 开销：** 运行 `pipx run reversecore-mcp setup --tiered` 仅暴露 15 个高频核心安全工具 + 8 个领域专家子代理路由器，同时支持按需调用全部 186 个工具。
 
+> 🧬 **相关项目：[Fission](https://github.com/fission-systems/Fission)。** Reversecore MCP 将现有分析引擎（radare2、r2ghidra、YARA、LIEF、Capstone 等）连接到 AI 智能体。同一作者的 Fission 是下一步：一个拥有自有引擎（SLEIGH 编译器、C 反编译器、p-code 模拟器和模糊测试器）的 Rust 二进制分析工具包，其 `verify` 命令会把反编译出的 C 与原始机器码并排运行来检验。每条命令都以带版本的 JSON 契约应答，`fission_cli mcp` 提供自己的 MCP 服务器。可以只用其中之一，也可以两者一起用。
+
 ---
 
 ## 什么是 Reversecore MCP？

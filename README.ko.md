@@ -52,6 +52,8 @@ npx skills add sjkim1127/Reversecore_MCP
 
 > 💡 **LLM 컨텍스트 토큰 비용 94.4% 절감:** `pipx run reversecore-mcp setup --tiered`를 실행하면 일상 핵심 보안 도구 15개 + 8개 도메인 서브 에이전트 라우터를 노출하면서 186개 전체 도구를 온디맨드로 호출할 수 있습니다.
 
+> 🧬 **관련 프로젝트: [Fission](https://github.com/fission-systems/Fission).** Reversecore MCP는 기존 분석 엔진(radare2, r2ghidra, YARA, LIEF, Capstone 등)을 AI 에이전트에 연결합니다. 같은 저자의 Fission은 그다음 단계로, 자체 엔진(SLEIGH 컴파일러, C 디컴파일러, p-code 에뮬레이터, 퍼저)을 갖춘 Rust 바이너리 분석 툴킷입니다. `verify` 명령은 디컴파일된 C를 원래 기계어와 나란히 실행해 확인합니다. 모든 명령이 버전 관리되는 JSON 계약으로 답하고, `fission_cli mcp`로 자체 MCP 서버를 제공합니다. 둘 중 하나만 써도, 함께 써도 됩니다.
+
 ---
 
 ## Reversecore MCP란 무엇인가요?
