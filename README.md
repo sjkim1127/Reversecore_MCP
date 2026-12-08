@@ -52,6 +52,8 @@ npx skills add sjkim1127/Reversecore_MCP
 
 > 💡 **Reduce LLM context token usage by 94.4%:** Run `pipx run reversecore-mcp setup --tiered` to expose 15 core security tools + 8 domain sub-agents while keeping all 186 tools callable on demand.
 
+> 🧬 **Related project: [Fission](https://github.com/fission-systems/Fission).** Reversecore MCP connects existing engines (radare2, r2ghidra, YARA, LIEF, Capstone and more) to AI agents. Fission, by the same author, is the next step: a Rust binary analysis toolkit with its own engine (a SLEIGH compiler, a decompiler to C, a p-code emulator and a fuzzer) and a `verify` command that checks decompiled C by running it next to the original machine code. Every command answers in a versioned JSON contract, and `fission_cli mcp` is its own MCP server. Use either one, or both.
+
 ---
 
 ## Table of Contents
