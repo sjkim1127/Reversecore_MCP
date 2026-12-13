@@ -15,6 +15,7 @@ import hashlib
 import math
 import os
 import re
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -38,15 +39,22 @@ _PROC_MAPS_LINE = re.compile(
 )
 
 
+# A packed sample controls how large its mappings are, so every read is bounded.
+_MAX_SEGMENT_BYTES = 64 * 1024 * 1024
+_MAX_TOTAL_DUMP_BYTES = 512 * 1024 * 1024
+_MAX_SEGMENTS = 256
+_READ_CHUNK = 1024 * 1024
+
+
 def _calculate_entropy(data: bytes) -> float:
     """Calculate Shannon entropy (0.0 to 8.0) of a byte array."""
     if not data:
         return 0.0
     entropy = 0.0
     length = len(data)
-    counts = [0] * 256
-    for b in data:
-        counts[b] += 1
+    # bytes.count runs at memchr speed; a Python loop over every byte would block
+    # the event loop for seconds on a 64 MiB segment.
+    counts = [data.count(bytes((i,))) for i in range(256)]
     for count in counts:
         if count > 0:
             p = count / length
@@ -83,16 +91,48 @@ def _parse_proc_maps(maps_text: str) -> list[dict[str, Any]]:
     return segments
 
 
-def _dump_linux_segment(pid: int, start_addr: int, size: int) -> bytes:
-    """Read a specific memory segment from /proc/<pid>/mem."""
+def _dump_linux_segment(
+    pid: int, start_addr: int, size: int, max_bytes: int = _MAX_SEGMENT_BYTES
+) -> bytes:
+    """Read a memory segment from /proc/<pid>/mem in bounded chunks.
+
+    At most ``max_bytes`` are returned. A read error part-way through (for example a
+    guard page inside the mapping) keeps what was already read instead of discarding
+    the whole segment.
+    """
     mem_path = f"/proc/{pid}/mem"
+    wanted = max(0, min(size, max_bytes))
+    chunks: list[bytes] = []
     try:
-        with open(mem_path, "rb", buffering=0) as f:
+        with open(mem_path, "rb", buffering=_READ_CHUNK) as f:
             f.seek(start_addr)
-            return f.read(size)
+            remaining = wanted
+            while remaining > 0:
+                chunk = f.read(min(_READ_CHUNK, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
     except Exception as exc:
         logger.debug(f"Failed to read {mem_path} at {hex(start_addr)}: {exc}")
-        return b""
+    return b"".join(chunks)
+
+
+def _write_segment(dump_path: Path, raw_bytes: bytes) -> tuple[float, str]:
+    """Write a dump and compute its entropy and SHA-256 (runs in a worker thread)."""
+    dump_path.write_bytes(raw_bytes)
+    return _calculate_entropy(raw_bytes), hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _kill_process_group(pid: int) -> None:
+    """SIGKILL the sample and every child it forked (it leads its own session)."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
 
 
 @log_execution(tool_name="dump_process_memory")
@@ -139,18 +179,28 @@ async def dump_process_memory(
     dump_dir.mkdir(parents=True, exist_ok=True)
     args_list = arguments or []
 
-    # Ensure executable permissions
+    tmp_dir = workspace / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    # Never change the permissions of the analyst's sample: run a private, throw-away
+    # executable copy when the original is not executable.
+    exec_path = validated_path
+    exec_copy: Path | None = None
     if not os.access(validated_path, os.X_OK):
         try:
-            current_mode = validated_path.stat().st_mode
-            validated_path.chmod(current_mode | 0o755)
-        except Exception:
-            pass
+            exec_copy = tmp_dir / f"{validated_path.stem}_{os.getpid()}_{time.time_ns()}"
+            shutil.copyfile(validated_path, exec_copy)
+            exec_copy.chmod(0o700)
+            exec_path = exec_copy
+        except Exception as exc:
+            if exec_copy is not None:
+                exec_copy.unlink(missing_ok=True)
+            return failure("SPAWN_FAILED", f"Failed to prepare executable copy: {exc}")
 
     safe_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin"),
         "LANG": "C.UTF-8",
-        "TMPDIR": str(workspace / "tmp"),
+        "TMPDIR": str(tmp_dir),
     }
 
     # Initialize live packet capture if requested
@@ -167,14 +217,17 @@ async def dump_process_memory(
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            str(validated_path),
+            str(exec_path),
             *args_list,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=str(workspace),
             env=safe_env,
+            start_new_session=True,
         )
     except Exception as exc:
+        if exec_copy is not None:
+            exec_copy.unlink(missing_ok=True)
         if pcap_recorder:
             pcap_recorder.stop()
         return failure("SPAWN_FAILED", f"Failed to spawn target process: {exc}")
@@ -206,8 +259,11 @@ async def dump_process_memory(
                 logger.debug(f"Failed to read /proc/{pid}/maps: {exc}")
                 all_segments = []
 
+            total_dumped = 0
             # Filter target segments
             for seg in all_segments:
+                if len(dumped_files) >= _MAX_SEGMENTS or total_dumped >= _MAX_TOTAL_DUMP_BYTES:
+                    break
                 perms = seg["permissions"]
                 include = False
                 if perm_filter == "rwx":
@@ -231,15 +287,16 @@ async def dump_process_memory(
                     )
 
                     # Read bytes from /proc/<pid>/mem
-                    raw_bytes = _dump_linux_segment(pid, seg["start_addr"], seg["size_bytes"])
+                    budget = min(_MAX_SEGMENT_BYTES, _MAX_TOTAL_DUMP_BYTES - total_dumped)
+                    raw_bytes = await asyncio.to_thread(
+                        _dump_linux_segment, pid, seg["start_addr"], seg["size_bytes"], budget
+                    )
                     if raw_bytes:
+                        total_dumped += len(raw_bytes)
                         base_tag = output_name or f"{validated_path.stem}_dump"
                         dump_filename = f"{base_tag}_{seg['start']}_{perms.replace('-', '')}.bin"
                         dump_path = dump_dir / dump_filename
-                        dump_path.write_bytes(raw_bytes)
-
-                        entropy = _calculate_entropy(raw_bytes)
-                        sha = hashlib.sha256(raw_bytes).hexdigest()
+                        entropy, sha = await asyncio.to_thread(_write_segment, dump_path, raw_bytes)
 
                         dumped_files.append(
                             {
@@ -260,14 +317,12 @@ async def dump_process_memory(
             logger.debug(
                 f"Direct memory mapping yielded 0 segments for pid {pid}. Creating fallback image dump."
             )
-            raw_data = validated_path.read_bytes()
+            with validated_path.open("rb") as handle:
+                raw_data = handle.read(_MAX_SEGMENT_BYTES)
             base_tag = output_name or f"{validated_path.stem}_dump"
             dump_filename = f"{base_tag}_snapshot.bin"
             dump_path = dump_dir / dump_filename
-            dump_path.write_bytes(raw_data)
-
-            entropy = _calculate_entropy(raw_data)
-            sha = hashlib.sha256(raw_data).hexdigest()
+            entropy, sha = await asyncio.to_thread(_write_segment, dump_path, raw_data)
 
             dumped_files.append(
                 {
@@ -286,14 +341,13 @@ async def dump_process_memory(
     finally:
         # Cleanly terminate and collect process
         if proc:
+            _kill_process_group(pid)
             try:
-                os.kill(pid, signal.SIGKILL)
+                await asyncio.wait_for(proc.wait(), timeout=5)
             except Exception:
                 pass
-            try:
-                await proc.wait()
-            except Exception:
-                pass
+        if exec_copy is not None:
+            exec_copy.unlink(missing_ok=True)
         if pcap_recorder:
             pcap_summary = pcap_recorder.stop()
 
