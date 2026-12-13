@@ -902,8 +902,12 @@ class TestHelperMethods:
         assert result["templates"][0]["description"] == "test template"
 
     @pytest.mark.asyncio
-    async def test_extract_sample_info(self, tmp_path):
+    async def test_extract_sample_info(self, tmp_path, monkeypatch):
         """Should extract metadata from sample."""
+        monkeypatch.setattr(
+            "reversecore_mcp.tools.report.report_tools.validate_file_path",
+            lambda path, read_only=False: Path(path),
+        )
         sample = tmp_path / "sample.bin"
         sample.write_bytes(b"\x7fELF test data")
         rt = ReportTools(template_dir=tmp_path, output_dir=tmp_path)

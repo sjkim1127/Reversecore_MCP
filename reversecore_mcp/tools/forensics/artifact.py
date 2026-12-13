@@ -458,7 +458,7 @@ async def artifact_generate_yara(
             "The yara-python package is required to validate generated rules",
         )
     try:
-        yara.compile(source=yara_rule)
+        yara.compile(source=yara_rule, includes=False)
     except yara.Error as exc:
         logger.warning("Generated YARA rule failed compilation: %s", exc)
         return failure("YARA_COMPILE_ERROR", f"Generated YARA rule is invalid: {exc}")

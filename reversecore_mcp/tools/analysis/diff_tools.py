@@ -27,7 +27,7 @@ from reversecore_mcp.core.r2_helpers import (
 )
 from reversecore_mcp.core.result import PaginationMeta, ToolResult, ToolSuccess, failure, success
 from reversecore_mcp.core.security import validate_file_path
-from reversecore_mcp.core.validators import validate_tool_parameters
+from reversecore_mcp.core.validators import validate_r2_path, validate_tool_parameters
 
 # Load default timeout from configuration
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
@@ -516,6 +516,7 @@ async def match_libraries(
     # Validate optional signature database path
     if signature_db:
         validated_sig_path = validate_file_path(signature_db)
+        validate_r2_path(str(validated_sig_path), "signature_db")
 
     # Validate tool parameters
     validate_tool_parameters(

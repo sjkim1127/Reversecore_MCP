@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from reversecore_mcp.core import security
 from reversecore_mcp.core.case_state import CaseStateManager
 from reversecore_mcp.core.memory import MemoryStore
 from reversecore_mcp.tools.common.case_tools import (
@@ -26,6 +27,16 @@ def setup_test_manager(tmp_path: Path, monkeypatch):
 
     monkeypatch.setattr(cs_mod, "_case_state_manager", manager)
     return manager
+
+
+@pytest.fixture(autouse=True)
+def _tmp_path_workspace(tmp_path, monkeypatch):
+    """Treat tmp_path as the workspace so sample files pass path validation."""
+    monkeypatch.setattr(
+        security,
+        "_WORKSPACE_CONFIG",
+        security.WorkspaceConfig(workspace=tmp_path.resolve(), read_only_dirs=()),
+    )
 
 
 @pytest.fixture

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from reversecore_mcp.core import security
 from reversecore_mcp.core.case_state import (
     AnalysisPhase,
     CaseState,
@@ -27,6 +28,16 @@ def memory_store(tmp_path: Path):
     db_file = tmp_path / "test_memory.db"
     store = MemoryStore(db_path=db_file)
     return store
+
+
+@pytest.fixture(autouse=True)
+def _tmp_path_workspace(tmp_path, monkeypatch):
+    """Treat tmp_path as the workspace so sample files pass path validation."""
+    monkeypatch.setattr(
+        security,
+        "_WORKSPACE_CONFIG",
+        security.WorkspaceConfig(workspace=tmp_path.resolve(), read_only_dirs=()),
+    )
 
 
 @pytest.fixture

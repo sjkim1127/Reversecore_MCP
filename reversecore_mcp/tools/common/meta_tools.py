@@ -28,6 +28,7 @@ from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import execute_r2_command
 from reversecore_mcp.core.result import ToolResult, success
 from reversecore_mcp.core.security import validate_file_path
+from reversecore_mcp.core.validators import validate_address_format
 
 logger = get_logger(__name__)
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
@@ -767,6 +768,9 @@ async def investigate_vulnerability(
                 "raw_snippet": log_str[:300],
             }
 
+    if target and target.strip():
+        validate_address_format(target.strip(), "target")
+
     # 3. Dangerous API Detection via radare2
     dangerous_calls_found: list[dict[str, Any]] = []
     target_function_details: dict[str, Any] | None = None
@@ -805,7 +809,7 @@ async def investigate_vulnerability(
             target_clean = target.strip()
             pdf_out, _ = await execute_r2_command(
                 validated_path,
-                [f"pdf @{target_clean}"],
+                [f"pdf @ {target_clean}"],
                 analysis_level="aa",
                 base_timeout=min(timeout, 15),
             )

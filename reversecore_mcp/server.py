@@ -532,8 +532,6 @@ def main():
         allowed_origins_env = os.getenv("ALLOWED_ORIGINS")
         if allowed_origins_env:
             allowed_origins = allowed_origins_env.split(",")
-        elif not api_key:
-            allowed_origins = ["*"]
 
         allow_creds = "*" not in allowed_origins
 

@@ -318,6 +318,52 @@ async def memory_list_symbols(dump_path: str) -> ToolResult:
     )
 
 
+# SECURITY: extra_args is an allowlist. Other Volatility3 options can load code
+# (--plugin-dirs), write files (-l, -o, --dump) or fetch URLs (-u).
+_EXTRA_ARG_FLAGS = frozenset({"--physical", "--ignore-case", "--recurse"})
+_EXTRA_ARG_INT_OPTIONS = frozenset({"--pid", "--offset"})
+_EXTRA_ARG_STR_OPTIONS = frozenset({"--name", "--key"})
+_INT_VALUE_PATTERN = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)\Z")
+
+
+def _parse_extra_args(extra_args: str) -> list[str]:
+    """Validate caller-supplied plugin arguments against the allowlist.
+
+    Args:
+        extra_args: Space-separated plugin arguments.
+
+    Returns:
+        The validated argument list.
+
+    Raises:
+        ValueError: If an option or value is not allowed.
+    """
+    tokens = extra_args.split()
+    option: str | None = None
+    value_count = 0
+    for token in tokens:
+        if token.startswith("-"):
+            if option and value_count == 0:
+                raise ValueError(f"extra_args option '{option}' requires a value")
+            if token in _EXTRA_ARG_FLAGS:
+                option = None
+            elif token in _EXTRA_ARG_INT_OPTIONS or token in _EXTRA_ARG_STR_OPTIONS:
+                option, value_count = token, 0
+            else:
+                allowed = sorted(_EXTRA_ARG_FLAGS | _EXTRA_ARG_INT_OPTIONS | _EXTRA_ARG_STR_OPTIONS)
+                raise ValueError(f"extra_args option '{token}' is not allowed. Allowed: {allowed}")
+            continue
+        # Only --pid accepts several values
+        if option is None or (value_count and option != "--pid"):
+            raise ValueError(f"Unexpected value in extra_args: '{token}'")
+        if option in _EXTRA_ARG_INT_OPTIONS and not _INT_VALUE_PATTERN.match(token):
+            raise ValueError(f"extra_args option '{option}' requires an integer")
+        value_count += 1
+    if option and value_count == 0:
+        raise ValueError(f"extra_args option '{option}' requires a value")
+    return tokens
+
+
 @log_execution(tool_name="memory_analyze")
 @track_metrics("memory_analyze")
 @handle_tool_errors
@@ -369,6 +415,11 @@ async def memory_analyze(
             "Pass plugin='help' to list all supported plugins.",
         )
 
+    try:
+        plugin_args = _parse_extra_args(extra_args) if extra_args else []
+    except ValueError as exc:
+        return failure("INVALID_ARGUMENT", str(exc))
+
     if not _bypass_queue:
         try:
             from reversecore_mcp.core.task_queue import run_task_or_fallback
@@ -391,8 +442,7 @@ async def memory_analyze(
     if symbol_path:
         validated_sym = validate_file_path(symbol_path, read_only=True)
         args.extend(["--symbol-dirs", str(validated_sym.parent)])
-    if extra_args:
-        args.extend(extra_args.split())
+    args.extend(plugin_args)
 
     try:
         data = await _run_vol3_async(str(validated), plugin, args or None)

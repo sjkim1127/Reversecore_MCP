@@ -48,7 +48,10 @@ class CommandSpec:
         return self.regex.match(cmd.strip()) is not None
 
 
-_ADDR = r"[a-zA-Z0-9_:.<>~*&\[\]()\-,@\+]+"
+_ADDR = r"[a-zA-Z0-9_:.+\-\[\]]+"
+# radare2 internal grep suffix (e.g. "~main", "~{}"). Redirection, chaining and
+# other command-line metacharacters are deliberately excluded.
+_FILTER = r"(\s*~[a-zA-Z0-9_.:,+^$?!{}\[\]\- ]+)?"
 
 
 # Radare2 command specifications with strict regex patterns
@@ -57,31 +60,31 @@ R2_COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec(
         name="pdf",
         type="read",
-        regex=re.compile(rf"^pdf(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^pdf(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print disassembly function",
     ),
     CommandSpec(
         name="pd",
         type="read",
-        regex=re.compile(rf"^pd(\s+\d+)?(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^pd(\s+\d+)?(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print disassembly",
     ),
     CommandSpec(
         name="pdfj",
         type="read",
-        regex=re.compile(rf"^pdfj(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^pdfj(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print disassembly function (JSON)",
     ),
     CommandSpec(
         name="pdj",
         type="read",
-        regex=re.compile(rf"^pdj(\s+\d+)?(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^pdj(\s+\d+)?(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print disassembly (JSON)",
     ),
     CommandSpec(
         name="pdc",
         type="read",
-        regex=re.compile(rf"^pdc(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^pdc(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print C-like pseudo code",
     ),
     # Analysis commands
@@ -100,13 +103,13 @@ R2_COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec(
         name="afl",
         type="read",
-        regex=re.compile(r"^afl[j]?(\s*~.+)?$"),
+        regex=re.compile(rf"^afl[j]?{_FILTER}$"),
         description="Analyze functions list",
     ),
     CommandSpec(
         name="aflj",
         type="read",
-        regex=re.compile(r"^aflj(\s*~.+)?$"),
+        regex=re.compile(rf"^aflj{_FILTER}$"),
         description="Analyze functions list (JSON)",
     ),
     CommandSpec(
@@ -118,13 +121,13 @@ R2_COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec(
         name="afi",
         type="read",
-        regex=re.compile(rf"^afi(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^afi(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Analyze function info",
     ),
     CommandSpec(
         name="afv",
         type="read",
-        regex=re.compile(rf"^afv[j]?(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^afv[j]?(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Analyze function variables",
     ),
     # Graph commands
@@ -175,94 +178,94 @@ R2_COMMAND_SPECS: list[CommandSpec] = [
     CommandSpec(
         name="i",
         type="read",
-        regex=re.compile(r"^i[IiSszeEhj]?(\s*~.+)?$"),
+        regex=re.compile(rf"^i[IiSszeEhj]?{_FILTER}$"),
         description="File information",
     ),
     CommandSpec(
         name="iI",
         type="read",
-        regex=re.compile(r"^iI(\s*~.+)?$"),
+        regex=re.compile(rf"^iI{_FILTER}$"),
         description="Binary info",
     ),
     CommandSpec(
         name="ii",
         type="read",
-        regex=re.compile(r"^ii[j]?(\s*~.+)?$"),
+        regex=re.compile(rf"^ii[j]?{_FILTER}$"),
         description="Imports",
     ),
     CommandSpec(
         name="iS",
         type="read",
-        regex=re.compile(r"^iS[j]?(\s*~.+)?$"),
+        regex=re.compile(rf"^iS[j]?{_FILTER}$"),
         description="Sections",
     ),
     CommandSpec(
         name="iz",
         type="read",
-        regex=re.compile(r"^iz[j]?(\s*~.+)?$"),
+        regex=re.compile(rf"^iz[j]?{_FILTER}$"),
         description="Strings in data sections",
     ),
     CommandSpec(
         name="izz",
         type="read",
-        regex=re.compile(r"^izz[j]?(\s*~.+)?$"),
+        regex=re.compile(rf"^izz[j]?{_FILTER}$"),
         description="All strings",
     ),
     CommandSpec(
         name="ie",
         type="read",
-        regex=re.compile(r"^ie[j]?(\s*~.+)?$"),
+        regex=re.compile(rf"^ie[j]?{_FILTER}$"),
         description="Entry points",
     ),
     CommandSpec(
         name="iE",
         type="read",
-        regex=re.compile(r"^iE[j]?(\s*~.+)?$"),
+        regex=re.compile(rf"^iE[j]?{_FILTER}$"),
         description="Exports",
     ),
     # Hexdump commands
     CommandSpec(
         name="px",
         type="read",
-        regex=re.compile(rf"^px[wqd]?(\s+\d+)?(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^px[wqd]?(\s+\d+)?(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print hexdump",
     ),
     CommandSpec(
         name="pxw",
         type="read",
-        regex=re.compile(rf"^pxw(\s+\d+)?(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^pxw(\s+\d+)?(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print hexdump (words)",
     ),
     CommandSpec(
         name="pxq",
         type="read",
-        regex=re.compile(rf"^pxq(\s+\d+)?(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^pxq(\s+\d+)?(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print hexdump (qwords)",
     ),
     CommandSpec(
         name="p8",
         type="read",
-        regex=re.compile(rf"^p8(\s+\d+)?(\s+@\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^p8(\s+\d+)?(\s+@\s+{_ADDR})?{_FILTER}$"),
         description="Print raw bytes in hexadecimal",
     ),
     # Seek commands (read-only navigation)
     CommandSpec(
         name="s",
         type="read",
-        regex=re.compile(rf"^s(\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^s(\s+{_ADDR})?{_FILTER}$"),
         description="Seek to address",
     ),
     # Flag commands (read-only)
     CommandSpec(
         name="f",
         type="read",
-        regex=re.compile(rf"^f[sj]?(\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^f[sj]?(\s+{_ADDR})?{_FILTER}$"),
         description="Flags",
     ),
     CommandSpec(
         name="fs",
         type="read",
-        regex=re.compile(rf"^fs(\s+{_ADDR})?(\s*~.+)?$"),
+        regex=re.compile(rf"^fs(\s+{_ADDR})?{_FILTER}$"),
         description="Flag spaces",
     ),
     # Config / eval commands
@@ -277,16 +280,17 @@ R2_COMMAND_SPECS: list[CommandSpec] = [
 
 # Dangerous patterns that should always be blocked
 DANGEROUS_PATTERNS = [
+    re.compile(r"[\x00-\x1f\x7f]"),  # Newlines and other control chars separate commands
     re.compile(r";"),  # SECURITY: Block ALL semicolons (prevents `pdf ~;!id` bypass)
-    re.compile(r"\|(?!})"),  # Pipe to another command (but allow JSON `|` in output)
-    re.compile(r"`.*`"),  # Backticks (command substitution)
-    re.compile(r"\$\(.*\)"),  # Command substitution
-    re.compile(r"&&"),  # Logical AND (command chaining)
-    re.compile(r"\|\|"),  # Logical OR (command chaining)
+    re.compile(r"\|"),  # Pipe to a shell command
+    re.compile(r"&"),  # Background tasks and command chaining
+    re.compile(r"[<>]"),  # File input/output redirection
+    re.compile(r"`"),  # Backticks (command substitution)
+    re.compile(r"\$\("),  # Command substitution
+    re.compile(r"@@"),  # Iterators can run arbitrary commands
     re.compile(r"^w[oxa]?\s"),  # Write commands
     re.compile(r"^!"),  # System commands
     re.compile(r"^#!"),  # Scripts
-    re.compile(r"~.*;"),  # Tilde filter followed by semicolon (extra protection)
 ]
 
 

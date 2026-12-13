@@ -17,6 +17,7 @@ from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout, parse_json_output
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
+from reversecore_mcp.core.validators import validate_address_format
 
 logger = get_logger(__name__)
 
@@ -113,6 +114,8 @@ async def deobfuscate_strings_impl(
         ToolResult containing recovered stack strings and emulated loop strings.
     """
     safe_path = validate_file_path(file_path)
+    if function_address:
+        validate_address_format(function_address, "function_address")
     if not safe_path.exists() or not safe_path.is_file():
         return failure("INVALID_PATH", f"Target file does not exist: {file_path}")
 

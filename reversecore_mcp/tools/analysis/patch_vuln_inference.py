@@ -32,6 +32,7 @@ from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_co
 from reversecore_mcp.core.r2_helpers import parse_json_output as _parse_json_output
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
+from reversecore_mcp.core.validators import validate_address_format
 from reversecore_mcp.tools.common.patch_explainer import explain_patch
 
 logger = get_logger(__name__)
@@ -377,6 +378,8 @@ async def _get_function_metadata(
         Dict with 'size', 'nbbs' (block count), 'address'.
     """
     try:
+        # Function names come from the analyzed binaries, so treat them as untrusted
+        validate_address_format(func_name, "func_name")
         output, _ = await _execute_r2_command(
             Path(binary_path),
             [f"s {func_name}", "afij"],

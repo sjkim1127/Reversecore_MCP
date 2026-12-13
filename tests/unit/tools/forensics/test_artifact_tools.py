@@ -304,7 +304,7 @@ async def test_artifact_generate_yara_compile_error_does_not_save(
     """A compile failure is returned before any rule file is created."""
     output = workspace_dir / "rules" / "invalid.yar"
 
-    def reject_rule(*, source):
+    def reject_rule(*, source, includes):
         raise yara.SyntaxError("forced compile failure")
 
     monkeypatch.setattr(yara, "compile", reject_rule)

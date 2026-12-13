@@ -9,8 +9,10 @@ from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.exceptions import ValidationError
 
 # Pre-compile address validation pattern for performance
-# Allow alphanumeric, dots, underscores, and C++ symbol chars (:, <, >, ~, *, &, [, ], (, ), -, ,, @)
-_ADDRESS_PATTERN = re.compile(r"^[a-zA-Z0-9_:.<>~*&\[\]()\-,@]+$")
+# SECURITY: addresses are interpolated into radare2 command lines, so no r2
+# metacharacter (; | & > < ` ~ @ $ ( ) * ! # quotes, whitespace) may be allowed.
+# radare2 already replaces such characters with "_" in flag and symbol names.
+_ADDRESS_PATTERN = re.compile(r"^[a-zA-Z0-9_:.+\-\[\]]+\Z")
 
 # OPTIMIZATION: Pre-compile pattern for hex prefix removal
 _HEX_PREFIX_PATTERN = re.compile(r"^0[xX]")
@@ -21,7 +23,7 @@ def validate_address_format(address: str, param_name: str = "address") -> None:
     Validate address format to prevent shell injection.
 
     Ensures the address contains only safe characters: alphanumeric, dots,
-    underscores, and optional '0x' prefix.
+    underscores, ':', '+', '-', square brackets, and optional '0x' prefix.
 
     Args:
         address: The address string to validate (e.g., 'main', '0x401000', 'sym.decrypt')
@@ -36,7 +38,42 @@ def validate_address_format(address: str, param_name: str = "address") -> None:
     if not _ADDRESS_PATTERN.match(clean_address):
         raise ValidationError(
             f"{param_name} must contain only safe characters (alphanumeric, dots, underscores, "
-            "and C++ symbol characters like :, <, >)"
+            "':', '+', '-', and square brackets)"
+        )
+
+
+# Characters that radare2 would treat as syntax when a path is part of a command
+_R2_UNSAFE_PATH_PATTERN = re.compile(r"[\x00-\x1f\x7f;|&<>`$@~!#\"']")
+_OUTPUT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}\Z")
+
+
+def validate_r2_path(path: str, param_name: str = "path") -> None:
+    """Reject paths that cannot be safely embedded in a radare2 command.
+
+    Args:
+        path: File path to be interpolated into a radare2 command line.
+        param_name: Name of the parameter for error messages.
+
+    Raises:
+        ValidationError: If the path contains radare2 metacharacters.
+    """
+    if _R2_UNSAFE_PATH_PATTERN.search(path):
+        raise ValidationError(f"{param_name} contains characters that are unsafe in radare2")
+
+
+def validate_output_name(name: str, param_name: str = "output_name") -> None:
+    """Require a bare file name (no directories) for a generated output file.
+
+    Args:
+        name: Caller-provided file name or prefix.
+        param_name: Name of the parameter for error messages.
+
+    Raises:
+        ValidationError: If the name is not a plain file name.
+    """
+    if not _OUTPUT_NAME_PATTERN.match(name):
+        raise ValidationError(
+            f"{param_name} must be a plain file name (letters, digits, '_', '.', '-')"
         )
 
 

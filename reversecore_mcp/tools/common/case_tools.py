@@ -19,6 +19,7 @@ from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.exceptions import (
     CaseNotFoundError,
+    ValidationError,
 )
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.next_tool_hints import NextToolHint
@@ -174,12 +175,11 @@ async def get_case_state(
 
         path_obj: Path | None = None
         try:
-            safe_path = validate_file_path(sample_path)
+            safe_path = validate_file_path(sample_path, read_only=True)
             path_obj = Path(safe_path)
-        except Exception:
-            p = Path(sample_path)
-            if p.exists() and p.is_file():
-                path_obj = p
+        except ValidationError:
+            # Missing or outside the allowed directories: never read it
+            pass
 
         if path_obj and path_obj.exists() and path_obj.is_file():
             sha256 = calculate_file_sha256(path_obj)

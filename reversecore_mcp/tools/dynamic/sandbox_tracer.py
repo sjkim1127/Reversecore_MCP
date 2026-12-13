@@ -93,6 +93,7 @@ def _is_bwrap_supported() -> bool:
                 "/dev",
                 "--proc",
                 "/proc",
+                "--unshare-pid",
                 "true",
             ],
             stdout=subprocess.DEVNULL,
@@ -270,6 +271,18 @@ async def trace_execution(
     }
     (workspace / "tmp").mkdir(parents=True, exist_ok=True)
     if env_vars:
+        # These would be honored by the host-side wrapper (bwrap/strace) before the
+        # sandbox exists, or would redirect the tracer's own logs.
+        blocked_env = sorted(
+            str(k)
+            for k in env_vars
+            if str(k).upper().startswith(("LD_", "DYLD_", "GLIBC_TUNABLES", "REVERSECORE_"))
+        )
+        if blocked_env:
+            return failure(
+                "VALIDATION_ERROR",
+                f"Environment variables are not allowed: {', '.join(blocked_env)}",
+            )
         for k, v in env_vars.items():
             if isinstance(k, str) and isinstance(v, str):
                 safe_env[k] = v
@@ -277,6 +290,11 @@ async def trace_execution(
     # Check for Bubblewrap (bwrap) isolation
     has_bwrap = _is_bwrap_supported()
     backend = isolation_backend.strip().lower()
+    if backend not in ("auto", "bwrap", "host"):
+        return failure(
+            "VALIDATION_ERROR",
+            f"Unknown isolation_backend '{isolation_backend}'. Use 'auto', 'bwrap' or 'host'.",
+        )
     if backend == "bwrap" and not has_bwrap:
         return failure(
             "DEPENDENCY_MISSING",
@@ -291,13 +309,14 @@ async def trace_execution(
     blocked_syscalls: list[str] = []
     injected_syscalls: list[str] = []
     if seccomp_profile:
+        seccomp_profile = seccomp_profile.strip().lower()
         blocked_syscalls = get_profile_blocked_syscalls(seccomp_profile)
 
     cmd: list[str] = []
     if has_strace:
         strace_log_file = workspace / "tmp" / f"strace_{os.getpid()}_{int(time.time() * 1000)}.log"
         strace_cmd = [
-            "strace",
+            shutil.which("strace") or "strace",
             "-f",  # Follow child processes
             "-s",
             "128",  # String length
@@ -319,7 +338,8 @@ async def trace_execution(
     # Prepend bwrap sandbox if enabled
     if use_bwrap:
         bwrap_prefix = [
-            "bwrap",
+            shutil.which("bwrap") or "bwrap",
+            "--unshare-pid",
             "--ro-bind",
             "/",
             "/",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -325,7 +326,9 @@ async def test_trace_execution_never_reruns_sample_on_host(
     res = await trace_execution(str(mock_exec_binary), seccomp_profile="no_network", timeout=3)
 
     assert len(calls) == 1
-    assert calls[0][0] == "bwrap"
+    # The wrapper is resolved on the server PATH, so it may be an absolute path
+    assert Path(calls[0][0]).name == "bwrap"
+    assert "--unshare-pid" in calls[0]
     assert "--unshare-net" in calls[0]
     # tmpfs must be mounted before the workspace bind or it hides a workspace under /tmp
     assert calls[0].index("--tmpfs") < calls[0].index("--bind")

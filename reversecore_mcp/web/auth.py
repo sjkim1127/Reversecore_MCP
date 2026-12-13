@@ -39,7 +39,7 @@ class APIKeyAuthMiddleware:
             if auth_val.lower().startswith("bearer "):
                 req_key = auth_val[7:]
 
-        if not req_key or not secrets.compare_digest(req_key, self.api_key):
+        if not req_key or not secrets.compare_digest(req_key.encode(), self.api_key.encode()):
             # Send 403 response directly at ASGI level
             await send(
                 {

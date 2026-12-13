@@ -16,6 +16,14 @@ def _success_result(val):
 
 
 class TestResultCache:
+    @pytest.fixture(autouse=True)
+    def _allow_fake_paths(self, monkeypatch):
+        """These tests use placeholder paths; path validation is covered elsewhere."""
+        monkeypatch.setattr(
+            "reversecore_mcp.core.security.validate_file_path",
+            lambda path, read_only=False: path,
+        )
+
     @pytest.mark.asyncio
     @patch("reversecore_mcp.core.result_cache.set_cached_result")
     @patch("reversecore_mcp.core.result_cache.get_cached_result")

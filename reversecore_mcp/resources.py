@@ -12,6 +12,7 @@ from reversecore_mcp.core import json_utils as json  # Use optimized JSON (3-5x 
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.metrics import track_metrics
+from reversecore_mcp.core.validators import validate_address_format
 
 # Import tools at module level for better performance
 # These imports are used by resource functions below
@@ -821,6 +822,7 @@ def register_resources(mcp: FastMCP):
     async def get_disassembly(filename: str, address: str) -> str:
         """Get disassembly for a specific function"""
         try:
+            validate_address_format(address)
             result = await r2_analysis.run_radare2(
                 _get_workspace_path(filename), f"pdf @ {address}"
             )

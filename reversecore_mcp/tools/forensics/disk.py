@@ -8,6 +8,7 @@ compilation issues. All tools gracefully degrade if Sleuth Kit is absent.
 import asyncio
 import hashlib
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -29,6 +30,11 @@ from reversecore_mcp.core.security import get_workspace_config, validate_file_pa
 logger = get_logger(__name__)
 _MAX_RETURNED_ENTRIES = 10_000
 _MAX_OUTPUT_LINE_BYTES = 65_536
+
+
+# Metadata address: "5", "5-128" or "5-128-1". Anything else would be read by
+# Sleuth Kit as another image segment or as an option.
+_INODE_PATTERN = re.compile(r"^[0-9]+(?:-[0-9]+){0,2}\Z")
 
 
 # Sleuth Kit CLI binary names
@@ -170,6 +176,12 @@ async def disk_list_files(
             hint="Install with: apt-get install sleuthkit",
         )
 
+    if directory != "/" and not _INODE_PATTERN.match(directory):
+        return failure(
+            "INVALID_ARGUMENT",
+            "directory must be '/' or an inode number from a previous listing",
+        )
+
     cmd = ["fls"]
     if include_deleted:
         cmd.append("-a")  # show all (including deleted)
@@ -180,7 +192,7 @@ async def disk_list_files(
 
     cmd.append(str(validated))
     if directory != "/":
-        # fls takes inode number for subdirs — skip if path provided
+        # fls takes an inode number for subdirectories
         cmd.append(directory)
 
     files: list[dict[str, Any]] = []
@@ -276,6 +288,8 @@ async def disk_recover_deleted(
         ... )
     """
     validated = validate_file_path(image_path)
+    if not _INODE_PATTERN.match(inode):
+        return failure("INVALID_ARGUMENT", "inode must be a number such as '5' or '5-128-1'")
     out = Path(output_path)
     workspace = get_workspace_config().workspace.resolve()
     resolved_out = (out if out.is_absolute() else (workspace / out)).resolve()

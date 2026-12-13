@@ -500,13 +500,15 @@ async def test_disk_list_files_options(tmp_image, mock_tsk_available):
         "reversecore_mcp.tools.forensics.disk.execute_subprocess_lines_async",
         side_effect=_stream_tsk_output("d/d 42:\tsubdir"),
     ) as mock_run:
-        result = await disk_list_files(tmp_image, offset=2048, recursive=True, directory="/subdir")
+        result = await disk_list_files(
+            tmp_image, offset=2048, recursive=True, directory="128-144-1"
+        )
         # Verify custom args are passed to cmd
         called_args = mock_run.call_args[0][0]
         assert "-o" in called_args
         assert "2048" in called_args
         assert "-r" in called_args
-        assert "/subdir" in called_args
+        assert "128-144-1" in called_args
 
     assert result.status == "success"
 
