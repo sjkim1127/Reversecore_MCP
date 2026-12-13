@@ -61,7 +61,7 @@ _SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.]*$")
 
 # Pattern for safe math expressions (for calculate tool)
 # Allows: hex (0x..), decimal, operators, symbols (sym.xxx), parentheses
-_SAFE_EXPRESSION_PATTERN = re.compile(r"^[a-zA-Z0-9_.\s+\-*/%()[\]]+$")
+_SAFE_EXPRESSION_PATTERN = re.compile(r"^[a-zA-Z0-9_. +\-*/%()[\]]+\Z")
 
 _MAX_RAW_R2_COMMAND_LENGTH = 512
 _MAX_RAW_R2_READ_BYTES = 4096
@@ -217,7 +217,7 @@ def _sanitize_for_r2_cmd(value: str) -> str:
         return ""
 
     # Remove shell metacharacters
-    dangerous_chars = "`$;|&><\n\r\t\\"
+    dangerous_chars = "`$;|&><@\n\r\t\\"
     sanitized = value
     for char in dangerous_chars:
         sanitized = sanitized.replace(char, "")

@@ -7,6 +7,7 @@ import hashlib
 from inspect import iscoroutinefunction
 
 from reversecore_mcp.core import json_utils as json
+from reversecore_mcp.core.exceptions import ValidationError
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import metrics_collector
 from reversecore_mcp.core.result import ToolSuccess
@@ -60,6 +61,15 @@ def cache_tool_result(
             file_path = bound_args.arguments.get("file_path")
             if not file_path:
                 logger.warning(f"Cache bypassed for {tool_name}: no file_path found in arguments")
+                return await func(*args, **kwargs)
+
+            # Never consult the cache for a path outside the allowed directories;
+            # let the tool itself produce the validation error.
+            from reversecore_mcp.core.security import validate_file_path
+
+            try:
+                validate_file_path(str(file_path), read_only=True)
+            except ValidationError:
                 return await func(*args, **kwargs)
 
             # Build cache key from kwargs

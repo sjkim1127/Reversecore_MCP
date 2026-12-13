@@ -454,6 +454,9 @@ async def trace_execution_path(
         ToolResult with a list of execution paths (call chains).
     """
     validated_path = validate_file_path(file_path)
+    from reversecore_mcp.core.validators import validate_address_format
+
+    validate_address_format(target_function, "target_function")
 
     # Calculate dynamic timeout based on file size
     effective_timeout = (

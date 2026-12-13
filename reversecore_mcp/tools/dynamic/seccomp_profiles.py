@@ -9,6 +9,7 @@ Provides sandboxing profiles to contain untrusted binaries and simulate executio
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from reversecore_mcp.core.decorators import log_execution
@@ -18,6 +19,7 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.result import ToolResult, success
 from reversecore_mcp.core.security import get_workspace_config, validate_file_path
+from reversecore_mcp.core.validators import validate_output_name
 
 logger = get_logger(__name__)
 
@@ -107,6 +109,12 @@ PROFILES: dict[str, dict[str, Any]] = {
         "blocked_syscalls": list(dict.fromkeys(DANGEROUS_SYSTEM_SYSCALLS)),
     },
 }
+
+
+def _reject_symlink(path: Path) -> None:
+    """Refuse to write through a symlink, which could point outside the workspace."""
+    if path.is_symlink():
+        raise ValidationError(f"Refusing to overwrite a symlink: {path.name}")
 
 
 def get_profile_blocked_syscalls(
@@ -200,6 +208,9 @@ async def generate_seccomp_profile(
     clean_type = profile_type.strip().lower()
     blocked = get_profile_blocked_syscalls(clean_type, custom_blocked_syscalls)
 
+    if output_filename:
+        validate_output_name(output_filename, "output_filename")
+
     workspace = get_workspace_config().workspace.resolve()
     seccomp_dir = workspace / "seccomp"
     seccomp_dir.mkdir(parents=True, exist_ok=True)
@@ -208,12 +219,14 @@ async def generate_seccomp_profile(
     if fmt == "oci_json":
         fname = output_filename or f"seccomp_{clean_type}.json"
         out_path = seccomp_dir / fname
+        _reject_symlink(out_path)
         oci_doc = build_oci_seccomp_profile(clean_type, blocked)
         out_path.write_text(json.dumps(oci_doc, indent=2), encoding="utf-8")
         docker_cmd = f"docker run --security-opt seccomp={out_path} --rm -it <image>"
     elif fmt == "systemd":
         fname = output_filename or f"seccomp_{clean_type}.conf"
         out_path = seccomp_dir / fname
+        _reject_symlink(out_path)
         conf_text = build_systemd_seccomp_filter(blocked)
         out_path.write_text(conf_text, encoding="utf-8")
         docker_cmd = f"systemd-run -p SystemCallFilter=~{' '.join(blocked[:5])} <binary>"

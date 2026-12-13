@@ -26,6 +26,8 @@ from pathlib import Path
 import aiofiles
 import aiosmtplib
 
+from reversecore_mcp.core.exceptions import ValidationError
+from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.tools.report.email import (
     EmailConfig,
     load_quick_contacts_from_env,
@@ -915,9 +917,8 @@ class ReportTools:
             include_attachment: Whether to attach the report file
         """
         # 리포트 확인 (Prevent path traversal)
-        clean_report_id = Path(report_id).name
-        report_path = self.output_dir / f"{clean_report_id}.md"
-        if not report_path.exists():
+        report_path = resolve_report_path(self.output_dir, report_id)
+        if report_path is None:
             return {"success": False, "error": f"Report not found: {report_id}"}
 
         # 이메일 설정 확인
@@ -1015,10 +1016,13 @@ class ReportTools:
 
     async def _extract_sample_info(self, sample_path: str) -> dict:
         """Extract metadata from sample file"""
-        path = Path(sample_path)
-
-        if not path.exists():
-            return {"filename": path.name, "error": "File not found"}
+        try:
+            path = validate_file_path(sample_path, read_only=True)
+        except ValidationError:
+            return {
+                "filename": Path(sample_path).name,
+                "error": "File not found or outside allowed directories",
+            }
 
         # Stream file read to prevent memory explosion with large files
         md5_hash = hashlib.md5(usedforsecurity=False)

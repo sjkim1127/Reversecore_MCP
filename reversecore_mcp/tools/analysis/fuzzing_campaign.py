@@ -72,7 +72,8 @@ def _validate_afl_extra_args(extra_args: list[str]) -> None:
     forbidden = {"-i", "--input", "-o", "--output", "-f", "--file", "--", "-m"}
     for arg in extra_args:
         option = arg.split("=", 1)[0]
-        if option in forbidden or arg.startswith("-m"):
+        # Short options can carry their value attached, e.g. "-o/tmp/out"
+        if option in forbidden or arg.startswith(("-i", "-o", "-f", "-m")):
             raise ValueError(f"AFL option '{option}' is managed by Reversecore_MCP")
 
 

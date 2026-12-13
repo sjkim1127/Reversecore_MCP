@@ -23,6 +23,7 @@ from reversecore_mcp.core.exceptions import (
     CaseStateError,
     InvalidPhaseTransitionError,
     SampleHashMismatchError,
+    ValidationError,
 )
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.memory import MemoryStore, get_memory_store
@@ -767,14 +768,12 @@ class CaseStateManager:
 
         path_obj: Path | None = None
         try:
-            safe_path = validate_file_path(sample_path)
+            safe_path = validate_file_path(sample_path, read_only=True)
             validated_path = str(safe_path)
             path_obj = Path(safe_path)
-        except Exception:
-            p = Path(sample_path)
-            if p.exists() and p.is_file():
-                path_obj = p
-                validated_path = str(p)
+        except ValidationError:
+            # Missing or outside the allowed directories: never read it
+            pass
 
         if path_obj and path_obj.exists() and path_obj.is_file():
             if not sha256:
@@ -877,12 +876,12 @@ class CaseStateManager:
         if verify_hash and target_file:
             path_obj: Path | None = None
             try:
-                safe_path = validate_file_path(target_file)
+                safe_path = validate_file_path(target_file, read_only=True)
                 path_obj = Path(safe_path)
-            except Exception:
-                p = Path(target_file)
-                if p.exists() and p.is_file():
-                    path_obj = p
+            except ValidationError:
+                # A path the caller named explicitly must not be silently ignored
+                if sample_path and Path(sample_path).exists():
+                    raise
 
             if path_obj and path_obj.exists() and path_obj.is_file():
                 actual_hash = calculate_file_sha256(path_obj)

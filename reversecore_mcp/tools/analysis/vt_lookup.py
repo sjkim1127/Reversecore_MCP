@@ -44,11 +44,13 @@ def _classify_ioc(ioc: str) -> str:
         return "hash"
     if _URL_RE.match(ioc):
         return "url"
-    try:
-        ipaddress.ip_address(ioc)
-        return "ip"
-    except ValueError:
-        pass
+    # IPv6 scope IDs may contain "?" or "#", which would rewrite the request URL
+    if "%" not in ioc:
+        try:
+            ipaddress.ip_address(ioc)
+            return "ip"
+        except ValueError:
+            pass
     # Require valid DNS labels and a non-numeric top-level domain.
     if _DOMAIN_RE.fullmatch(ioc):
         return "domain"

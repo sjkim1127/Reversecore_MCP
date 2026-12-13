@@ -103,7 +103,7 @@ def _verify_csrf_token(session_id: str, token: str) -> bool:
         _csrf_tokens.pop(session_id, None)
         return False
 
-    return secrets.compare_digest(expected, token)
+    return secrets.compare_digest(expected.encode(), token.encode())
 
 
 def _sanitize_for_display(text: Any, max_length: int = 1000) -> str:

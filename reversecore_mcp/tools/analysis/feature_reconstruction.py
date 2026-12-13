@@ -8,7 +8,10 @@ radare2 control-flow analysis and ESIL emulation.
 
 from __future__ import annotations
 
+import ast
+import operator
 import re
+from collections.abc import Callable
 from typing import Any
 
 from reversecore_mcp.core.decorators import log_execution
@@ -204,6 +207,95 @@ def _synthesize_c_code(
     return "\n".join(c_lines)
 
 
+_MAX_EVAL_BITS = 4096
+_EVAL_BINARY_OPS: dict[type[ast.operator], Callable[[int, int], int]] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.BitAnd: operator.and_,
+    ast.BitOr: operator.or_,
+    ast.BitXor: operator.xor,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+}
+_EVAL_UNARY_OPS: dict[type[ast.unaryop], Callable[[int], int]] = {
+    ast.USub: operator.neg,
+    ast.UAdd: operator.pos,
+    ast.Invert: operator.invert,
+}
+
+
+def _eval_int_expr(node: ast.expr, env: dict[str, int]) -> int:
+    """Evaluate an integer-only expression; anything else raises ValueError."""
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        value = node.value
+    elif isinstance(node, ast.Name) and node.id in env:
+        value = env[node.id]
+    elif isinstance(node, ast.UnaryOp) and type(node.op) in _EVAL_UNARY_OPS:
+        value = _EVAL_UNARY_OPS[type(node.op)](_eval_int_expr(node.operand, env))
+    elif isinstance(node, ast.BinOp) and type(node.op) in _EVAL_BINARY_OPS:
+        left = _eval_int_expr(node.left, env)
+        right = _eval_int_expr(node.right, env)
+        if isinstance(node.op, ast.LShift) and right > _MAX_EVAL_BITS:
+            raise ValueError("shift too large")
+        value = _EVAL_BINARY_OPS[type(node.op)](left, right)
+    else:
+        raise ValueError(f"unsupported expression: {type(node).__name__}")
+    if value.bit_length() > _MAX_EVAL_BITS:
+        raise ValueError("integer too large")
+    return value
+
+
+def _build_pure_evaluator(source: str, func_name: str) -> Callable[..., int] | None:
+    """Return an evaluator for a straight-line integer function, without executing code.
+
+    The source is derived from decompiler output of an untrusted binary, so it is
+    interpreted over a small AST subset (assignments, arithmetic, return) instead
+    of being passed to ``exec``.
+
+    Args:
+        source: Synthesized Python source.
+        func_name: Name of the function to evaluate.
+
+    Returns:
+        A callable taking integer arguments, or None if the source cannot be parsed.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    function = next(
+        (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func_name), None
+    )
+    if function is None:
+        return None
+    params = [arg.arg for arg in function.args.args]
+
+    def evaluate(*values: int) -> int:
+        env = dict.fromkeys(params, 0)
+        env.update(zip(params, values, strict=False))
+        for statement in function.body:
+            if isinstance(statement, ast.Return) and statement.value is not None:
+                return _eval_int_expr(statement.value, env)
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name)
+            ):
+                env[statement.targets[0].id] = _eval_int_expr(statement.value, env)
+            elif isinstance(statement, ast.Pass) or (
+                isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+            ):
+                continue
+            else:
+                raise ValueError(f"unsupported statement: {type(statement).__name__}")
+        raise ValueError("function returns no value")
+
+    return evaluate
+
+
 @log_execution(tool_name="reconstruct_feature_code")
 @track_metrics("reconstruct_feature_code")
 @handle_tool_errors
@@ -334,12 +426,7 @@ async def reconstruct_feature_code(
             # Evaluate synthesized Python function if pure computation
             py_callable = None
             if lang == "python" and not called_apis:
-                try:
-                    ns: dict[str, Any] = {"Any": object}
-                    exec(reconstructed, ns)  # nosec B102
-                    py_callable = ns.get(func_name)
-                except Exception:
-                    py_callable = None
+                py_callable = _build_pure_evaluator(reconstructed, func_name)
 
             obligation_ledger: list[dict[str, Any]] = []
             for idx, int_args in enumerate(parsed_vectors):

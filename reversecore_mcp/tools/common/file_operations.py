@@ -374,7 +374,8 @@ async def scan_workspace(
     files_to_scan_set = set()
     for pattern in file_patterns:
         for f in workspace.glob(pattern):
-            if f.is_file():
+            # Skip matches that escape the workspace via ".." or symlinks
+            if f.is_file() and f.resolve().is_relative_to(workspace.resolve()):
                 files_to_scan_set.add(f)
 
     files_to_scan = list(files_to_scan_set)

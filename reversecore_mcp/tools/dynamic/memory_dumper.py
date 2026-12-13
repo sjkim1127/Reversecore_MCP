@@ -26,6 +26,7 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import get_workspace_config, validate_file_path
+from reversecore_mcp.core.validators import validate_output_name
 from reversecore_mcp.tools.dynamic.network_capture import LivePcapRecorder
 
 logger = get_logger(__name__)
@@ -131,6 +132,8 @@ async def dump_process_memory(
         'success'
     """
     validated_path = validate_file_path(file_path)
+    if output_name:
+        validate_output_name(output_name)
     workspace = get_workspace_config().workspace.resolve()
     dump_dir = workspace / "dumps"
     dump_dir.mkdir(parents=True, exist_ok=True)

@@ -124,11 +124,8 @@ class TestDangerousPatterns:
 
     def test_logical_operators(self):
         """Test detection of logical operators for chaining."""
-        and_pattern = next(p for p in DANGEROUS_PATTERNS if "&&" in p.pattern)
-        or_pattern = next(p for p in DANGEROUS_PATTERNS if r"\|\|" in p.pattern)
-
-        assert and_pattern.search("pdf && echo") is not None
-        assert or_pattern.search("pdf || echo") is not None
+        for command in ("pdf && echo", "pdf || echo", "pdf & echo"):
+            assert any(p.search(command) for p in DANGEROUS_PATTERNS), command
 
     def test_write_commands(self):
         """Test detection of write commands."""

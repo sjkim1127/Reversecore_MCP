@@ -138,8 +138,13 @@ def _validate_path(
     # (e.g., "/Users/john/Reversecore_Workspace/sample.exe"), extract just
     # the filename and try to find it in the workspace directory.
     # This handles cases where AI ignores the prompt instructions.
-    if candidate_path.is_absolute() and not str(candidate_path).startswith(
-        str(active_config.workspace)
+    is_authorized_read = read_only and any(
+        candidate_path.is_relative_to(read_dir) for read_dir in active_config.read_only_dirs
+    )
+    if (
+        candidate_path.is_absolute()
+        and not str(candidate_path).startswith(str(active_config.workspace))
+        and not is_authorized_read
     ):
         # Path is absolute but not in workspace - likely a host path
         # Extract filename and try workspace
