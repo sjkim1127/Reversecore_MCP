@@ -6,6 +6,8 @@ initialization vectors, round constants, and custom Base64 substitution alphabet
 
 from __future__ import annotations
 
+import asyncio
+import re
 import struct
 from pathlib import Path
 from typing import Any
@@ -14,7 +16,7 @@ from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.result import ToolResult, success
+from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 
 logger = get_logger(__name__)
@@ -774,16 +776,28 @@ CRYPTO_SIGNATURES = _build_signature_catalog()
 
 
 def _extract_lief_sections(file_path: Path) -> list[dict[str, Any]]:
-    """Best-effort extraction of binary sections via LIEF for offset->VA/section mapping."""
+    """Best-effort extraction of binary sections via LIEF for offset->VA/section mapping.
+
+    Sections that occupy no bytes in the file (ELF ``SHT_NOBITS``/``.bss``, Mach-O
+    ``S_ZEROFILL``) are skipped: their ``size`` is a memory size, so mapping file
+    offsets into them would attribute the following section's bytes to the wrong name.
+    """
     try:
         import lief  # type: ignore[import-untyped]
 
         binary = lief.parse(str(file_path))
         if binary is None:
             return []
-        imagebase = getattr(binary, "imagebase", 0) or 0
+        # Only PE section addresses are RVAs; ELF and Mach-O already hold absolute VAs.
+        pe_module = getattr(lief, "PE", None)
+        pe_binary_cls = getattr(pe_module, "Binary", None)
+        is_pe = pe_binary_cls is not None and isinstance(binary, pe_binary_cls)
+        imagebase = (getattr(binary, "imagebase", 0) or 0) if is_pe else 0
         sections: list[dict[str, Any]] = []
         for sec in getattr(binary, "sections", []):
+            sec_type = str(getattr(sec, "type", "")).upper()
+            if "NOBITS" in sec_type or "ZEROFILL" in sec_type:
+                continue
             offset = getattr(sec, "offset", 0) or 0
             size = getattr(sec, "size", 0) or 0
             va = getattr(sec, "virtual_address", 0) or 0
@@ -793,7 +807,7 @@ def _extract_lief_sections(file_path: Path) -> list[dict[str, Any]]:
                         "name": getattr(sec, "name", "") or "unknown",
                         "offset": offset,
                         "end": offset + size,
-                        "va": va + imagebase if va < imagebase else va,
+                        "va": va + imagebase,
                     }
                 )
         return sections
@@ -812,82 +826,83 @@ def _map_offset_to_section(
     return None, None
 
 
+_B64_RUN_RE = re.compile(b"[" + re.escape(bytes(sorted(_B64_PRINTABLE_SET))) + b"]{64,}")
+_KNOWN_B64_WINDOWS = (
+    STANDARD_B64_ALPHABET + b"=",
+    URLSAFE_B64_ALPHABET + b"=",
+)
+
+
 def _detect_custom_base64_alphabets(data: bytes, max_candidates: int = 10) -> list[dict[str, Any]]:
     """Detect non-standard 64-byte Base64 substitution alphabets.
 
     Finds contiguous 64-byte ASCII sequences made of unique Base64-like characters
-    that contain alphanumeric coverage (>= 50 alphanumeric chars) and differ from
-    standard and URL-safe Base64 tables.
+    that contain alphanumeric coverage (>= 58 alphanumeric chars) and differ from
+    standard and URL-safe Base64 tables. The regex isolates runs of candidate bytes at
+    C speed so the Python loop only touches bytes that could be part of an alphabet.
     """
     candidates: list[dict[str, Any]] = []
-    n = len(data)
-    if n < 64:
+    if len(data) < 64:
         return candidates
 
-    i = 0
-    while i <= n - 64 and len(candidates) < max_candidates:
-        chunk = data[i : i + 64]
-        # Fast filter: all bytes must be in printable Base64 character set and unique
-        if all(b in _B64_PRINTABLE_SET for b in chunk) and len(set(chunk)) == 64:
-            if chunk not in (STANDARD_B64_ALPHABET, URLSAFE_B64_ALPHABET):
+    for run in _B64_RUN_RE.finditer(data):
+        run_start = run.start()
+        run_bytes = run.group()
+        last_seen: dict[int, int] = {}
+        left = 0
+        i = 0
+        while i < len(run_bytes):
+            b = run_bytes[i]
+            prev = last_seen.get(b, -1)
+            if prev >= left:
+                left = prev + 1  # window must restart after the duplicate
+            last_seen[b] = i
+            if i - left + 1 == 64:
+                chunk = run_bytes[left : i + 1]
+                # '=' is padding, never part of an alphabet; a window sliding over
+                # "<standard alphabet>=" is not a custom table either.
+                is_known = b"=" in chunk or any(chunk in known for known in _KNOWN_B64_WINDOWS)
                 alnum_count = sum(
-                    1 for b in chunk if (48 <= b <= 57) or (65 <= b <= 90) or (97 <= b <= 122)
+                    1 for c in chunk if (48 <= c <= 57) or (65 <= c <= 90) or (97 <= c <= 122)
                 )
-                # Standard Base64 has 62 alphanumeric chars + 2 symbols
-                if alnum_count >= 58:
+                if not is_known and alnum_count >= 58:
+                    offset = run_start + left
                     candidates.append(
                         {
                             "name": "BASE64_CUSTOM_ALPHABET",
                             "algorithm": "Base64-Custom",
                             "category": "encoding",
                             "confidence": "medium",
-                            "file_offset": i,
-                            "file_offset_hex": hex(i),
+                            "file_offset": offset,
+                            "file_offset_hex": hex(offset),
                             "length": 64,
                             "preview": chunk.decode("ascii", errors="replace"),
                             "description": "Potential custom 64-character Base64 substitution alphabet",
                         }
                     )
-                    i += 64
-                    continue
-        i += 1
+                    if len(candidates) >= max_candidates:
+                        return candidates
+                    left = i + 1  # non-overlapping, like the previous implementation
+                    last_seen.clear()
+                else:
+                    left += 1  # slide the window by one byte
+            i += 1
 
     return candidates
 
 
-@log_execution(tool_name="scan_crypto_constants")
-@track_metrics("scan_crypto_constants")
-@handle_tool_errors
-async def scan_crypto_constants(
-    file_path: str,
-    include_custom_base64: bool = True,
-    max_matches: int = 200,
-) -> ToolResult:
-    """Scan a binary file for cryptographic constants, S-Boxes, and encoding tables.
+_MAX_SCAN_BYTES = 256 * 1024 * 1024
+_MAX_MATCH_LIMIT = 10_000
 
-    Detects AES S-Box/InvS-Box/Te0 tables, ChaCha20/Salsa20 key constants, RC4
-    identity tables, TEA/XTEA deltas, CRC32 polynomials/tables, SHA-1/SHA-256/MD5
-    constants, Blowfish/SM4 tables, and standard or custom Base64 alphabets.
 
-    Args:
-        file_path: Path to the target binary or firmware file inside the workspace.
-        include_custom_base64: If True, scan for custom 64-byte Base64 substitution tables.
-        max_matches: Maximum number of matches to return to bound response size.
-
-    Returns:
-        ToolResult containing detected cryptographic algorithms, file offsets,
-        virtual addresses (when parsable via LIEF), and confidence ratings.
-
-    Example:
-        >>> result = await scan_crypto_constants("/app/workspace/sample.bin")
-        >>> print(result.status)
-        'success'
-    """
-    validated_path = validate_file_path(file_path)
-    data = validated_path.read_bytes()
-    file_size = len(data)
+def _scan_bytes(
+    data: bytes,
+    validated_path: Path,
+    include_custom_base64: bool,
+    max_matches: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """CPU-bound part of the scan; runs in a worker thread."""
     sections = _extract_lief_sections(validated_path)
-
     findings: list[dict[str, Any]] = []
     truncated = False
 
@@ -930,8 +945,57 @@ async def scan_crypto_constants(
                 item["section"] = sec_name
                 findings.append(item)
 
-    # Sort findings deterministically by file offset
     findings.sort(key=lambda x: x["file_offset"])
+    return findings, truncated
+
+
+@log_execution(tool_name="scan_crypto_constants")
+@track_metrics("scan_crypto_constants")
+@handle_tool_errors
+async def scan_crypto_constants(
+    file_path: str,
+    include_custom_base64: bool = True,
+    max_matches: int = 200,
+) -> ToolResult:
+    """Scan a binary file for cryptographic constants, S-Boxes, and encoding tables.
+
+    Detects AES S-Box/InvS-Box/Te0 tables, ChaCha20/Salsa20 key constants, RC4
+    identity tables, TEA/XTEA deltas, CRC32 polynomials/tables, SHA-1/SHA-256/MD5
+    constants, Blowfish/SM4 tables, and standard or custom Base64 alphabets.
+
+    Args:
+        file_path: Path to the target binary or firmware file inside the workspace.
+        include_custom_base64: If True, scan for custom 64-byte Base64 substitution tables.
+        max_matches: Maximum number of matches to return to bound response size.
+
+    Returns:
+        ToolResult containing detected cryptographic algorithms, file offsets,
+        virtual addresses (when parsable via LIEF), and confidence ratings.
+
+    Example:
+        >>> result = await scan_crypto_constants("/app/workspace/sample.bin")
+        >>> print(result.status)
+        'success'
+    """
+    if isinstance(max_matches, bool) or not isinstance(max_matches, int):
+        return failure("VALIDATION_ERROR", "max_matches must be an integer")
+    max_matches = max(1, min(max_matches, _MAX_MATCH_LIMIT))
+
+    validated_path = validate_file_path(file_path)
+    file_size = validated_path.stat().st_size
+    if file_size > _MAX_SCAN_BYTES:
+        return failure(
+            "VALIDATION_ERROR",
+            f"File is too large to scan ({file_size} bytes; limit {_MAX_SCAN_BYTES}).",
+            hint="Extract the section or region of interest and scan that instead.",
+        )
+
+    def _read_and_scan() -> tuple[list[dict[str, Any]], bool]:
+        data = validated_path.read_bytes()
+        return _scan_bytes(data, validated_path, include_custom_base64, max_matches)
+
+    # Reading and byte scanning are CPU/IO bound: keep them off the event loop.
+    findings, truncated = await asyncio.to_thread(_read_and_scan)
 
     algorithms_detected = sorted({f["algorithm"] for f in findings})
     high_conf_algos = sorted({f["algorithm"] for f in findings if f["confidence"] == "high"})

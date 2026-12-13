@@ -13,6 +13,7 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -22,7 +23,7 @@ from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.result import ToolResult, success
+from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import get_workspace_config, validate_file_path
 
 logger = get_logger(__name__)
@@ -36,12 +37,17 @@ CRYPTO_HOOK_TEMPLATE = r"""
 #include <string.h>
 #include <dlfcn.h>
 
+#define MAX_KEY_BYTES 64
+#define MAX_IV_BYTES 32
+#define MAX_DATA_PREVIEW 64
+
 static FILE* get_crypto_log(void) {
     const char* path = getenv("REVERSECORE_CRYPTO_LOG");
     if (!path) return NULL;
     return fopen(path, "a");
 }
 
+/* Emit at most max_len bytes of buf as a hex string; never reads past len. */
 static void write_hex_field(FILE* f, const unsigned char* buf, size_t len, size_t max_len) {
     if (!buf || len == 0) {
         fprintf(f, "\"\"");
@@ -55,122 +61,148 @@ static void write_hex_field(FILE* f, const unsigned char* buf, size_t len, size_
     fprintf(f, "\"");
 }
 
-/* OpenSSL EVP_EncryptInit_ex / EVP_DecryptInit_ex / EVP_CipherInit_ex */
-static int handle_evp_init(
-    const char* api_name,
-    int (*orig_fn)(void*, const void*, void*, const unsigned char*, const unsigned char*),
-    void* ctx, const void* type, void* impl,
-    const unsigned char* key, const unsigned char* iv
-) {
-    int ret = orig_fn ? orig_fn(ctx, type, impl, key, iv) : 0;
-    FILE* f = get_crypto_log();
-    if (f) {
-        int key_len = 32;
-        int iv_len = 16;
-        int (*fn_keylen)(const void*) = dlsym(RTLD_NEXT, "EVP_CIPHER_key_length");
-        int (*fn_ivlen)(const void*) = dlsym(RTLD_NEXT, "EVP_CIPHER_iv_length");
-        const char* (*fn_cipher_name)(const void*) = dlsym(RTLD_NEXT, "EVP_CIPHER_name");
-        if (type && fn_keylen) {
-            int kl = fn_keylen(type);
-            if (kl > 0 && kl <= 64) key_len = kl;
-        }
-        if (type && fn_ivlen) {
-            int il = fn_ivlen(type);
-            if (il >= 0 && il <= 32) iv_len = il;
-        }
-        const char* cname = (type && fn_cipher_name) ? fn_cipher_name(type) : "EVP_CIPHER";
-
-        fprintf(f, "{\"api\":\"%s\",\"algorithm\":\"%s\",\"key_bits\":%d,\"key_hex\":",
-                api_name, cname ? cname : "EVP_CIPHER", key_len * 8);
-        write_hex_field(f, key, key ? (size_t)key_len : 0, 64);
-        fprintf(f, ",\"iv_hex\":");
-        write_hex_field(f, iv, iv ? (size_t)iv_len : 0, 32);
-        fprintf(f, "}\n");
-        fclose(f);
+/* JSON-escape an identifier coming from the target process (cipher names). */
+static void write_json_string(FILE* f, const char* s) {
+    fputc('"', f);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { fputc('\\', f); fputc(c, f); }
+        else if (c < 0x20 || c >= 0x7f) fprintf(f, "\\u%04x", c);
+        else fputc(c, f);
     }
-    return ret;
+    fputc('"', f);
+}
+
+/* Look a symbol up under its OpenSSL 3 name first, then the OpenSSL 1.1 name.
+ * The 1.1 names are macros in OpenSSL 3, so they may not exist as symbols. */
+static void* lookup2(const char* name3, const char* name11) {
+    void* p = dlsym(RTLD_DEFAULT, name3);
+    return p ? p : dlsym(RTLD_DEFAULT, name11);
+}
+
+/* Length of the key/IV the cipher context really uses, or -1 if unknown.
+ * Unknown lengths are never guessed: reading a fixed 32/16 bytes from a 16-byte
+ * key or 12-byte GCM nonce would over-read the caller's buffer. */
+static int ctx_length(void* ctx, const char* name3, const char* name11, int max_len) {
+    int (*fn)(const void*) = (int (*)(const void*))lookup2(name3, name11);
+    if (!ctx || !fn) return -1;
+    int n = fn(ctx);
+    return (n > 0 && n <= max_len) ? n : -1;
+}
+
+/* Same, but from the cipher object passed to Init_ex (first-step init). */
+static int cipher_length(const void* type, const char* name3, const char* name11, int max_len) {
+    int (*fn)(const void*) = (int (*)(const void*))lookup2(name3, name11);
+    if (!type || !fn) return -1;
+    int n = fn(type);
+    return (n > 0 && n <= max_len) ? n : -1;
+}
+
+static const char* ctx_cipher_name(void* ctx) {
+    const void* (*get_cipher)(const void*) =
+        (const void* (*)(const void*))lookup2("EVP_CIPHER_CTX_get0_cipher", "EVP_CIPHER_CTX_cipher");
+    if (!ctx || !get_cipher) return NULL;
+    const void* cipher = get_cipher(ctx);
+    if (!cipher) return NULL;
+    const char* (*get_name)(const void*) = (const char* (*)(const void*))dlsym(RTLD_DEFAULT, "EVP_CIPHER_get0_name");
+    if (get_name) return get_name(cipher);
+    int (*get_nid)(const void*) = (int (*)(const void*))lookup2("EVP_CIPHER_get_nid", "EVP_CIPHER_nid");
+    const char* (*nid2sn)(int) = (const char* (*)(int))dlsym(RTLD_DEFAULT, "OBJ_nid2sn");
+    return (get_nid && nid2sn) ? nid2sn(get_nid(cipher)) : NULL;
+}
+
+/* Record one EVP *Init_ex call. enc < 0 means "not applicable". */
+static void log_evp_init(const char* api_name, void* ctx, const void* type, const unsigned char* key, const unsigned char* iv, int enc) {
+    if (!key && !iv) return;
+    FILE* f = get_crypto_log();
+    if (!f) return;
+    int key_len = key ? ctx_length(ctx, "EVP_CIPHER_CTX_get_key_length", "EVP_CIPHER_CTX_key_length", MAX_KEY_BYTES) : -1;
+    int iv_len = iv ? ctx_length(ctx, "EVP_CIPHER_CTX_get_iv_length", "EVP_CIPHER_CTX_iv_length", MAX_IV_BYTES) : -1;
+    if (key && key_len < 0) key_len = cipher_length(type, "EVP_CIPHER_get_key_length", "EVP_CIPHER_key_length", MAX_KEY_BYTES);
+    if (iv && iv_len < 0) iv_len = cipher_length(type, "EVP_CIPHER_get_iv_length", "EVP_CIPHER_iv_length", MAX_IV_BYTES);
+    const char* cname = ctx_cipher_name(ctx);
+
+    fprintf(f, "{\"api\":\"%s\",\"algorithm\":", api_name);
+    write_json_string(f, cname ? cname : "EVP_CIPHER");
+    if (enc >= 0) fprintf(f, ",\"enc\":%d", enc);
+    fprintf(f, ",\"key_bits\":%d,\"key_hex\":", key_len > 0 ? key_len * 8 : 0);
+    write_hex_field(f, key, key_len > 0 ? (size_t)key_len : 0, MAX_KEY_BYTES);
+    fprintf(f, ",\"iv_hex\":");
+    write_hex_field(f, iv, iv_len > 0 ? (size_t)iv_len : 0, MAX_IV_BYTES);
+    fprintf(f, "}\n");
+    fclose(f);
 }
 
 int EVP_EncryptInit_ex(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv) {
     static int (*orig_fn)(void*, const void*, void*, const unsigned char*, const unsigned char*) = NULL;
     if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_EncryptInit_ex");
-    return handle_evp_init("EVP_EncryptInit_ex", orig_fn, ctx, type, impl, key, iv);
+    int ret = orig_fn ? orig_fn(ctx, type, impl, key, iv) : 0;
+    log_evp_init("EVP_EncryptInit_ex", ctx, type, key, iv, 1);
+    return ret;
 }
 
 int EVP_DecryptInit_ex(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv) {
     static int (*orig_fn)(void*, const void*, void*, const unsigned char*, const unsigned char*) = NULL;
     if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_DecryptInit_ex");
-    return handle_evp_init("EVP_DecryptInit_ex", orig_fn, ctx, type, impl, key, iv);
+    int ret = orig_fn ? orig_fn(ctx, type, impl, key, iv) : 0;
+    log_evp_init("EVP_DecryptInit_ex", ctx, type, key, iv, 0);
+    return ret;
 }
 
 int EVP_CipherInit_ex(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv, int enc) {
     static int (*orig_fn)(void*, const void*, void*, const unsigned char*, const unsigned char*, int) = NULL;
     if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_CipherInit_ex");
     int ret = orig_fn ? orig_fn(ctx, type, impl, key, iv, enc) : 0;
-    FILE* f = get_crypto_log();
-    if (f) {
-        fprintf(f, "{\"api\":\"EVP_CipherInit_ex\",\"algorithm\":\"EVP_CIPHER\",\"enc\":%d,\"key_hex\":", enc);
-        write_hex_field(f, key, key ? 32 : 0, 64);
-        fprintf(f, ",\"iv_hex\":");
-        write_hex_field(f, iv, iv ? 16 : 0, 32);
-        fprintf(f, "}\n");
-        fclose(f);
-    }
+    log_evp_init("EVP_CipherInit_ex", ctx, type, key, iv, enc);
     return ret;
+}
+
+static void log_evp_update(const char* api_name, const unsigned char* in, int inl) {
+    if (!in || inl <= 0) return;
+    FILE* f = get_crypto_log();
+    if (!f) return;
+    fprintf(f, "{\"api\":\"%s\",\"data_len\":%d,\"data_preview_hex\":", api_name, inl);
+    write_hex_field(f, in, (size_t)inl, MAX_DATA_PREVIEW);
+    fprintf(f, "}\n");
+    fclose(f);
 }
 
 int EVP_EncryptUpdate(void* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
     static int (*orig_fn)(void*, unsigned char*, int*, const unsigned char*, int) = NULL;
     if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_EncryptUpdate");
-    FILE* f = get_crypto_log();
-    if (f && in && inl > 0) {
-        fprintf(f, "{\"api\":\"EVP_EncryptUpdate\",\"data_len\":%d,\"data_preview_hex\":", inl);
-        write_hex_field(f, in, (size_t)inl, 64);
-        fprintf(f, "}\n");
-        fclose(f);
-    }
+    log_evp_update("EVP_EncryptUpdate", in, inl);
     return orig_fn ? orig_fn(ctx, out, outl, in, inl) : 0;
 }
 
 int EVP_DecryptUpdate(void* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
     static int (*orig_fn)(void*, unsigned char*, int*, const unsigned char*, int) = NULL;
     if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_DecryptUpdate");
-    FILE* f = get_crypto_log();
-    if (f && in && inl > 0) {
-        fprintf(f, "{\"api\":\"EVP_DecryptUpdate\",\"data_len\":%d,\"data_preview_hex\":", inl);
-        write_hex_field(f, in, (size_t)inl, 64);
-        fprintf(f, "}\n");
-        fclose(f);
-    }
+    log_evp_update("EVP_DecryptUpdate", in, inl);
     return orig_fn ? orig_fn(ctx, out, outl, in, inl) : 0;
 }
 
 /* OpenSSL low-level AES key schedule */
+static void log_aes_key(const char* api_name, const unsigned char* userKey, int bits) {
+    if (!userKey || (bits != 128 && bits != 192 && bits != 256)) return;
+    FILE* f = get_crypto_log();
+    if (!f) return;
+    fprintf(f, "{\"api\":\"%s\",\"algorithm\":\"AES\",\"key_bits\":%d,\"key_hex\":", api_name, bits);
+    write_hex_field(f, userKey, (size_t)(bits / 8), MAX_KEY_BYTES);
+    fprintf(f, ",\"iv_hex\":\"\"}\n");
+    fclose(f);
+}
+
 int AES_set_encrypt_key(const unsigned char* userKey, const int bits, void* key) {
     static int (*orig_fn)(const unsigned char*, const int, void*) = NULL;
     if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "AES_set_encrypt_key");
-    FILE* f = get_crypto_log();
-    if (f && userKey && bits > 0) {
-        size_t bytes = (size_t)(bits / 8);
-        fprintf(f, "{\"api\":\"AES_set_encrypt_key\",\"algorithm\":\"AES\",\"key_bits\":%d,\"key_hex\":", bits);
-        write_hex_field(f, userKey, bytes, 64);
-        fprintf(f, ",\"iv_hex\":\"\"}\n");
-        fclose(f);
-    }
+    log_aes_key("AES_set_encrypt_key", userKey, bits);
     return orig_fn ? orig_fn(userKey, bits, key) : -1;
 }
 
 int AES_set_decrypt_key(const unsigned char* userKey, const int bits, void* key) {
     static int (*orig_fn)(const unsigned char*, const int, void*) = NULL;
     if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "AES_set_decrypt_key");
-    FILE* f = get_crypto_log();
-    if (f && userKey && bits > 0) {
-        size_t bytes = (size_t)(bits / 8);
-        fprintf(f, "{\"api\":\"AES_set_decrypt_key\",\"algorithm\":\"AES\",\"key_bits\":%d,\"key_hex\":", bits);
-        write_hex_field(f, userKey, bytes, 64);
-        fprintf(f, ",\"iv_hex\":\"\"}\n");
-        fclose(f);
-    }
+    log_aes_key("AES_set_decrypt_key", userKey, bits);
     return orig_fn ? orig_fn(userKey, bits, key) : -1;
 }
 
@@ -186,6 +218,13 @@ static const char* cc_alg_name(uint32_t alg) {
         case 6: return "Blowfish";
         default: return "CommonCrypto";
     }
+}
+
+/* IV size in bytes for a CommonCrypto algorithm. ECB mode and RC4 take no IV. */
+static size_t cc_iv_len(uint32_t alg, uint32_t options) {
+    const uint32_t kCCOptionECBMode = 0x0002;
+    if ((options & kCCOptionECBMode) || alg == 4) return 0;
+    return alg == 0 ? 16 : 8;  /* AES block is 16 bytes; DES/3DES/CAST/RC2/Blowfish are 8 */
 }
 
 int32_t CCCrypt(
@@ -204,11 +243,11 @@ int32_t CCCrypt(
     if (f) {
         fprintf(f, "{\"api\":\"CCCrypt\",\"algorithm\":\"%s\",\"op\":%u,\"key_bits\":%zu,\"key_hex\":",
                 cc_alg_name(alg), op, keyLength * 8);
-        write_hex_field(f, (const unsigned char*)key, keyLength, 64);
+        write_hex_field(f, (const unsigned char*)key, keyLength, MAX_KEY_BYTES);
         fprintf(f, ",\"iv_hex\":");
-        write_hex_field(f, (const unsigned char*)iv, iv ? 16 : 0, 32);
+        write_hex_field(f, (const unsigned char*)iv, iv ? cc_iv_len(alg, options) : 0, MAX_IV_BYTES);
         fprintf(f, ",\"data_len\":%zu,\"data_preview_hex\":", dataInLength);
-        write_hex_field(f, (const unsigned char*)dataIn, dataInLength, 64);
+        write_hex_field(f, (const unsigned char*)dataIn, dataInLength, MAX_DATA_PREVIEW);
         fprintf(f, "}\n");
         fclose(f);
     }
@@ -225,9 +264,9 @@ int32_t CCCryptorCreate(
     if (f) {
         fprintf(f, "{\"api\":\"CCCryptorCreate\",\"algorithm\":\"%s\",\"op\":%u,\"key_bits\":%zu,\"key_hex\":",
                 cc_alg_name(alg), op, keyLength * 8);
-        write_hex_field(f, (const unsigned char*)key, keyLength, 64);
+        write_hex_field(f, (const unsigned char*)key, keyLength, MAX_KEY_BYTES);
         fprintf(f, ",\"iv_hex\":");
-        write_hex_field(f, (const unsigned char*)iv, iv ? 16 : 0, 32);
+        write_hex_field(f, (const unsigned char*)iv, iv ? cc_iv_len(alg, options) : 0, MAX_IV_BYTES);
         fprintf(f, "}\n");
         fclose(f);
     }
@@ -261,6 +300,7 @@ def compile_crypto_hook(workspace: Path) -> tuple[Path | None, Path, str | None]
     ext = ".dylib" if is_darwin else ".so"
     lib_path = hooks_dir / f"librecore_crypto_hook{ext}"
     c_path = hooks_dir / "recore_crypto_hook.c"
+    tmp_lib = hooks_dir / f".{lib_path.name}.{os.getpid()}.tmp"
 
     try:
         c_path.write_text(CRYPTO_HOOK_TEMPLATE, encoding="utf-8")
@@ -273,35 +313,78 @@ def compile_crypto_hook(workspace: Path) -> tuple[Path | None, Path, str | None]
 
     compile_cmd: list[str] = [compiler]
     if is_darwin:
-        compile_cmd.extend(["-dynamiclib", "-o", str(lib_path), str(c_path), "-ldl"])
+        compile_cmd.extend(["-dynamiclib", "-o", str(tmp_lib), str(c_path), "-ldl"])
     else:
-        compile_cmd.extend(["-shared", "-fPIC", "-o", str(lib_path), str(c_path), "-ldl"])
+        compile_cmd.extend(["-shared", "-fPIC", "-o", str(tmp_lib), str(c_path), "-ldl"])
 
     try:
         proc = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=15)
         if proc.returncode != 0:
             return None, c_path, f"Compilation error: {proc.stderr.strip()}"
+        os.replace(tmp_lib, lib_path)
         return lib_path, c_path, None
     except Exception as exc:
         return None, c_path, f"Compilation failed: {exc}"
+    finally:
+        tmp_lib.unlink(missing_ok=True)
+
+
+_MAX_LOG_BYTES = 8 * 1024 * 1024
+_MAX_LOG_EVENTS = 5000
+_MAX_CAPTURE_BYTES = 64 * 1024
 
 
 def parse_crypto_log(log_path: Path) -> list[dict[str, Any]]:
-    """Parse JSONL records emitted by the crypto hook library."""
+    """Parse JSONL records emitted by the crypto hook library.
+
+    The log is written by an untrusted process, so at most ``_MAX_LOG_BYTES`` are
+    read and at most ``_MAX_LOG_EVENTS`` records are returned.
+    """
     if not log_path.exists():
         return []
     events: list[dict[str, Any]] = []
     try:
-        for line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        with log_path.open("rb") as handle:
+            raw = handle.read(_MAX_LOG_BYTES)
+        for line in raw.decode("utf-8", errors="replace").splitlines():
             line_str = line.strip()
             if line_str.startswith("{") and line_str.endswith("}"):
                 try:
-                    events.append(json.loads(line_str))
+                    record = json.loads(line_str)
                 except Exception:
-                    pass
+                    continue
+                if isinstance(record, dict):
+                    events.append(record)
+                    if len(events) >= _MAX_LOG_EVENTS:
+                        break
     except Exception as exc:
         logger.debug(f"Failed to read crypto hook log: {exc}")
     return events
+
+
+async def _drain_stream(stream: asyncio.StreamReader | None, limit: int) -> bytes:
+    """Read a pipe to EOF but keep only the first ``limit`` bytes."""
+    if stream is None:
+        return b""
+    kept = bytearray()
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        if len(kept) < limit:
+            kept.extend(chunk[: limit - len(kept)])
+    return bytes(kept)
+
+
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Kill the target and any children it spawned (it runs in its own session)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
 
 
 def _summarize_crypto_events(events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -398,15 +481,10 @@ async def extract_crypto_keys_dynamic(
 
     validated_path = validate_file_path(file_path)
     if lib_path is None or not lib_path.exists():
-        return success(
-            data={
-                "status": "error",
-                "file_path": str(validated_path),
-                "library_path": None,
-                "compilation_error": compile_err,
-                "hooked_apis": HOOKED_CRYPTO_APIS,
-            },
-            message=f"Cannot execute dynamic key extraction: hook compilation failed ({compile_err}).",
+        return failure(
+            "COMPILATION_ERROR",
+            f"Cannot execute dynamic key extraction: hook compilation failed ({compile_err}).",
+            hint="Install clang or gcc, or call with compile_only=True to inspect the C source.",
         )
 
     args_list: list[str] = []
@@ -437,39 +515,65 @@ async def extract_crypto_keys_dynamic(
     stderr_text = ""
 
     t_start = time.perf_counter()
+    proc: asyncio.subprocess.Process | None = None
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE if stdin_input is not None else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=str(workspace),
-            env=safe_env,
-        )
-        input_bytes = stdin_input.encode("utf-8", errors="replace") if stdin_input else None
         try:
-            out_b, err_b = await asyncio.wait_for(
-                proc.communicate(input=input_bytes), timeout=timeout
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE if stdin_input is not None else None,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=str(workspace),
+                env=safe_env,
+                start_new_session=True,
             )
-            stdout_text = (out_b or b"").decode("utf-8", errors="replace")[:2048]
-            stderr_text = (err_b or b"").decode("utf-8", errors="replace")[:2048]
+        except Exception as exc:
+            return failure(
+                "EXECUTION_ERROR",
+                f"Execution failed for '{validated_path.name}': {exc}",
+                hint="Verify the target is an executable binary for this platform.",
+            )
+
+        async def _feed_stdin() -> None:
+            if proc is None or proc.stdin is None:
+                return
+            try:
+                if stdin_input:
+                    proc.stdin.write(stdin_input.encode("utf-8", errors="replace"))
+                    await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+
+        async def _run() -> tuple[bytes, bytes]:
+            assert proc is not None
+            out_b, err_b, _ = await asyncio.gather(
+                _drain_stream(proc.stdout, _MAX_CAPTURE_BYTES),
+                _drain_stream(proc.stderr, _MAX_CAPTURE_BYTES),
+                _feed_stdin(),
+            )
+            await proc.wait()
+            return out_b, err_b
+
+        try:
+            out_b, err_b = await asyncio.wait_for(_run(), timeout=timeout)
+            stdout_text = out_b.decode("utf-8", errors="replace")[:2048]
+            stderr_text = err_b.decode("utf-8", errors="replace")[:2048]
             exit_code = proc.returncode if proc.returncode is not None else -1
         except asyncio.TimeoutError:
             timed_out = True
+    finally:
+        # Also covers cancellation: never leave the target (or its children) running.
+        if proc is not None and proc.returncode is None:
+            _kill_process_group(proc)
             try:
-                proc.kill()
-                await proc.wait()
+                await asyncio.wait_for(proc.wait(), timeout=5)
             except Exception:
                 pass
-    except Exception as exc:
-        return success(
-            data={
-                "status": "error",
-                "file_path": str(validated_path),
-                "error": str(exc),
-            },
-            message=f"Execution failed for '{validated_path.name}': {exc}",
-        )
 
     duration_ms = round((time.perf_counter() - t_start) * 1000, 2)
     events = parse_crypto_log(log_file)

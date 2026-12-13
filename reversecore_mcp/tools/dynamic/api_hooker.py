@@ -11,6 +11,7 @@ shared library generation to monitor and intercept high-level API calls:
 from __future__ import annotations
 
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -23,6 +24,7 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.result import ToolResult, success
 from reversecore_mcp.core.security import get_workspace_config, validate_file_path
+from reversecore_mcp.core.validators import validate_output_name
 
 logger = get_logger(__name__)
 
@@ -39,22 +41,52 @@ C_HOOK_TEMPLATE = r"""
 #include <arpa/inet.h>
 #include <unistd.h>
 
+/* The log file must be opened with the REAL fopen: calling the hooked fopen from
+ * here would recurse forever. */
+static FILE* (*real_fopen(void))(const char *, const char *) {
+    static FILE* (*fn)(const char *, const char *) = NULL;
+    if (!fn) fn = (FILE* (*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");
+    return fn;
+}
+
 static FILE* get_hook_log(void) {
     const char* path = getenv("REVERSECORE_HOOK_LOG");
-    if (!path) return NULL;
-    return fopen(path, "a");
+    FILE* (*fn)(const char *, const char *) = real_fopen();
+    if (!path || !fn) return NULL;
+    return fn(path, "a");
+}
+
+/* Write a JSON string literal, escaping quotes, backslashes and control bytes so a
+ * hostile path or command cannot break out of its field or forge log lines. */
+static void put_json_string(FILE *f, const char *s) {
+    fputc('"', f);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') { fputc('\\', f); fputc(c, f); }
+        else if (c < 0x20 || c == 0x7f) fprintf(f, "\\u%04x", c);
+        else if (c >= 0x80) fprintf(f, "\\u%04x", c);  /* never emit invalid UTF-8 */
+        else fputc(c, f);
+    }
+    fputc('"', f);
+}
+
+static void log_string_event(const char *api, const char *key, const char *value, const char *key2, const char *value2) {
+    FILE *f = get_hook_log();
+    if (!f) return;
+    fprintf(f, "{\"api\":\"%s\",\"%s\":", api, key);
+    put_json_string(f, value ? value : "");
+    if (key2) {
+        fprintf(f, ",\"%s\":", key2);
+        put_json_string(f, value2 ? value2 : "");
+    }
+    fputs("}\n", f);
+    fclose(f);
 }
 
 /* Intercept fopen */
 FILE* fopen(const char *pathname, const char *mode) {
-    static FILE* (*orig_fopen)(const char *, const char *) = NULL;
-    if (!orig_fopen) orig_fopen = dlsym(RTLD_NEXT, "fopen");
-    FILE *f = get_hook_log();
-    if (f) {
-        fprintf(f, "{\"api\":\"fopen\",\"path\":\"%s\",\"mode\":\"%s\"}\n",
-                pathname ? pathname : "", mode ? mode : "");
-        fclose(f);
-    }
+    FILE* (*orig_fopen)(const char *, const char *) = real_fopen();
+    log_string_event("fopen", "path", pathname, "mode", mode);
     return orig_fopen ? orig_fopen(pathname, mode) : NULL;
 }
 
@@ -62,11 +94,7 @@ FILE* fopen(const char *pathname, const char *mode) {
 int system(const char *command) {
     static int (*orig_system)(const char *) = NULL;
     if (!orig_system) orig_system = dlsym(RTLD_NEXT, "system");
-    FILE *f = get_hook_log();
-    if (f) {
-        fprintf(f, "{\"api\":\"system\",\"command\":\"%s\"}\n", command ? command : "");
-        fclose(f);
-    }
+    log_string_event("system", "command", command, NULL, NULL);
     return orig_system ? orig_system(command) : -1;
 }
 
@@ -74,11 +102,7 @@ int system(const char *command) {
 int execve(const char *pathname, char *const argv[], char *const envp[]) {
     static int (*orig_execve)(const char *, char *const[], char *const[]) = NULL;
     if (!orig_execve) orig_execve = dlsym(RTLD_NEXT, "execve");
-    FILE *f = get_hook_log();
-    if (f) {
-        fprintf(f, "{\"api\":\"execve\",\"pathname\":\"%s\"}\n", pathname ? pathname : "");
-        fclose(f);
-    }
+    log_string_event("execve", "pathname", pathname, NULL, NULL);
     return orig_execve ? orig_execve(pathname, argv, envp) : -1;
 }
 
@@ -86,14 +110,16 @@ int execve(const char *pathname, char *const argv[], char *const envp[]) {
 int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     static int (*orig_connect)(int, const struct sockaddr *, socklen_t) = NULL;
     if (!orig_connect) orig_connect = dlsym(RTLD_NEXT, "connect");
-    FILE *f = get_hook_log();
-    if (f && addr && addr->sa_family == AF_INET) {
-        struct sockaddr_in *in = (struct sockaddr_in *)addr;
-        char ip[INET_ADDRSTRLEN] = {0};
-        inet_ntop(AF_INET, &(in->sin_addr), ip, INET_ADDRSTRLEN);
-        int port = ntohs(in->sin_port);
-        fprintf(f, "{\"api\":\"connect\",\"ip\":\"%s\",\"port\":%d}\n", ip, port);
-        fclose(f);
+    /* Only read sockaddr_in fields when the caller really passed that much memory */
+    if (addr && addrlen >= sizeof(struct sockaddr_in) && addr->sa_family == AF_INET) {
+        FILE *f = get_hook_log();
+        if (f) {
+            const struct sockaddr_in *in = (const struct sockaddr_in *)addr;
+            char ip[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &(in->sin_addr), ip, INET_ADDRSTRLEN);
+            fprintf(f, "{\"api\":\"connect\",\"ip\":\"%s\",\"port\":%d}\n", ip, ntohs(in->sin_port));
+            fclose(f);
+        }
     }
     return orig_connect ? orig_connect(sockfd, addr, addrlen) : -1;
 }
@@ -112,8 +138,18 @@ long ptrace(int request, pid_t pid, void *addr, void *data) {
 SUPPORTED_APIS = ["fopen", "system", "execve", "connect", "ptrace"]
 
 
-def compile_api_hook(workspace: Path) -> tuple[Path | None, str | None]:
+def compile_api_hook(
+    workspace: Path, output_name: str | None = None
+) -> tuple[Path | None, str | None]:
     """Compile the API hooking C source into a shared library.
+
+    The library is built under a temporary name and moved into place only after a
+    successful compile, so a failed or interrupted build never leaves a truncated
+    library that a later ``LD_PRELOAD`` would load.
+
+    Args:
+        workspace: Workspace directory; output goes to ``<workspace>/hooks``.
+        output_name: Optional bare base name for the generated files.
 
     Returns:
         Tuple of (path_to_compiled_library, error_message_if_failed).
@@ -123,8 +159,10 @@ def compile_api_hook(workspace: Path) -> tuple[Path | None, str | None]:
 
     is_darwin = platform.system() == "Darwin"
     ext = ".dylib" if is_darwin else ".so"
-    lib_path = hooks_dir / f"librecore_hook{ext}"
-    c_path = hooks_dir / "recore_hook.c"
+    base = output_name or "recore_hook"
+    lib_path = hooks_dir / (f"lib{base}{ext}" if not output_name else f"{base}{ext}")
+    c_path = hooks_dir / f"{base}.c"
+    tmp_lib = hooks_dir / f".{lib_path.name}.{os.getpid()}.tmp"
 
     try:
         c_path.write_text(C_HOOK_TEMPLATE, encoding="utf-8")
@@ -138,17 +176,20 @@ def compile_api_hook(workspace: Path) -> tuple[Path | None, str | None]:
 
     compile_cmd: list[str] = [compiler]
     if is_darwin:
-        compile_cmd.extend(["-dynamiclib", "-o", str(lib_path), str(c_path), "-ldl"])
+        compile_cmd.extend(["-dynamiclib", "-o", str(tmp_lib), str(c_path), "-ldl"])
     else:
-        compile_cmd.extend(["-shared", "-fPIC", "-o", str(lib_path), str(c_path), "-ldl"])
+        compile_cmd.extend(["-shared", "-fPIC", "-o", str(tmp_lib), str(c_path), "-ldl"])
 
     try:
         proc = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=10)
         if proc.returncode != 0:
             return None, f"Compilation error: {proc.stderr.strip()}"
+        os.replace(tmp_lib, lib_path)
         return lib_path, None
     except Exception as exc:
         return None, f"Compilation failed: {exc}"
+    finally:
+        tmp_lib.unlink(missing_ok=True)
 
 
 def parse_hook_log(log_path: Path) -> list[dict[str, Any]]:
@@ -193,12 +234,14 @@ async def generate_api_hook_library(
         >>> print(result.status)
         'success'
     """
+    if output_name is not None:
+        validate_output_name(output_name)
     workspace = get_workspace_config().workspace.resolve()
     hooks_dir = workspace / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
 
-    lib_path, err = compile_api_hook(workspace)
-    c_source_path = hooks_dir / "recore_hook.c"
+    lib_path, err = compile_api_hook(workspace, output_name)
+    c_source_path = hooks_dir / f"{output_name or 'recore_hook'}.c"
 
     validated_src = validate_file_path(str(c_source_path))
     validated_lib = validate_file_path(str(lib_path)) if lib_path and lib_path.exists() else None

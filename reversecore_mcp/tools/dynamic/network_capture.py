@@ -170,12 +170,19 @@ class LivePcapRecorder:
             return dict(self._summary)
         packets: list[Any] = []
         if self.is_active and self.sniffer:
+            # Scapy stops the sniffer by itself once ``count`` packets are captured, and
+            # AsyncSniffer.stop() then raises "Not running!". Collecting the results must
+            # not depend on stop() succeeding or every captured packet is lost.
             try:
-                self.sniffer.stop()
-                packets = list(self.sniffer.results or [])
+                if getattr(self.sniffer, "running", False):
+                    self.sniffer.stop()
             except Exception as exc:
                 logger.debug(f"Error stopping sniffer: {exc}")
                 self.permission_warning = f"Error during capture finalization: {exc}"
+            try:
+                packets = list(getattr(self.sniffer, "results", None) or [])
+            except Exception as exc:
+                logger.debug(f"Error reading sniffer results: {exc}")
             finally:
                 self.is_active = False
 
@@ -267,10 +274,13 @@ async def capture_network_traffic(
     )
     recorder.start()
 
-    # Wait for the capture duration
-    await asyncio.sleep(float(target_duration))
-
-    summary = recorder.stop()
+    try:
+        # Wait for the capture duration
+        await asyncio.sleep(float(target_duration))
+    finally:
+        # Also runs when the tool call is cancelled: otherwise the sniffer thread and
+        # its raw socket stay alive for the rest of the server's lifetime.
+        summary = recorder.stop()
     validated_pcap = validate_file_path(str(target_pcap))
     summary["pcap_path"] = str(validated_pcap)
 
