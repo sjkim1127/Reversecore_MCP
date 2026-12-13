@@ -14,7 +14,11 @@ from typing import Any
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout, parse_json_output
+from reversecore_mcp.core.r2_helpers import (
+    calculate_dynamic_timeout,
+    parse_json_output,
+    safe_parse_json_output,
+)
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
@@ -340,7 +344,7 @@ async def eliminate_dead_code_impl(
             f"af @ {function_address}; afij @ {function_address}",
             timeout=min(calc_timeout, 10),
         )
-        target_function = parse_json_output(target_function_output)
+        target_function = safe_parse_json_output(target_function_output)
         if isinstance(target_function, list) and target_function:
             functions = target_function
         elif isinstance(target_function, dict) and target_function:
@@ -349,7 +353,7 @@ async def eliminate_dead_code_impl(
             functions = [{"offset": function_address, "name": str(function_address)}]
     else:
         afl_output = await _run_r2_command(safe_path, "aa; aflj", timeout=calc_timeout)
-        functions = parse_json_output(afl_output) or []
+        functions = safe_parse_json_output(afl_output) or []
 
     func_limit = min(len(functions), 50) if functions else 0
 
@@ -434,7 +438,7 @@ async def eliminate_dead_code_impl(
             f"af @ {f_offset}; pdfj @ {f_offset}",
             timeout=min(calc_timeout, 10),
         )
-        pdf_data = parse_json_output(pdf_output)
+        pdf_data = safe_parse_json_output(pdf_output)
         ops = pdf_data.get("ops", []) if isinstance(pdf_data, dict) else []
         if not isinstance(ops, list):
             ops = []

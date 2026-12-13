@@ -140,7 +140,7 @@ async def test_memory_analyze_preserves_explicit_os_namespace(tmp_dump, plugin):
 
     assert result.status == "success"
     assert result.data["plugin"] == plugin
-    mock_run.assert_awaited_once_with(str(Path(tmp_dump)), plugin, None)
+    mock_run.assert_awaited_once_with(str(Path(tmp_dump)), plugin, None, global_args=None)
 
 
 @pytest.mark.unit
@@ -589,9 +589,11 @@ async def test_memory_analyze_args_and_runtime_error(
         )
         assert result.status == "success"
         called_args = mock_sub.call_args[0][0]
-        assert called_args[called_args.index("json") + 1] == "windows.pslist"
-        assert "--symbol-dirs" in called_args
-        assert "--pid" in called_args
+        # --symbol-dirs is a Volatility3 global option: it must precede the plugin name,
+        # while plugin options such as --pid follow it.
+        plugin_idx = called_args.index("windows.pslist")
+        assert called_args.index("--symbol-dirs") < plugin_idx
+        assert called_args.index("--pid") > plugin_idx
         assert "123" in called_args
 
     # Volatility error path (RuntimeError)

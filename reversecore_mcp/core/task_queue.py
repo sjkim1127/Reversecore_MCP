@@ -22,6 +22,23 @@ from reversecore_mcp.core.result import ToolResult, failure, success
 
 logger = get_logger(__name__)
 
+
+def _redis_settings_from_config() -> RedisSettings:
+    """Build ARQ Redis settings, tolerating the documented "disabled" values.
+
+    ``REDIS_URL`` may be empty or ``none``/``disabled``/``null`` to turn the queue
+    off. The worker class is evaluated at import time, so it must not raise then.
+    """
+    url = (get_config().redis_url or "").strip()
+    if url.lower() in ("", "none", "disabled", "null"):
+        return RedisSettings()
+    try:
+        return RedisSettings.from_dsn(url)
+    except (AssertionError, RuntimeError, ValueError):
+        logger.warning("Invalid REDIS_URL; falling back to default Redis settings.")
+        return RedisSettings()
+
+
 # Global ARQ Redis connection pool state
 _arq_pool: Any = None
 _queue_enabled: bool = True
@@ -328,7 +345,7 @@ class WorkerSettings:
         task_vulnerability_hunter,
     ]
     # Dynamically grab the redis url from configuration
-    redis_settings = RedisSettings.from_dsn(get_config().redis_url)
+    redis_settings = _redis_settings_from_config()
     on_startup = startup
     on_shutdown = shutdown
 

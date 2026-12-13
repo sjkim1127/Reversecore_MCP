@@ -109,9 +109,12 @@ def _extract_verdict(data: dict[str, Any], ioc_type: str) -> dict[str, Any]:
         result["first_seen"] = attrs.get("first_submission_date")
         result["last_seen"] = attrs.get("last_analysis_date")
         # Extract top malware family tags
-        popular_tags = attrs.get("popular_threat_classification", {})
+        # VirusTotal returns null (not a missing key) when there is no classification
+        popular_tags = attrs.get("popular_threat_classification") or {}
         result["threat_labels"] = [
-            lbl.get("value") for lbl in popular_tags.get("popular_threat_name", [])
+            lbl.get("value")
+            for lbl in (popular_tags.get("popular_threat_name") or [])
+            if isinstance(lbl, dict)
         ][:5]
 
     elif ioc_type in ("ip", "domain"):

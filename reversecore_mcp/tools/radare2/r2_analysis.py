@@ -53,6 +53,7 @@ from reversecore_mcp.core.validators import (
 
 # Load default timeout from configuration
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
+_XREF_SECTION_MARKER = "RCMCP_XREF_SECTION"
 
 
 async def _apply_validated_r2_pre_hooks(file_path: str, command: str) -> tuple[str, str]:
@@ -541,19 +542,15 @@ async def trace_execution_path(
     # If we can't resolve it, use the original name (might work as r2 symbol)
 
     paths: list[list[dict[str, Any]]] = []
-    visited: set[str] = set()
 
     async def recursive_backtrace(current_addr, current_path, depth):
         if depth >= max_depth or len(paths) >= max_paths:
             return
 
-        # OPTIMIZATION: Pre-compute addresses in current path to avoid repeated list comprehensions
-        current_path_addrs = {p["addr"] for p in current_path}
-
-        if current_addr in visited and current_addr not in current_path_addrs:
-            # Allow revisiting if it's a different path, but prevent cycles in current path
-            pass
-        elif current_addr in current_path_addrs:
+        # The last node of the path is current_addr itself, so a cycle means it
+        # already appears among its ancestors.
+        ancestor_addrs = {p["addr"] for p in current_path[:-1]}
+        if current_addr in ancestor_addrs:
             return  # Cycle detected
 
         # Get xrefs TO this address
@@ -965,14 +962,21 @@ async def analyze_xrefs(
 
     # 3. Build radare2 commands to get xrefs
     # axj = analyze xrefs in JSON format
+    # Both outputs are JSON arrays whose entries share field names (e.g. "from"),
+    # so the section a result belongs to is decided by position, using a marker.
+    sections: list[str] = []
     commands = []
 
     if xref_type in ["all", "to"]:
         # axtj = xrefs TO this address (callers)
+        sections.append("to")
         commands.append(f"axtj @ {address}")
 
     if xref_type in ["all", "from"]:
         # axfj = xrefs FROM this address (callees)
+        if commands:
+            commands.append(f"?e {_XREF_SECTION_MARKER}")
+        sections.append("from")
         commands.append(f"axfj @ {address}")
 
     # Build command string
@@ -1009,31 +1013,42 @@ async def analyze_xrefs(
 
     # 5. Parse JSON output
     try:
-        # Output may contain multiple JSON arrays if both "to" and "from" were requested
-        # Split by lines and parse each JSON array
-        lines = [line.strip() for line in output.strip().split("\n") if line.strip()]
+        parsed_sections: dict[str, list[dict[str, Any]]] = {"to": [], "from": []}
 
-        xrefs_to = []
-        xrefs_from = []
+        def _lists_in(chunk: str) -> list[list[dict[str, Any]]]:
+            found: list[list[dict[str, Any]]] = []
+            for line in (ln.strip() for ln in chunk.splitlines() if ln.strip()):
+                try:
+                    refs = _parse_json_output(line)
+                except json.JSONDecodeError:
+                    continue  # Skip lines that don't contain valid JSON
+                if isinstance(refs, list):
+                    found.append([r for r in refs if isinstance(r, dict)])
+            return found
 
-        for line in lines:
-            # Robust JSON extraction from line
-            try:
-                refs = _parse_json_output(line)
-                if (
-                    isinstance(refs, list) and refs
-                ):  # OPTIMIZATION: Direct bool check instead of len() comparison
-                    # Determine if this is "to" or "from" based on field names
-                    first_ref = refs[0]
-                    if "from" in first_ref:
-                        # This is xrefs TO (callers)
-                        xrefs_to = refs
-                    elif "addr" in first_ref or "fcn_addr" in first_ref:
-                        # This is xrefs FROM (callees)
-                        xrefs_from = refs
-            except json.JSONDecodeError:
-                # Skip lines that don't contain valid JSON
-                continue
+        if len(sections) == 1:
+            for refs in _lists_in(output):
+                parsed_sections[sections[0]].extend(refs)
+        elif _XREF_SECTION_MARKER in output:
+            for section, chunk in zip(sections, output.split(_XREF_SECTION_MARKER), strict=False):
+                for refs in _lists_in(chunk):
+                    parsed_sections[section].extend(refs)
+        else:
+            # No marker (e.g. output relayed by a wrapper that drops r2's echo): the
+            # lists still arrive in command order, "to" first and "from" second.
+            lists = _lists_in(output)
+            if len(lists) >= 2:
+                parsed_sections["to"], parsed_sections["from"] = lists[0], lists[1]
+            elif lists:
+                first = lists[0][0] if lists[0] else {}
+                target = (
+                    "from"
+                    if ("addr" in first or "fcn_addr" in first) and "from" not in first
+                    else "to"
+                )
+                parsed_sections[target] = lists[0]
+        xrefs_to = parsed_sections["to"]
+        xrefs_from = parsed_sections["from"]
 
         # Group callers by function
         callers_by_function: dict[str, list[str]] = {}

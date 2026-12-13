@@ -420,7 +420,7 @@ def _scan_c_cleanup_call_graph(source_code: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     for function in functions:
         body = "\n".join(function["lines"])
-        if "free(" not in body.replace(" ", "") or re.search(
+        if not re.search(r"\bfree\s*\(", body) or re.search(
             r"\b[A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*\s*=\s*NULL\b", body
         ):
             continue
@@ -435,10 +435,15 @@ def _scan_c_cleanup_call_graph(source_code: str) -> list[dict[str, Any]]:
         if call_count < 2:
             continue
         free_line = next(
-            function["start_line"] + i
-            for i, line in enumerate(function["lines"])
-            if re.search(r"\bfree\s*\(", line)
+            (
+                function["start_line"] + i
+                for i, line in enumerate(function["lines"])
+                if re.search(r"\bfree\s*\(", line)
+            ),
+            None,
         )
+        if free_line is None:
+            continue
         findings.append(
             {
                 "category": "Double Free",

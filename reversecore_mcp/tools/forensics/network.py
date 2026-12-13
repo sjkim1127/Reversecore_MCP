@@ -169,6 +169,42 @@ def _reassemble_tcp_payloads(
     }
 
 
+_MAX_PACKET_LIMIT = 1_000_000
+
+
+def _validate_max_packets(max_packets: int) -> int:
+    """Reject non-positive or excessive packet limits (scapy treats -1 as "all")."""
+    if isinstance(max_packets, bool) or not isinstance(max_packets, int):
+        raise ValidationError("max_packets must be an integer")
+    if not 1 <= max_packets <= _MAX_PACKET_LIMIT:
+        raise ValidationError(f"max_packets must be between 1 and {_MAX_PACKET_LIMIT}")
+    return max_packets
+
+
+def _dns_records(section: Any, count: int) -> list[Any]:
+    """Return the records of a DNS section for both list-style and linked Scapy layers."""
+    count = max(0, int(count))
+    if section is None:
+        return []
+    if isinstance(section, (list, tuple)):
+        return list(section[:count])
+    records = []
+    record = section
+    for _ in range(count):
+        if record is None or getattr(record, "name", None) == "NoPayload":
+            break
+        records.append(record)
+        record = getattr(record, "payload", None)
+    return records
+
+
+def _dns_text(value: Any) -> str:
+    """Render DNS names and record data as text."""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace").rstrip(".")
+    return str(value)
+
+
 def _import_scapy() -> Any:
     """Lazy import of Scapy to avoid import overhead when unused.
 
@@ -212,6 +248,7 @@ async def pcap_analyze(
         >>> print(result.data["protocol_distribution"])
     """
     validated = validate_file_path(pcap_path)
+    max_packets = _validate_max_packets(max_packets)
 
     try:
         scapy = _import_scapy()
@@ -325,6 +362,7 @@ async def pcap_list_connections(
         >>> print(result.data["connections"])
     """
     validated = validate_file_path(pcap_path)
+    max_packets = _validate_max_packets(max_packets)
 
     try:
         scapy = _import_scapy()
@@ -406,6 +444,7 @@ async def pcap_extract_dns(
         >>> print(result.data["unique_domains"])
     """
     validated = validate_file_path(pcap_path)
+    max_packets = _validate_max_packets(max_packets)
 
     try:
         scapy = _import_scapy()
@@ -469,26 +508,22 @@ async def pcap_extract_dns(
         # Extract responses (qr=1)
         if include_responses and dns.qr == 1 and dns.ancount > 0:
             try:
-                an = dns.an
-                while an:
-                    rtype = getattr(an, "type", None)
-                    rdata = None
-                    if rtype == 1:  # A record
-                        rdata = str(getattr(an, "rdata", ""))
-                    elif rtype == 28:  # AAAA record
-                        rdata = str(getattr(an, "rdata", ""))
-                    elif rtype == 16:  # TXT record
-                        rdata = str(getattr(an, "rdata", ""))
-
-                    if rdata:
-                        rrname = getattr(an, "rrname", b"")
-                        if isinstance(rrname, bytes):
-                            rrname = rrname.decode(errors="replace").rstrip(".")
-                        responses.append({"domain": rrname, "type": rtype, "rdata": rdata})
-
-                    an = getattr(an, "payload", None)
-                    if not an or an.name == "NoPayload":
-                        break
+                for record in _dns_records(dns.an, dns.ancount):
+                    rtype = getattr(record, "type", None)
+                    if rtype not in (1, 5, 16, 28):  # A, CNAME, TXT, AAAA
+                        continue
+                    rdata = getattr(record, "rdata", "")
+                    if isinstance(rdata, (list, tuple)):
+                        rdata = " ".join(_dns_text(item) for item in rdata)
+                    rdata_text = _dns_text(rdata)
+                    if rdata_text:
+                        responses.append(
+                            {
+                                "domain": _dns_text(getattr(record, "rrname", b"")),
+                                "type": rtype,
+                                "rdata": rdata_text,
+                            }
+                        )
             except Exception as exc:
                 logger.debug("DNS response parse error: %s", exc)
 
@@ -538,6 +573,7 @@ async def pcap_extract_c2(
         >>> print(result.data["suspected_c2_hosts"])
     """
     validated = validate_file_path(pcap_path)
+    max_packets = _validate_max_packets(max_packets)
 
     if not isinstance(beacon_threshold_sec, int) or isinstance(beacon_threshold_sec, bool):
         raise ValidationError("beacon_threshold_sec must be an integer")
@@ -713,6 +749,7 @@ async def pcap_reconstruct_stream(
         return failure("INVALID_PARAMETER", "src_port must be an integer between 0 and 65535")
 
     validated = validate_file_path(pcap_path)
+    max_packets = _validate_max_packets(max_packets)
 
     try:
         scapy = _import_scapy()

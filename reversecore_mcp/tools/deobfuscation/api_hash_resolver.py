@@ -16,7 +16,11 @@ from typing import Any
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout, parse_json_output
+from reversecore_mcp.core.r2_helpers import (
+    calculate_dynamic_timeout,
+    parse_json_output,
+    safe_parse_json_output,
+)
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.tools.deobfuscation.data.hash_algorithms import (
@@ -146,9 +150,9 @@ async def resolve_api_hashes_impl(
             continue
 
         pdf_output = await _run_r2_command(
-            safe_path, f"pdfj @ {offset}", timeout=min(calc_timeout, 10)
+            safe_path, f"af @ {offset}; pdfj @ {offset}", timeout=min(calc_timeout, 10)
         )
-        pdf_data = parse_json_output(pdf_output)
+        pdf_data = safe_parse_json_output(pdf_output)
         if not pdf_data or not isinstance(pdf_data, dict):
             continue
 
