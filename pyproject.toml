@@ -46,7 +46,7 @@ dependencies = [
     "pydantic>=2.13.0",
     "pydantic-settings>=2.0.0",
     "loguru>=0.7.0",
-    "orjson>=3.11.9",
+    "msgspec>=0.21.1",
     "regex>=2024.11.6",
 
     # Core functionality dependencies

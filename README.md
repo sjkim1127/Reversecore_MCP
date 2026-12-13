@@ -289,7 +289,7 @@ The `reversecore_mcp/core/` directory contains the shared infrastructure that al
 | `container.py` | Container/sandbox execution support |
 | `audit.py` | Audit logging |
 | `binary_cache.py` | Binary file caching |
-| `json_utils.py` | JSON serialization via orjson (3-5x faster than stdlib json) |
+| `json_utils.py` | JSON serialization via msgspec (faster than stdlib json) |
 | `logging_config.py` | Loguru-based structured logging |
 | `report_generator.py` | Report rendering engine (Markdown, PDF via xhtml2pdf) |
 | `resource_manager.py` | MCP resource lifecycle management |
@@ -1185,7 +1185,7 @@ reversecore_mcp/
 │   ├── container.py               # Container/sandbox execution
 │   ├── audit.py                   # Audit logging
 │   ├── binary_cache.py            # Binary file caching
-│   ├── json_utils.py              # orjson-backed JSON (3-5x faster)
+│   ├── json_utils.py              # msgspec-backed JSON
 │   ├── logging_config.py          # Loguru logging configuration
 │   ├── report_generator.py        # Report rendering (Markdown, PDF)
 │   ├── resource_manager.py        # MCP resource lifecycle

@@ -1,15 +1,13 @@
 """
-High-performance JSON utilities with orjson fallback.
+High-performance JSON utilities backed by msgspec.
 
 This module provides a drop-in replacement for the standard json module
-with automatic fallback. It uses orjson when available for 3-5x faster
-JSON parsing and serialization, falling back to the standard json module
-if orjson is not installed.
+with automatic fallback. It uses msgspec when available for fast JSON parsing
+and serialization, falling back to the standard json module if msgspec is not
+installed or cannot serialize a given object.
 
-Performance comparison:
-- orjson.loads(): ~3-5x faster than json.loads()
-- orjson.dumps(): ~3-5x faster than json.dumps()
-- Particularly impactful for large JSON objects and hot paths
+msgspec natively serializes some types that the standard json module rejects
+(set, bytes as base64, Decimal as string), so ``default`` is not called for them.
 """
 
 import json as _stdlib_json
@@ -17,22 +15,20 @@ from json import JSONDecodeError as JSONDecodeError
 from typing import Any
 
 try:
-    import orjson
+    import msgspec
 
-    _ORJSON_AVAILABLE = True
+    _MSGSPEC_AVAILABLE = True
 
     def loads(s: str | bytes) -> Any:
         """
-        Parse JSON with orjson (fast path).
-        Wraps orjson.JSONDecodeError ensuring compatibility with stdlib json.
+        Parse JSON with msgspec (fast path).
+
+        Raises the stdlib JSONDecodeError for any invalid input, including
+        invalid UTF-8 and excessive nesting.
         """
-        if isinstance(s, str):
-            s = s.encode("utf-8")
         try:
-            return orjson.loads(s)
-        except orjson.JSONDecodeError as e:
-            # Re-raise as stdlib JSONDecodeError for compatibility
-            # orjson error message usually contains position info at the end
+            return msgspec.json.decode(s)
+        except (msgspec.DecodeError, UnicodeError, RecursionError) as e:
             raise _stdlib_json.JSONDecodeError(str(e), str(s), 0) from e
 
     def dumps(
@@ -42,43 +38,37 @@ try:
         default: Any | None = None,
     ) -> str:
         """
-        Serialize object to JSON with orjson (fast path).
+        Serialize object to JSON with msgspec (fast path).
 
-        Note: orjson only supports 2-space indentation when indent is provided.
-        Any non-None indent value will result in 2-space pretty-printing.
-        This differs slightly from stdlib json which respects the exact indent value.
+        Note: only 2-space indentation is supported on the fast path.
+        Any non-None indent value results in 2-space pretty-printing.
 
-        Note: orjson always outputs UTF-8 (never escapes non-ASCII).
-        The ensure_ascii parameter is accepted for API compatibility but ignored.
+        Note: output is always UTF-8 (non-ASCII is not escaped).
+        The ensure_ascii parameter only applies to the stdlib fallback.
 
         Args:
             obj: Python object to serialize
             indent: If provided (any non-None value), pretty-print with 2-space indentation
-            ensure_ascii: Ignored (orjson always uses UTF-8). Kept for API compatibility.
-            default: Callable to serialize non-serializable objects (passed to stdlib as fallback)
+            ensure_ascii: Kept for API compatibility
+            default: Callable to serialize non-serializable objects
 
         Returns:
             JSON string
         """
         try:
-            option = orjson.OPT_INDENT_2 if indent is not None else 0
-            if default is not None:
-                result = orjson.dumps(obj, default=default, option=option)
-            elif option:
-                result = orjson.dumps(obj, option=option)
-            else:
-                result = orjson.dumps(obj)
-            # orjson returns bytes, convert to str for compatibility
+            result = msgspec.json.encode(obj, enc_hook=default)
+            if indent is not None:
+                result = msgspec.json.format(result, indent=2)
             return result.decode("utf-8")
-        except TypeError:
-            # orjson can't serialize some types, fall back to stdlib with default
+        except (TypeError, UnicodeError, msgspec.EncodeError):
+            # e.g. str/int subclasses or lone surrogates: let stdlib handle them
             return _stdlib_json.dumps(
                 obj, indent=indent, ensure_ascii=ensure_ascii, default=default
             )
 
 except ImportError:
     # Fallback to standard library json
-    _ORJSON_AVAILABLE = False
+    _MSGSPEC_AVAILABLE = False
 
     def loads(s: str | bytes) -> Any:
         """
@@ -115,15 +105,15 @@ except ImportError:
         return _stdlib_json.dumps(obj, indent=indent, ensure_ascii=ensure_ascii, default=default)
 
 
-def is_orjson_available() -> bool:
+def is_msgspec_available() -> bool:
     """
-    Check if orjson is available.
+    Check if msgspec is available.
 
     Returns:
-        True if orjson is installed and being used, False if using fallback
+        True if msgspec is installed and being used, False if using fallback
     """
-    return _ORJSON_AVAILABLE
+    return _MSGSPEC_AVAILABLE
 
 
 # For compatibility, expose the same interface as json module
-__all__ = ["loads", "dumps", "is_orjson_available", "JSONDecodeError"]
+__all__ = ["loads", "dumps", "is_msgspec_available", "JSONDecodeError"]

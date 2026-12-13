@@ -17,6 +17,7 @@ import markdown
 import nh3
 from xhtml2pdf import pisa
 
+from reversecore_mcp.core import json_utils
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.logging_config import get_logger
 
@@ -468,11 +469,8 @@ def convert_report(report_path: Path, output_format: str) -> Path:
 
     elif output_format == "json":
         output_path = cache_dir / f"{report_id}.json"
-        import orjson
-
         json_data = markdown_to_json(md_content, report_id)
-        with open(output_path, "wb") as f:
-            f.write(orjson.dumps(json_data, option=orjson.OPT_INDENT_2))
+        output_path.write_text(json_utils.dumps(json_data, indent=2), encoding="utf-8")
         return output_path
 
     else:

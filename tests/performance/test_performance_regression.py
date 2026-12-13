@@ -5,7 +5,7 @@ signature generation, file operations, BenchmarkRunner mock suite,
 corpus loader, scoring engine aggregation, and LIEF packer detection.
 
 Also includes quantitative micro-benchmarks:
-- orjson vs stdlib json high-speed serialization speedup (>= 4x) and sub-millisecond SLA on 5,000 items
+- msgspec vs stdlib json high-speed serialization speedup (>= 4x) and sub-millisecond SLA on 5,000 items
 - Compact 4-tuple disassembly schema token/byte size reduction (60-80+%)
 - Decompilation line windowing token reduction (60-90+%), sub-millisecond latency, and memory stability
 - Bounded xrefs token reduction (>= 70%)
@@ -30,7 +30,7 @@ from reversecore_mcp.benchmarks.corpus_loader import CorpusLoader
 from reversecore_mcp.benchmarks.models import ExecutionOptions
 from reversecore_mcp.benchmarks.runner import BenchmarkRunner
 from reversecore_mcp.benchmarks.scoring import ScoringEngine
-from reversecore_mcp.core import json_utils as orjson_utils
+from reversecore_mcp.core import json_utils as msgspec_utils
 from reversecore_mcp.core.result import PaginationMeta, ToolSuccess, success
 from reversecore_mcp.tools.analysis.die_tools import detect_packer_deep
 from reversecore_mcp.tools.analysis.lief_tools import parse_binary_with_lief
@@ -390,7 +390,7 @@ def test_benchmark_runner_filtered_suite_performance(benchmark):
 
 
 class TestSerializationMicroBenchmarks:
-    """Quantitative benchmarks measuring orjson speedup vs stdlib json."""
+    """Quantitative benchmarks measuring msgspec speedup vs stdlib json."""
 
     def _generate_payload(self, count: int) -> dict:
         """Generate realistic binary analysis payload with nested structures."""
@@ -422,15 +422,15 @@ class TestSerializationMicroBenchmarks:
         }
 
     @pytest.mark.parametrize("item_count", [500, 1000, 5000])
-    def test_orjson_vs_stdlib_json_speedup(self, item_count: int):
-        """Verify orjson demonstrates high throughput and speedup vs stdlib json."""
+    def test_msgspec_vs_stdlib_json_speedup(self, item_count: int):
+        """Verify msgspec demonstrates high throughput and speedup vs stdlib json."""
         payload = self._generate_payload(item_count)
         iterations = 30
 
         # Warmup
         for _ in range(5):
             stdlib_json.dumps(payload)
-            orjson_utils.dumps(payload)
+            msgspec_utils.dumps(payload)
 
         # Measure stdlib json.dumps
         t0 = time.perf_counter()
@@ -438,28 +438,28 @@ class TestSerializationMicroBenchmarks:
             stdlib_json.dumps(payload)
         t_stdlib = (time.perf_counter() - t0) / iterations
 
-        # Measure orjson_utils.dumps
+        # Measure msgspec_utils.dumps
         t1 = time.perf_counter()
         for _ in range(iterations):
-            orjson_utils.dumps(payload)
-        t_orjson = (time.perf_counter() - t1) / iterations
+            msgspec_utils.dumps(payload)
+        t_msgspec = (time.perf_counter() - t1) / iterations
 
-        speedup = t_stdlib / max(t_orjson, 1e-9)
+        speedup = t_stdlib / max(t_msgspec, 1e-9)
 
         print(
             f"\n[Payload {item_count} items] stdlib: {t_stdlib * 1000:.3f}ms | "
-            f"orjson: {t_orjson * 1000:.3f}ms | Speedup: {speedup:.2f}x"
+            f"msgspec: {t_msgspec * 1000:.3f}ms | Speedup: {speedup:.2f}x"
         )
 
-        # Verify orjson execution time SLA
-        assert t_orjson < 0.003, (
-            f"orjson serialization took {t_orjson * 1000:.3f}ms (must be < 3.0ms)"
+        # Verify msgspec execution time SLA
+        assert t_msgspec < 0.003, (
+            f"msgspec serialization took {t_msgspec * 1000:.3f}ms (must be < 3.0ms)"
         )
 
-        # Verify speedup (orjson is significantly faster than stdlib json)
-        assert speedup >= 2.5, f"orjson speedup {speedup:.2f}x was below expected target"
+        # Verify speedup (msgspec is significantly faster than stdlib json)
+        assert speedup >= 2.5, f"msgspec speedup {speedup:.2f}x was below expected target"
 
-    def test_orjson_5000_items_submillisecond_and_4x_speedup(self):
+    def test_msgspec_5000_items_submillisecond_and_4x_speedup(self):
         """Verify sub-millisecond serialization SLA (< 1.5ms) and >= 4x speedup on 5,000 items."""
         payload = self._generate_payload(5000)
         iterations = 50
@@ -467,7 +467,7 @@ class TestSerializationMicroBenchmarks:
         # Warmup
         for _ in range(10):
             stdlib_json.dumps(payload)
-            orjson_utils.dumps(payload)
+            msgspec_utils.dumps(payload)
 
         t0 = time.perf_counter()
         for _ in range(iterations):
@@ -476,21 +476,21 @@ class TestSerializationMicroBenchmarks:
 
         t1 = time.perf_counter()
         for _ in range(iterations):
-            orjson_utils.dumps(payload)
-        t_orjson = (time.perf_counter() - t1) / iterations
+            msgspec_utils.dumps(payload)
+        t_msgspec = (time.perf_counter() - t1) / iterations
 
-        speedup = t_stdlib / max(t_orjson, 1e-9)
+        speedup = t_stdlib / max(t_msgspec, 1e-9)
 
         print(
             f"\n[5,000 Items Benchmark] stdlib: {t_stdlib * 1000:.3f}ms | "
-            f"orjson: {t_orjson * 1000:.3f}ms | Speedup: {speedup:.2f}x"
+            f"msgspec: {t_msgspec * 1000:.3f}ms | Speedup: {speedup:.2f}x"
         )
 
         # 1. Sub-millisecond serialization threshold
-        assert t_orjson < 0.0015, f"5000 items took {t_orjson * 1000:.3f}ms (must be < 1.5ms)"
+        assert t_msgspec < 0.0015, f"5000 items took {t_msgspec * 1000:.3f}ms (must be < 1.5ms)"
 
         # 2. >= 4x speedup threshold
-        assert speedup >= 4.0, f"orjson speedup {speedup:.2f}x was below 4.0x target"
+        assert speedup >= 4.0, f"msgspec speedup {speedup:.2f}x was below 4.0x target"
 
 
 class TestDisassemblyCompactSchemaTokenReduction:
@@ -544,8 +544,8 @@ class TestDisassemblyCompactSchemaTokenReduction:
         """Verify compact 4-tuple schema achieves >= 60-80% token and byte reduction vs raw schema."""
         raw_dict, compact_dict = self._generate_disassembly_data(instr_count)
 
-        raw_str = orjson_utils.dumps(raw_dict)
-        compact_str = orjson_utils.dumps(compact_dict)
+        raw_str = msgspec_utils.dumps(raw_dict)
+        compact_str = msgspec_utils.dumps(compact_dict)
 
         raw_bytes = len(raw_str.encode("utf-8"))
         compact_bytes = len(compact_str.encode("utf-8"))
@@ -667,8 +667,8 @@ class TestBoundedXrefsTokenReduction:
         unbounded_xrefs = self._generate_hub_xrefs(total_callers)
         bounded_xrefs = unbounded_xrefs[:50]
 
-        unbounded_str = orjson_utils.dumps(unbounded_xrefs)
-        bounded_str = orjson_utils.dumps(bounded_xrefs)
+        unbounded_str = msgspec_utils.dumps(unbounded_xrefs)
+        bounded_str = msgspec_utils.dumps(bounded_xrefs)
 
         unbounded_bytes = len(unbounded_str.encode("utf-8"))
         bounded_bytes = len(bounded_str.encode("utf-8"))
@@ -715,7 +715,7 @@ class TestDoubleSerializationEliminationBenchmark:
         # 1. Double-serialization anti-pattern (legacy)
         # Result data is a formatted JSON string inside ToolSuccess
         double_serialized_success = ToolSuccess(data=stdlib_json.dumps(sample_dict, indent=2))
-        wire_double = orjson_utils.dumps(double_serialized_success.model_dump())
+        wire_double = msgspec_utils.dumps(double_serialized_success.model_dump())
 
         # 2. Optimized native dictionary representation
         # Result data is structured native dict
@@ -723,7 +723,7 @@ class TestDoubleSerializationEliminationBenchmark:
             sample_dict,
             pagination=PaginationMeta(has_more=False, total_items=100),
         )
-        wire_native = orjson_utils.dumps(native_success.model_dump())
+        wire_native = msgspec_utils.dumps(native_success.model_dump())
 
         wire_double_bytes = len(wire_double.encode("utf-8"))
         wire_native_bytes = len(wire_native.encode("utf-8"))
@@ -764,8 +764,8 @@ class TestDeterministicSHA256ResultCacheKey:
         }
 
         # Deterministic sorting
-        res1 = orjson_utils.dumps(dict(sorted(kwargs_order_1.items())))
-        res2 = orjson_utils.dumps(dict(sorted(kwargs_order_2.items())))
+        res1 = msgspec_utils.dumps(dict(sorted(kwargs_order_1.items())))
+        res2 = msgspec_utils.dumps(dict(sorted(kwargs_order_2.items())))
 
         key1 = hashlib.sha256(f"Radare2_disassemble_function::{res1}".encode()).hexdigest()
         key2 = hashlib.sha256(f"Radare2_disassemble_function::{res2}".encode()).hexdigest()
@@ -787,7 +787,7 @@ class TestDeterministicSHA256ResultCacheKey:
         t0 = time.perf_counter()
         for _ in range(iterations):
             s_dict = dict(sorted(kwargs.items()))
-            res = orjson_utils.dumps(s_dict)
+            res = msgspec_utils.dumps(s_dict)
             hashlib.sha256(f"tool_name::{res}".encode()).hexdigest()
         elapsed = (time.perf_counter() - t0) / iterations
 
