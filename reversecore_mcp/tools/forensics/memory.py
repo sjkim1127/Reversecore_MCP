@@ -438,14 +438,18 @@ async def memory_analyze(
 
     validated = validate_file_path(dump_path)
 
-    args: list[str] = []
+    # --symbol-dirs is a Volatility3 global option: after the plugin name it is
+    # rejected by the plugin's own argument parser.
+    global_args: list[str] = []
     if symbol_path:
         validated_sym = validate_file_path(symbol_path, read_only=True)
-        args.extend(["--symbol-dirs", str(validated_sym.parent)])
-    args.extend(plugin_args)
+        global_args.extend(["--symbol-dirs", str(validated_sym.parent)])
+    args = list(plugin_args)
 
     try:
-        data = await _run_vol3_async(str(validated), plugin, args or None)
+        data = await _run_vol3_async(
+            str(validated), plugin, args or None, global_args=global_args or None
+        )
         return success(
             {
                 "dump_path": str(validated),
@@ -731,7 +735,9 @@ async def memory_dump_module(
 
     workspace = get_workspace_config().workspace.resolve()
     if output_dir:
-        out_path = Path(output_dir).expanduser().resolve()
+        requested = Path(output_dir).expanduser()
+        # Relative paths are relative to the workspace, not the server's CWD
+        out_path = (requested if requested.is_absolute() else workspace / requested).resolve()
     else:
         out_path = (workspace / "forensics_dumps").resolve()
     if not out_path.is_relative_to(workspace):

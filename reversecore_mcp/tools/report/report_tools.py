@@ -14,6 +14,7 @@ import hashlib
 import logging
 import os
 import platform
+import re
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -68,6 +69,9 @@ def resolve_report_path(output_dir: Path, report_id: str) -> Path | None:
             continue
     return None
 
+
+# Plain "local@domain" only: no display names, commas, whitespace or control characters
+_EMAIL_ADDRESS_PATTERN = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\Z")
 
 __all__ = ["ReportTools"]
 
@@ -932,10 +936,14 @@ class ReportTools:
         # 빠른 연락처 이름을 이메일로 변환
         resolved_recipients = []
         for r in recipients:
-            if r in self.quick_contacts:
-                resolved_recipients.append(self.quick_contacts[r]["email"])
-            else:
-                resolved_recipients.append(r)
+            address = self.quick_contacts[r]["email"] if r in self.quick_contacts else r
+            if not _EMAIL_ADDRESS_PATTERN.match(address):
+                return {"success": False, "error": f"Invalid recipient address: {r!r}"}
+            resolved_recipients.append(address)
+        if not resolved_recipients:
+            return {"success": False, "error": "At least one recipient is required"}
+        if subject and any(c in subject for c in "\r\n"):
+            return {"success": False, "error": "Subject must not contain line breaks"}
 
         async with aiofiles.open(report_path, encoding="utf-8") as f:
             report_content = await f.read()
@@ -979,12 +987,15 @@ class ReportTools:
                 attachment = MIMEBase("application", "octet-stream")
                 attachment.set_payload(report_content.encode("utf-8"))
                 encoders.encode_base64(attachment)
-                attachment.add_header("Content-Disposition", f"attachment; filename={report_id}.md")
+                attachment.add_header(
+                    "Content-Disposition", "attachment", filename=f"{report_id}.md"
+                )
                 msg.attach(attachment)
 
             # 전송 (Native async SMTP - no thread pool blocking)
             await aiosmtplib.send(
                 msg,
+                recipients=resolved_recipients,
                 hostname=self.email_config.smtp_server,
                 port=self.email_config.smtp_port,
                 start_tls=self.email_config.use_tls,
@@ -1223,17 +1234,17 @@ def get_report_tools(
                     email_config=email_config,
                 )
 
-        # 환경변수에서 빠른 연락처 로드
-        env_contacts = load_quick_contacts_from_env()
-        _default_report_tools.quick_contacts.update(env_contacts)
+                # 환경변수에서 빠른 연락처 로드
+                env_contacts = load_quick_contacts_from_env()
+                _default_report_tools.quick_contacts.update(env_contacts)
 
-        # 로그 출력
-        logger.info("📋 ReportTools initialized:")
-        logger.info(f"   - Timezone: {_default_report_tools.default_timezone}")
-        logger.info(
-            f"   - Email: {'✅ Configured' if email_config.is_configured else '❌ Not configured'}"
-        )
-        logger.info(f"   - Quick contacts: {len(_default_report_tools.quick_contacts)}")
+                # 로그 출력
+                logger.info("📋 ReportTools initialized:")
+                logger.info(f"   - Timezone: {_default_report_tools.default_timezone}")
+                logger.info(
+                    f"   - Email: {'✅ Configured' if _default_report_tools.email_config.is_configured else '❌ Not configured'}"
+                )
+                logger.info(f"   - Quick contacts: {len(_default_report_tools.quick_contacts)}")
 
     return _default_report_tools
 

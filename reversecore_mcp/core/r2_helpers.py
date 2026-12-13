@@ -20,6 +20,7 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.execution import execute_subprocess_async
@@ -407,6 +408,19 @@ def extract_first_json(text: str) -> str | None:
             i += 1
 
     return None
+
+
+def safe_parse_json_output(output: str) -> Any:
+    """Like ``parse_json_output`` but returns None when the output holds no valid JSON.
+
+    Radare2 prints nothing for a command that has no result (for example ``pdfj``
+    at an address that is not analyzed yet), which is not an error for callers
+    that iterate over many functions.
+    """
+    try:
+        return parse_json_output(output)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return None
 
 
 def parse_json_output(output: str):

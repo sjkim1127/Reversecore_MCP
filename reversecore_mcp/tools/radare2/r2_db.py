@@ -19,11 +19,13 @@ Available tools (MCP-registered):
 """
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -193,6 +195,21 @@ def _get_db_sync() -> sqlite3.Connection:
     return db
 
 
+@contextlib.contextmanager
+def _db_session() -> Iterator[sqlite3.Connection]:
+    """Yield a connection that is committed (or rolled back) and then closed.
+
+    ``with sqlite3.connect(...)`` only manages the transaction; it never closes the
+    connection, which leaks the file handle and the WAL/SHM descriptors.
+    """
+    db = _get_db_sync()
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
 def _sha256(path: Path) -> str:
     """Return the SHA-256 hex digest of *path*."""
     h = hashlib.sha256()
@@ -208,7 +225,7 @@ def _sha256(path: Path) -> str:
 
 
 def _list_structures_sync(bh: str, limit: int, offset: int) -> tuple[list[dict], int]:
-    with _get_db_sync() as db:
+    with _db_session() as db:
         total_items = db.execute(
             "SELECT COUNT(*) FROM structures WHERE binary_hash=?", (bh,)
         ).fetchone()[0]
@@ -258,7 +275,7 @@ async def r2_list_structures(
 
 
 def _get_structure_sync(bh: str, name: str) -> dict | None:
-    with _get_db_sync() as db:
+    with _db_session() as db:
         cursor = db.execute(
             "SELECT name, fields_json, created_at FROM structures WHERE binary_hash=? AND name=?",
             (bh, name),
@@ -297,7 +314,7 @@ async def r2_get_structure(
 
 
 def _create_structure_sync(bh: str, name: str, fields_json: str) -> None:
-    with _get_db_sync() as db:
+    with _db_session() as db:
         db.execute(
             "INSERT INTO structures(binary_hash, name, fields_json) VALUES(?,?,?) "
             "ON CONFLICT(binary_hash, name) DO UPDATE SET fields_json=excluded.fields_json",
@@ -354,7 +371,7 @@ async def r2_create_structure(
 
 
 def _list_types_sync(bh: str, limit: int, offset: int) -> tuple[list[dict], int]:
-    with _get_db_sync() as db:
+    with _db_session() as db:
         total_items = db.execute(
             "SELECT COUNT(*) FROM types WHERE binary_hash=?", (bh,)
         ).fetchone()[0]
@@ -439,7 +456,7 @@ async def r2_list_types(
 def _list_bookmarks_sync(
     bh: str, category: str | None, limit: int, offset: int
 ) -> tuple[list[dict], int]:
-    with _get_db_sync() as db:
+    with _db_session() as db:
         if category:
             total_items = db.execute(
                 "SELECT COUNT(*) FROM bookmarks WHERE binary_hash=? AND category=?",
@@ -504,7 +521,7 @@ async def r2_list_bookmarks(
 
 
 def _add_bookmark_sync(bh: str, address: str, comment: str, category: str) -> None:
-    with _get_db_sync() as db:
+    with _db_session() as db:
         db.execute(
             "INSERT INTO bookmarks(binary_hash, address, comment, category) VALUES(?,?,?,?) "
             "ON CONFLICT(binary_hash, address) DO UPDATE SET comment=excluded.comment, category=excluded.category",
@@ -635,7 +652,7 @@ async def r2_read_memory(
 
 
 def _get_cached_result_sync(bh: str, cache_key: str) -> dict | None:
-    with _get_db_sync() as db:
+    with _db_session() as db:
         cursor = db.execute(
             "SELECT result_json FROM analysis_cache "
             "WHERE binary_hash=? AND cache_key=? AND (expires_at IS NULL OR expires_at > ?)",
@@ -656,7 +673,7 @@ def _set_cached_result_sync(
     now = time.time()
     expires_at = now + ttl if ttl else None
 
-    with _get_db_sync() as db:
+    with _db_session() as db:
         db.execute(
             """
             INSERT INTO analysis_cache (binary_hash, tool_name, cache_key, result_json, created_at, expires_at)
@@ -707,7 +724,7 @@ async def invalidate_cache(file_path: str) -> int:
     """Invalidate all cache entries for a given file."""
 
     def _invalidate(bh: str) -> int:
-        with _get_db_sync() as db:
+        with _db_session() as db:
             cursor = db.execute("DELETE FROM analysis_cache WHERE binary_hash=?", (bh,))
             return cursor.rowcount
 
@@ -721,7 +738,7 @@ async def invalidate_cache(file_path: str) -> int:
 def purge_expired_cache() -> int:
     """Remove expired cache entries from the database (sync)."""
     try:
-        with _get_db_sync() as db:
+        with _db_session() as db:
             cursor = db.execute(
                 "DELETE FROM analysis_cache WHERE expires_at IS NOT NULL AND expires_at <= ?",
                 (time.time(),),
@@ -788,7 +805,7 @@ def save_transferred_annotations_sync(
     if not transfers:
         return 0
 
-    with _get_db_sync() as db:
+    with _db_session() as db:
         saved = 0
         for item in transfers:
             content_json = (
@@ -841,7 +858,7 @@ def list_transferred_annotations_sync(
     target_hash: str, status: str | None = None, limit: int = 50, offset: int = 0
 ) -> tuple[list[dict[str, Any]], int]:
     """List transferred annotations for a target binary with pagination."""
-    with _get_db_sync() as db:
+    with _db_session() as db:
         if status:
             total = db.execute(
                 "SELECT COUNT(*) FROM annotation_transfers WHERE target_binary_hash=? AND status=?",
@@ -913,7 +930,7 @@ def apply_transferred_annotation_sync(
     transfer_id: int, verified: bool = True
 ) -> dict[str, Any] | None:
     """Accept or reject a suggested transferred annotation."""
-    with _get_db_sync() as db:
+    with _db_session() as db:
         row = db.execute(
             """
             SELECT id, source_binary_hash, target_binary_hash, source_function,
@@ -960,7 +977,7 @@ def apply_transferred_annotation_sync(
 
 def get_transferred_annotation_sync(transfer_id: int) -> dict[str, Any] | None:
     """Retrieve a single transferred annotation record by ID."""
-    with _get_db_sync() as db:
+    with _db_session() as db:
         row = db.execute(
             """
             SELECT id, source_binary_hash, target_binary_hash, source_function,
@@ -1006,7 +1023,7 @@ def export_annotations_sync(bh: str) -> dict[str, list[dict[str, Any]]]:
     Returns:
         Dict with ``bookmarks``, ``structures`` and ``types`` lists (unpaginated).
     """
-    with _get_db_sync() as db:
+    with _db_session() as db:
         bookmarks = [
             {
                 "address": r["address"],
@@ -1073,7 +1090,7 @@ def import_annotations_sync(
         "types": {"imported": 0, "unchanged": 0},
         "conflicts": [],
     }
-    with _get_db_sync() as db:
+    with _db_session() as db:
         for b in bookmarks:
             addr = str(b.get("address", ""))
             if not addr:

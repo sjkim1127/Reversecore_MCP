@@ -14,7 +14,11 @@ from typing import Any
 
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout, parse_json_output
+from reversecore_mcp.core.r2_helpers import (
+    calculate_dynamic_timeout,
+    parse_json_output,
+    safe_parse_json_output,
+)
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
@@ -129,7 +133,7 @@ async def deobfuscate_strings_impl(
         functions = [{"offset": function_address, "name": str(function_address)}]
     else:
         afl_output = await _run_r2_command(safe_path, "aa; aflj", timeout=calc_timeout)
-        functions = parse_json_output(afl_output) or []
+        functions = safe_parse_json_output(afl_output) or []
 
     func_limit = min(len(functions), 100) if functions else 0
 
@@ -140,9 +144,9 @@ async def deobfuscate_strings_impl(
         if f_offset is None:
             continue
 
-        pdf_cmd = f"pdfj @ {f_offset}"
+        pdf_cmd = f"af @ {f_offset}; pdfj @ {f_offset}"
         pdf_output = await _run_r2_command(safe_path, pdf_cmd, timeout=min(calc_timeout, 10))
-        pdf_data = parse_json_output(pdf_output)
+        pdf_data = safe_parse_json_output(pdf_output)
         if not pdf_data or not isinstance(pdf_data, dict):
             continue
 
