@@ -1,7 +1,7 @@
 """Tier 5 Adversarial Micro-Benchmarks & Token Hardening Challenge Suite.
 
 Empirically tests and stress-tests Milestone 4 claims:
-1. High-speed orjson serialization throughput (>= 4x speedup, sub-millisecond latency under heavy loads up to 30k items).
+1. High-speed msgspec serialization throughput (>= 4x speedup, sub-millisecond latency under heavy loads up to 30k items).
 2. Deeply nested payloads, Unicode/extreme character handling, fallback robustness, concurrent serialization bursts.
 3. Token & byte reduction metrics across compact 4-tuple disassembly, windowed decompilation, bounded xrefs, and double-serialization elimination.
 4. Information fidelity preservation across token-optimized schemas.
@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from reversecore_mcp.core import json_utils as orjson_utils
+from reversecore_mcp.core import json_utils as msgspec_utils
 from reversecore_mcp.core.result import PaginationMeta, ToolSuccess, success
 
 
@@ -31,12 +31,12 @@ def estimate_tokens(text: str) -> int:
 
 
 # ===========================================================================
-# 1. Adversarial orjson Serialization Benchmarks
+# 1. Adversarial msgspec Serialization Benchmarks
 # ===========================================================================
 
 
 class TestAdversarialOrjsonSerialization:
-    """Adversarial stress-testing of orjson vs stdlib json under extreme payloads."""
+    """Adversarial stress-testing of msgspec vs stdlib json under extreme payloads."""
 
     def _generate_adversarial_payload(self, count: int) -> dict[str, Any]:
         """Generate realistic large-scale binary analysis payload."""
@@ -96,7 +96,7 @@ class TestAdversarialOrjsonSerialization:
         }
 
     @pytest.mark.parametrize("item_count", [500, 2000, 10000, 30000])
-    def test_orjson_speedup_and_submillisecond_scaling(self, item_count: int):
+    def test_msgspec_speedup_and_submillisecond_scaling(self, item_count: int):
         """Verify >= 4x speedup and sub-millisecond serialization on heavy payloads."""
         payload = self._generate_adversarial_payload(item_count)
         iterations = 20 if item_count <= 2000 else 10
@@ -107,31 +107,31 @@ class TestAdversarialOrjsonSerialization:
             stdlib_json.dumps(payload)
         t_stdlib = (time.perf_counter() - t0) / iterations
 
-        # Benchmark orjson
+        # Benchmark msgspec
         t1 = time.perf_counter()
         for _ in range(iterations):
-            orjson_utils.dumps(payload)
-        t_orjson = (time.perf_counter() - t1) / iterations
+            msgspec_utils.dumps(payload)
+        t_msgspec = (time.perf_counter() - t1) / iterations
 
-        speedup = t_stdlib / max(t_orjson, 1e-9)
+        speedup = t_stdlib / max(t_msgspec, 1e-9)
 
         print(
             f"\n[Adversarial Payload {item_count:5d} items] "
-            f"stdlib: {t_stdlib * 1000:7.3f}ms | orjson: {t_orjson * 1000:7.3f}ms | Speedup: {speedup:5.2f}x"
+            f"stdlib: {t_stdlib * 1000:7.3f}ms | msgspec: {t_msgspec * 1000:7.3f}ms | Speedup: {speedup:5.2f}x"
         )
 
         # Assertions
-        # 1. orjson must be significantly faster (at least 3.5x - 6x)
+        # 1. msgspec must be significantly faster (at least 3.5x - 6x)
         assert speedup >= 3.5, f"Expected speedup >= 3.5x, got {speedup:.2f}x"
 
-        # 2. For standard payload (500 - 2000 items), orjson must be sub-millisecond (< 1.0ms)
+        # 2. For standard payload (500 - 2000 items), msgspec must be sub-millisecond (< 1.0ms)
         if item_count <= 2000:
-            assert t_orjson < 0.001, (
-                f"Expected sub-millisecond latency for {item_count} items, got {t_orjson * 1000:.3f}ms"
+            assert t_msgspec < 0.001, (
+                f"Expected sub-millisecond latency for {item_count} items, got {t_msgspec * 1000:.3f}ms"
             )
 
-    def test_orjson_deeply_nested_and_unicode_stress(self):
-        """Test orjson roundtrip with deeply nested structures, Unicode, escape sequences."""
+    def test_msgspec_deeply_nested_and_unicode_stress(self):
+        """Test msgspec roundtrip with deeply nested structures, Unicode, escape sequences."""
         nested: dict[str, Any] = {"level": 50, "value": "deep_core"}
         for level in range(49, 0, -1):
             nested = {
@@ -143,16 +143,16 @@ class TestAdversarialOrjsonSerialization:
                 "float_val": 1.23456789e-5,
             }
 
-        serialized = orjson_utils.dumps(nested)
-        deserialized = orjson_utils.loads(serialized)
+        serialized = msgspec_utils.dumps(nested)
+        deserialized = msgspec_utils.loads(serialized)
 
         assert deserialized["level"] == 1
         assert deserialized["unicode_sample"] == "reverse_한국어_日本語_русский_🚀_1"
         assert deserialized["large_int"] == 2**62 + 1
         assert deserialized["child"]["child"]["level"] == 3
 
-    def test_orjson_fallback_on_unsupported_types(self):
-        """Verify json_utils.dumps falls back cleanly when objects are not natively supported by orjson."""
+    def test_msgspec_fallback_on_unsupported_types(self):
+        """Verify json_utils.dumps falls back cleanly when objects are not natively supported by msgspec."""
 
         class CustomAnalysisMetadata:
             def __init__(self, name: str, tags: set[str]):
@@ -165,19 +165,19 @@ class TestAdversarialOrjsonSerialization:
         payload = {"meta": CustomAnalysisMetadata("test_target", {"elf", "x86_64", "stripped"})}
 
         # Passing a default serializer should work via fallback without crashing
-        res = orjson_utils.dumps(payload, default=lambda o: o.to_dict())
-        parsed = orjson_utils.loads(res)
+        res = msgspec_utils.dumps(payload, default=lambda o: o.to_dict())
+        parsed = msgspec_utils.loads(res)
         assert parsed["meta"]["name"] == "test_target"
         assert set(parsed["meta"]["tags"]) == {"elf", "x86_64", "stripped"}
 
-    def test_orjson_concurrent_serialization_burst(self):
+    def test_msgspec_concurrent_serialization_burst(self):
         """Stress-test thread-safety and speedup under 32 concurrent worker threads."""
         payload = self._generate_adversarial_payload(1000)
 
-        def serialize_orjson_task():
+        def serialize_msgspec_task():
             t0 = time.perf_counter()
             for _ in range(50):
-                orjson_utils.dumps(payload)
+                msgspec_utils.dumps(payload)
             return (time.perf_counter() - t0) / 50
 
         def serialize_stdlib_task():
@@ -187,22 +187,22 @@ class TestAdversarialOrjsonSerialization:
             return (time.perf_counter() - t0) / 50
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
-            f_orjson = [executor.submit(serialize_orjson_task) for _ in range(32)]
+            f_msgspec = [executor.submit(serialize_msgspec_task) for _ in range(32)]
             f_stdlib = [executor.submit(serialize_stdlib_task) for _ in range(32)]
-            latencies_orjson = [f.result() for f in f_orjson]
+            latencies_msgspec = [f.result() for f in f_msgspec]
             latencies_stdlib = [f.result() for f in f_stdlib]
 
-        avg_orjson_ms = (sum(latencies_orjson) / len(latencies_orjson)) * 1000
+        avg_msgspec_ms = (sum(latencies_msgspec) / len(latencies_msgspec)) * 1000
         avg_stdlib_ms = (sum(latencies_stdlib) / len(latencies_stdlib)) * 1000
-        concurrent_speedup = avg_stdlib_ms / max(avg_orjson_ms, 1e-9)
+        concurrent_speedup = avg_stdlib_ms / max(avg_msgspec_ms, 1e-9)
 
         print(
             f"\n[Concurrent Serialization (32 workers)] "
-            f"stdlib: {avg_stdlib_ms:.3f}ms | orjson: {avg_orjson_ms:.3f}ms | Speedup: {concurrent_speedup:.2f}x"
+            f"stdlib: {avg_stdlib_ms:.3f}ms | msgspec: {avg_msgspec_ms:.3f}ms | Speedup: {concurrent_speedup:.2f}x"
         )
         assert concurrent_speedup >= 3.0, f"Concurrent speedup {concurrent_speedup:.2f}x < 3.0x"
-        assert avg_orjson_ms < 3.0, (
-            f"Average serialization latency {avg_orjson_ms:.3f}ms exceeded 3ms"
+        assert avg_msgspec_ms < 3.0, (
+            f"Average serialization latency {avg_msgspec_ms:.3f}ms exceeded 3ms"
         )
 
 
@@ -256,8 +256,8 @@ class TestAdversarialTokenReduction:
             ],
         }
 
-        verbose_wire = orjson_utils.dumps(verbose_dict)
-        compact_wire = orjson_utils.dumps(compact_dict)
+        verbose_wire = msgspec_utils.dumps(verbose_dict)
+        compact_wire = msgspec_utils.dumps(compact_dict)
 
         v_bytes = len(verbose_wire)
         c_bytes = len(compact_wire)
@@ -341,8 +341,8 @@ class TestAdversarialTokenReduction:
         bounded_limit = 50
         bounded_xrefs = unbounded_xrefs[:bounded_limit]
 
-        unbounded_str = orjson_utils.dumps(unbounded_xrefs)
-        bounded_str = orjson_utils.dumps(bounded_xrefs)
+        unbounded_str = msgspec_utils.dumps(unbounded_xrefs)
+        bounded_str = msgspec_utils.dumps(bounded_xrefs)
 
         u_tok = estimate_tokens(unbounded_str)
         b_tok = estimate_tokens(bounded_str)
@@ -383,13 +383,13 @@ class TestAdversarialTokenReduction:
 
         # Double serialization: nested json string inside ToolSuccess
         double_payload = ToolSuccess(data=stdlib_json.dumps(diff_payload, indent=2))
-        double_wire = orjson_utils.dumps(double_payload.model_dump())
+        double_wire = msgspec_utils.dumps(double_payload.model_dump())
 
         # Native dict inside ToolSuccess
         native_payload = success(
             diff_payload, pagination=PaginationMeta(has_more=False, total_items=300)
         )
-        native_wire = orjson_utils.dumps(native_payload.model_dump())
+        native_wire = msgspec_utils.dumps(native_payload.model_dump())
 
         d_bytes = len(double_wire)
         n_bytes = len(native_wire)
@@ -435,7 +435,7 @@ class TestAdversarialCacheKeyDeterminism:
         }
 
         # Generate canonical hash
-        s_canonical = orjson_utils.dumps(dict(sorted(base_kwargs.items())))
+        s_canonical = msgspec_utils.dumps(dict(sorted(base_kwargs.items())))
         canonical_key = hashlib.sha256(f"Radare2_disassemble::{s_canonical}".encode()).hexdigest()
 
         keys_list = list(base_kwargs.keys())
@@ -447,7 +447,7 @@ class TestAdversarialCacheKeyDeterminism:
             rng.shuffle(shuffled_keys)
             permuted_dict = {k: base_kwargs[k] for k in shuffled_keys}
 
-            s_permuted = orjson_utils.dumps(dict(sorted(permuted_dict.items())))
+            s_permuted = msgspec_utils.dumps(dict(sorted(permuted_dict.items())))
             permuted_key = hashlib.sha256(f"Radare2_disassemble::{s_permuted}".encode()).hexdigest()
 
             assert permuted_key == canonical_key, (
@@ -464,7 +464,7 @@ class TestAdversarialCacheKeyDeterminism:
                 "page_size": 50 + (i % 50),
                 "format": "compact" if i % 2 == 0 else "raw",
             }
-            s = orjson_utils.dumps(dict(sorted(kwargs.items())))
+            s = msgspec_utils.dumps(dict(sorted(kwargs.items())))
             k = hashlib.sha256(f"tool_{i % 5}::{s}".encode()).hexdigest()
             hashes.add(k)
 
@@ -486,7 +486,7 @@ class TestAdversarialCacheKeyDeterminism:
         iterations = 10000
         t0 = time.perf_counter()
         for _ in range(iterations):
-            s = orjson_utils.dumps(dict(sorted(kwargs.items())))
+            s = msgspec_utils.dumps(dict(sorted(kwargs.items())))
             hashlib.sha256(f"Radare2_tool::{s}".encode()).hexdigest()
         elapsed_per_op_us = ((time.perf_counter() - t0) / iterations) * 1e6
 

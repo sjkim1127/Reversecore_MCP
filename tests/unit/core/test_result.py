@@ -300,7 +300,7 @@ class TestSerializationAndTokenEfficiency:
         assert '\\"similarity\\"' not in serialized
         assert '"similarity":0.95' in serialized or '"similarity": 0.95' in serialized
 
-    def test_orjson_fast_path_compatibility(self):
+    def test_msgspec_fast_path_compatibility(self):
         from reversecore_mcp.core import json_utils as json
 
         large_payload = {

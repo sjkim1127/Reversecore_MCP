@@ -1,7 +1,7 @@
 """Milestone 3 Empirical Adversarial Test Suite for Output Schema & Serialization.
 
 Verifies:
-1. High-speed `orjson` serialization vs stdlib `json` across large binary payloads (5,000+ items).
+1. High-speed `msgspec` serialization vs stdlib `json` across large binary payloads (5,000+ items).
 2. Elimination of double-serialization in `diff_tools.py` (native dicts instead of escaped strings).
 3. Serialization resilience on non-serializable objects (custom classes, sets, bytearrays, NaN/Infinity, 64-bit/large ints) via `json_utils`.
 4. Verification of all 10 migrated modules using standardized `json_utils`.
@@ -30,19 +30,19 @@ pytestmark = pytest.mark.security
 
 
 # ============================================================================
-# 1. orjson vs stdlib json Performance & Parity Across Large Binary Payloads
+# 1. msgspec vs stdlib json Performance & Parity Across Large Binary Payloads
 # ============================================================================
 
 
 class TestOrjsonPerformanceAndParityAdversarial:
-    """Adversarial stress-testing and empirical benchmarking of orjson vs stdlib json."""
+    """Adversarial stress-testing and empirical benchmarking of msgspec vs stdlib json."""
 
-    def test_orjson_availability(self):
-        """Verify that orjson is installed, enabled, and active in json_utils."""
-        assert json_utils.is_orjson_available() is True
+    def test_msgspec_availability(self):
+        """Verify that msgspec is installed, enabled, and active in json_utils."""
+        assert json_utils.is_msgspec_available() is True
 
-    def test_orjson_vs_stdlib_dumps_benchmark_5000_items(self):
-        """Empirical benchmark: verify orjson dumps throughput is significantly faster (>1.8x compact, >5.0x indent)."""
+    def test_msgspec_vs_stdlib_dumps_benchmark_5000_items(self):
+        """Empirical benchmark: verify msgspec dumps throughput is significantly faster (>1.8x compact, >5.0x indent)."""
         # Generate 5,000 realistic disassembly records
         payload_5000 = [
             {
@@ -94,8 +94,8 @@ class TestOrjsonPerformanceAndParityAdversarial:
         )
         assert speedup_fmt >= 5.0, f"Expected formatted speedup >= 5.0x, got {speedup_fmt:.2f}x"
 
-    def test_orjson_vs_stdlib_loads_benchmark_5000_items(self):
-        """Empirical benchmark: verify orjson loads throughput is faster than stdlib loads."""
+    def test_msgspec_vs_stdlib_loads_benchmark_5000_items(self):
+        """Empirical benchmark: verify msgspec loads throughput is faster than stdlib loads."""
         payload_5000 = [
             {
                 "name": f"sym.func_{i:05d}",
@@ -134,7 +134,7 @@ class TestOrjsonPerformanceAndParityAdversarial:
         assert std_load_time / fast_load_bytes_time >= 1.5
 
     def test_json_parity_roundtrip(self):
-        """Verify perfect round-trip data fidelity between orjson and stdlib json."""
+        """Verify perfect round-trip data fidelity between msgspec and stdlib json."""
         complex_payload = {
             "strings": ["hello", "world", "reverse engineering", "\x00\x01\x1f\n\t"],
             "integers": [0, -1, 42, 2**31 - 1, -(2**31)],

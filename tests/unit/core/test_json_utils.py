@@ -86,9 +86,9 @@ class TestJSONUtils:
         parsed = json_utils.loads(json_str)
         assert parsed == original
 
-    def test_is_orjson_available(self):
-        """Test is_orjson_available() returns bool."""
-        result = json_utils.is_orjson_available()
+    def test_is_msgspec_available(self):
+        """Test is_msgspec_available() returns bool."""
+        result = json_utils.is_msgspec_available()
         assert isinstance(result, bool)
         # Just verify it returns something, actual value depends on installation
 
@@ -109,7 +109,7 @@ class TestJSONUtils:
     def test_performance_note(self):
         """Verify performance characteristics (documentation test)."""
         # This test documents the expected performance benefit
-        # When orjson is available: 3-5x faster than stdlib json
+        # When msgspec is available: 3-5x faster than stdlib json
         # When not available: fallback to stdlib json (same performance)
 
         obj = {"data": list(range(1000)), "nested": [{"key": i} for i in range(100)]}
@@ -129,8 +129,8 @@ class TestJSONUtils:
             f"JSON serialization too slow: {duration}s (max: {MAX_EXPECTED_SERIALIZATION_TIME}s)"
         )
 
-        # Log whether we're using orjson or fallback
-        print(f"\nUsing orjson: {json_utils.is_orjson_available()}")
+        # Log whether we're using msgspec or fallback
+        print(f"\nUsing msgspec: {json_utils.is_msgspec_available()}")
         print(f"Serialization time for 100 iterations: {duration:.3f}s")
 
     def test_json_decode_error_import(self):
@@ -192,8 +192,8 @@ class TestJSONUtils:
         assert parsed == obj
 
     def test_dumps_typeerror_fallback_to_stdlib(self):
-        """When orjson raises TypeError, dumps falls back to stdlib with default."""
-        # set() is not JSON-serializable by orjson; default lets stdlib handle it
+        """When msgspec raises TypeError, dumps falls back to stdlib with default."""
+        # set() is not JSON-serializable by msgspec; default lets stdlib handle it
         obj = {"tag": "custom", "data": {1, 2, 3}}
         result = json_utils.dumps(
             obj,
@@ -217,13 +217,13 @@ class TestJSONUtils:
         assert parsed["path"] == str(path)
         assert parsed["time"] in (str(now), now.isoformat())
 
-    def test_fallback_when_orjson_unavailable(self, monkeypatch):
-        """Test fallback implementation when orjson is not installed."""
+    def test_fallback_when_msgspec_unavailable(self, monkeypatch):
+        """Test fallback implementation when msgspec is not installed."""
         import sys
         from importlib import reload
 
-        # Block orjson
-        monkeypatch.setitem(sys.modules, "orjson", None)
+        # Block msgspec
+        monkeypatch.setitem(sys.modules, "msgspec", None)
 
         # Reload json_utils to trigger the ImportError block
         from reversecore_mcp.core import json_utils as ju
@@ -231,7 +231,7 @@ class TestJSONUtils:
         reload(ju)
 
         try:
-            assert not ju.is_orjson_available()
+            assert not ju.is_msgspec_available()
 
             # Test basic functions in fallback mode
             obj = {"key": "value", "list": [1, 2, 3]}
@@ -251,8 +251,8 @@ class TestJSONUtils:
             serialized_custom = ju.dumps(custom_obj, default=list)
             assert ju.loads(serialized_custom) == [1, 2]
         finally:
-            # Restore orjson and reload back to normal
+            # Restore msgspec and reload back to normal
             monkeypatch.undo()
-            if "orjson" in sys.modules and sys.modules["orjson"] is None:
-                del sys.modules["orjson"]
+            if "msgspec" in sys.modules and sys.modules["msgspec"] is None:
+                del sys.modules["msgspec"]
             reload(ju)

@@ -671,7 +671,7 @@ class TestSchemaSerializationAdversarialStress:
         assert p2_rebuilt == p2
 
     def test_tool_success_serialization_resilience(self):
-        """Verify ToolSuccess with PaginationMeta serializes cleanly through orjson."""
+        """Verify ToolSuccess with PaginationMeta serializes cleanly through msgspec."""
         meta = PaginationMeta(has_more=True, next_cursor="50", total_items=100)
         res = success(
             {"items": list(range(50))},

@@ -124,8 +124,8 @@ def test_json_utils_exposes_jsondecodeerror():
         pass
 
 
-def test_json_utils_decode_error_with_orjson():
-    """Test that JSONDecodeError works correctly when orjson is available."""
+def test_json_utils_decode_error_with_msgspec():
+    """Test that JSONDecodeError works correctly when msgspec is available."""
     from reversecore_mcp.core import json_utils
 
     # Test invalid JSON
