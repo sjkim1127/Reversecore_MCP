@@ -41,11 +41,32 @@ C_HOOK_TEMPLATE = r"""
 #include <arpa/inet.h>
 #include <unistd.h>
 
+/* Platform glue.
+ * Linux (LD_PRELOAD): the hooks carry the real symbol names and the originals are
+ * found with dlsym(RTLD_NEXT).
+ * macOS (DYLD_INSERT_LIBRARIES): dlsym(RTLD_NEXT) returns NULL under the flat
+ * namespace, so hooks are registered in a __DATA,__interpose table instead. dyld
+ * does not interpose calls made from the interposing image itself, so calling the
+ * plain symbol from inside a hook reaches the original function. */
+#ifdef __APPLE__
+#include <sys/ptrace.h>
+#define HOOK_FN(n) rc_hook_##n
+#define RC_INTERPOSE(n) \
+    __attribute__((used)) static struct { const void *hook; const void *orig; } \
+    rc_interpose_##n __attribute__((section("__DATA,__interpose"))) = \
+    { (const void *)(unsigned long)&rc_hook_##n, (const void *)(unsigned long)&n }
+#define RC_RESOLVE(var, n) ((var) = (n))
+#else
+#define HOOK_FN(n) n
+#define RC_INTERPOSE(n)
+#define RC_RESOLVE(var, n) do { if (!(var)) (var) = dlsym(RTLD_NEXT, #n); } while (0)
+#endif
+
 /* The log file must be opened with the REAL fopen: calling the hooked fopen from
  * here would recurse forever. */
 static FILE* (*real_fopen(void))(const char *, const char *) {
     static FILE* (*fn)(const char *, const char *) = NULL;
-    if (!fn) fn = (FILE* (*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");
+    RC_RESOLVE(fn, fopen);
     return fn;
 }
 
@@ -84,32 +105,32 @@ static void log_string_event(const char *api, const char *key, const char *value
 }
 
 /* Intercept fopen */
-FILE* fopen(const char *pathname, const char *mode) {
+FILE* HOOK_FN(fopen)(const char *pathname, const char *mode) {
     FILE* (*orig_fopen)(const char *, const char *) = real_fopen();
     log_string_event("fopen", "path", pathname, "mode", mode);
     return orig_fopen ? orig_fopen(pathname, mode) : NULL;
 }
 
 /* Intercept system */
-int system(const char *command) {
+int HOOK_FN(system)(const char *command) {
     static int (*orig_system)(const char *) = NULL;
-    if (!orig_system) orig_system = dlsym(RTLD_NEXT, "system");
+    RC_RESOLVE(orig_system, system);
     log_string_event("system", "command", command, NULL, NULL);
     return orig_system ? orig_system(command) : -1;
 }
 
 /* Intercept execve */
-int execve(const char *pathname, char *const argv[], char *const envp[]) {
+int HOOK_FN(execve)(const char *pathname, char *const argv[], char *const envp[]) {
     static int (*orig_execve)(const char *, char *const[], char *const[]) = NULL;
-    if (!orig_execve) orig_execve = dlsym(RTLD_NEXT, "execve");
+    RC_RESOLVE(orig_execve, execve);
     log_string_event("execve", "pathname", pathname, NULL, NULL);
     return orig_execve ? orig_execve(pathname, argv, envp) : -1;
 }
 
 /* Intercept connect (IPv4) */
-int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
+int HOOK_FN(connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
     static int (*orig_connect)(int, const struct sockaddr *, socklen_t) = NULL;
-    if (!orig_connect) orig_connect = dlsym(RTLD_NEXT, "connect");
+    RC_RESOLVE(orig_connect, connect);
     /* Only read sockaddr_in fields when the caller really passed that much memory */
     if (addr && addrlen >= sizeof(struct sockaddr_in) && addr->sa_family == AF_INET) {
         FILE *f = get_hook_log();
@@ -125,7 +146,12 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 }
 
 /* Anti-debugging bypass: spoof ptrace to always succeed */
+#ifdef __APPLE__
+int rc_hook_ptrace(int request, pid_t pid, caddr_t addr, int data) {
+#else
 long ptrace(int request, pid_t pid, void *addr, void *data) {
+#endif
+    (void)pid; (void)addr; (void)data;
     FILE *f = get_hook_log();
     if (f) {
         fprintf(f, "{\"api\":\"ptrace\",\"request\":%d,\"spoofed\":true}\n", request);
@@ -133,6 +159,12 @@ long ptrace(int request, pid_t pid, void *addr, void *data) {
     }
     return 0; // Pretend debugger check passed cleanly
 }
+
+RC_INTERPOSE(fopen);
+RC_INTERPOSE(system);
+RC_INTERPOSE(execve);
+RC_INTERPOSE(connect);
+RC_INTERPOSE(ptrace);
 """
 
 SUPPORTED_APIS = ["fopen", "system", "execve", "connect", "ptrace"]

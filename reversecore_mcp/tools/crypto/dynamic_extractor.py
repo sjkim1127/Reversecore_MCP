@@ -37,6 +37,28 @@ CRYPTO_HOOK_TEMPLATE = r"""
 #include <string.h>
 #include <dlfcn.h>
 
+/* Platform glue.
+ * Linux (LD_PRELOAD): hooks carry the real symbol names; originals come from
+ * dlsym(RTLD_NEXT).
+ * macOS (DYLD_INSERT_LIBRARIES): dlsym(RTLD_NEXT) returns NULL under the flat
+ * namespace, so hooks are registered in a __DATA,__interpose table. dyld does not
+ * interpose calls made from the interposing image itself, so calling the plain
+ * symbol inside a hook reaches the original. OpenSSL symbols are declared
+ * weak_import and resolved with -undefined dynamic_lookup, so this library does not
+ * depend on any OpenSSL install; hooks for symbols the target lacks stay inert. */
+#ifdef __APPLE__
+#define HOOK_FN(n) rc_hook_##n
+#define RC_INTERPOSE(n) \
+    __attribute__((used)) static struct { const void *hook; const void *orig; } \
+    rc_interpose_##n __attribute__((section("__DATA,__interpose"))) = \
+    { (const void *)(unsigned long)&rc_hook_##n, (const void *)(unsigned long)&n }
+#define RC_RESOLVE(var, n) ((var) = (n))
+#else
+#define HOOK_FN(n) n
+#define RC_INTERPOSE(n)
+#define RC_RESOLVE(var, n) do { if (!(var)) (var) = dlsym(RTLD_NEXT, #n); } while (0)
+#endif
+
 #define MAX_KEY_BYTES 64
 #define MAX_IV_BYTES 32
 #define MAX_DATA_PREVIEW 64
@@ -60,6 +82,16 @@ static void write_hex_field(FILE* f, const unsigned char* buf, size_t len, size_
     }
     fprintf(f, "\"");
 }
+
+#ifdef __APPLE__
+extern int EVP_EncryptInit_ex(void*, const void*, void*, const unsigned char*, const unsigned char*) __attribute__((weak_import));
+extern int EVP_DecryptInit_ex(void*, const void*, void*, const unsigned char*, const unsigned char*) __attribute__((weak_import));
+extern int EVP_CipherInit_ex(void*, const void*, void*, const unsigned char*, const unsigned char*, int) __attribute__((weak_import));
+extern int EVP_EncryptUpdate(void*, unsigned char*, int*, const unsigned char*, int) __attribute__((weak_import));
+extern int EVP_DecryptUpdate(void*, unsigned char*, int*, const unsigned char*, int) __attribute__((weak_import));
+extern int AES_set_encrypt_key(const unsigned char*, const int, void*) __attribute__((weak_import));
+extern int AES_set_decrypt_key(const unsigned char*, const int, void*) __attribute__((weak_import));
+#endif
 
 /* JSON-escape an identifier coming from the target process (cipher names). */
 static void write_json_string(FILE* f, const char* s) {
@@ -133,25 +165,25 @@ static void log_evp_init(const char* api_name, void* ctx, const void* type, cons
     fclose(f);
 }
 
-int EVP_EncryptInit_ex(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv) {
+int HOOK_FN(EVP_EncryptInit_ex)(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv) {
     static int (*orig_fn)(void*, const void*, void*, const unsigned char*, const unsigned char*) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_EncryptInit_ex");
+    RC_RESOLVE(orig_fn, EVP_EncryptInit_ex);
     int ret = orig_fn ? orig_fn(ctx, type, impl, key, iv) : 0;
     log_evp_init("EVP_EncryptInit_ex", ctx, type, key, iv, 1);
     return ret;
 }
 
-int EVP_DecryptInit_ex(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv) {
+int HOOK_FN(EVP_DecryptInit_ex)(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv) {
     static int (*orig_fn)(void*, const void*, void*, const unsigned char*, const unsigned char*) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_DecryptInit_ex");
+    RC_RESOLVE(orig_fn, EVP_DecryptInit_ex);
     int ret = orig_fn ? orig_fn(ctx, type, impl, key, iv) : 0;
     log_evp_init("EVP_DecryptInit_ex", ctx, type, key, iv, 0);
     return ret;
 }
 
-int EVP_CipherInit_ex(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv, int enc) {
+int HOOK_FN(EVP_CipherInit_ex)(void* ctx, const void* type, void* impl, const unsigned char* key, const unsigned char* iv, int enc) {
     static int (*orig_fn)(void*, const void*, void*, const unsigned char*, const unsigned char*, int) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_CipherInit_ex");
+    RC_RESOLVE(orig_fn, EVP_CipherInit_ex);
     int ret = orig_fn ? orig_fn(ctx, type, impl, key, iv, enc) : 0;
     log_evp_init("EVP_CipherInit_ex", ctx, type, key, iv, enc);
     return ret;
@@ -167,16 +199,16 @@ static void log_evp_update(const char* api_name, const unsigned char* in, int in
     fclose(f);
 }
 
-int EVP_EncryptUpdate(void* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
+int HOOK_FN(EVP_EncryptUpdate)(void* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
     static int (*orig_fn)(void*, unsigned char*, int*, const unsigned char*, int) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_EncryptUpdate");
+    RC_RESOLVE(orig_fn, EVP_EncryptUpdate);
     log_evp_update("EVP_EncryptUpdate", in, inl);
     return orig_fn ? orig_fn(ctx, out, outl, in, inl) : 0;
 }
 
-int EVP_DecryptUpdate(void* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
+int HOOK_FN(EVP_DecryptUpdate)(void* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
     static int (*orig_fn)(void*, unsigned char*, int*, const unsigned char*, int) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "EVP_DecryptUpdate");
+    RC_RESOLVE(orig_fn, EVP_DecryptUpdate);
     log_evp_update("EVP_DecryptUpdate", in, inl);
     return orig_fn ? orig_fn(ctx, out, outl, in, inl) : 0;
 }
@@ -192,16 +224,16 @@ static void log_aes_key(const char* api_name, const unsigned char* userKey, int 
     fclose(f);
 }
 
-int AES_set_encrypt_key(const unsigned char* userKey, const int bits, void* key) {
+int HOOK_FN(AES_set_encrypt_key)(const unsigned char* userKey, const int bits, void* key) {
     static int (*orig_fn)(const unsigned char*, const int, void*) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "AES_set_encrypt_key");
+    RC_RESOLVE(orig_fn, AES_set_encrypt_key);
     log_aes_key("AES_set_encrypt_key", userKey, bits);
     return orig_fn ? orig_fn(userKey, bits, key) : -1;
 }
 
-int AES_set_decrypt_key(const unsigned char* userKey, const int bits, void* key) {
+int HOOK_FN(AES_set_decrypt_key)(const unsigned char* userKey, const int bits, void* key) {
     static int (*orig_fn)(const unsigned char*, const int, void*) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "AES_set_decrypt_key");
+    RC_RESOLVE(orig_fn, AES_set_decrypt_key);
     log_aes_key("AES_set_decrypt_key", userKey, bits);
     return orig_fn ? orig_fn(userKey, bits, key) : -1;
 }
@@ -220,6 +252,15 @@ static const char* cc_alg_name(uint32_t alg) {
     }
 }
 
+#ifdef __APPLE__
+/* Prototypes for the interposed originals (CommonCrypto.h is not included, so these
+ * must not clash with it; the enum arguments are plain 32-bit values in the ABI). */
+extern int32_t CCCrypt(uint32_t, uint32_t, uint32_t, const void*, size_t, const void*,
+                       const void*, size_t, void*, size_t, size_t*);
+extern int32_t CCCryptorCreate(uint32_t, uint32_t, uint32_t, const void*, size_t,
+                               const void*, void**);
+#endif
+
 /* IV size in bytes for a CommonCrypto algorithm. ECB mode and RC4 take no IV. */
 static size_t cc_iv_len(uint32_t alg, uint32_t options) {
     const uint32_t kCCOptionECBMode = 0x0002;
@@ -227,7 +268,7 @@ static size_t cc_iv_len(uint32_t alg, uint32_t options) {
     return alg == 0 ? 16 : 8;  /* AES block is 16 bytes; DES/3DES/CAST/RC2/Blowfish are 8 */
 }
 
-int32_t CCCrypt(
+int32_t HOOK_FN(CCCrypt)(
     uint32_t op, uint32_t alg, uint32_t options,
     const void* key, size_t keyLength, const void* iv,
     const void* dataIn, size_t dataInLength,
@@ -238,7 +279,7 @@ int32_t CCCrypt(
         const void*, size_t, const void*,
         const void*, size_t, void*, size_t, size_t*
     ) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "CCCrypt");
+    RC_RESOLVE(orig_fn, CCCrypt);
     FILE* f = get_crypto_log();
     if (f) {
         fprintf(f, "{\"api\":\"CCCrypt\",\"algorithm\":\"%s\",\"op\":%u,\"key_bits\":%zu,\"key_hex\":",
@@ -254,12 +295,12 @@ int32_t CCCrypt(
     return orig_fn ? orig_fn(op, alg, options, key, keyLength, iv, dataIn, dataInLength, dataOut, dataOutAvailable, dataOutMoved) : -1;
 }
 
-int32_t CCCryptorCreate(
+int32_t HOOK_FN(CCCryptorCreate)(
     uint32_t op, uint32_t alg, uint32_t options,
     const void* key, size_t keyLength, const void* iv, void** cryptorRef
 ) {
     static int32_t (*orig_fn)(uint32_t, uint32_t, uint32_t, const void*, size_t, const void*, void**) = NULL;
-    if (!orig_fn) orig_fn = dlsym(RTLD_NEXT, "CCCryptorCreate");
+    RC_RESOLVE(orig_fn, CCCryptorCreate);
     FILE* f = get_crypto_log();
     if (f) {
         fprintf(f, "{\"api\":\"CCCryptorCreate\",\"algorithm\":\"%s\",\"op\":%u,\"key_bits\":%zu,\"key_hex\":",
@@ -272,6 +313,16 @@ int32_t CCCryptorCreate(
     }
     return orig_fn ? orig_fn(op, alg, options, key, keyLength, iv, cryptorRef) : -1;
 }
+
+RC_INTERPOSE(EVP_EncryptInit_ex);
+RC_INTERPOSE(EVP_DecryptInit_ex);
+RC_INTERPOSE(EVP_CipherInit_ex);
+RC_INTERPOSE(EVP_EncryptUpdate);
+RC_INTERPOSE(EVP_DecryptUpdate);
+RC_INTERPOSE(AES_set_encrypt_key);
+RC_INTERPOSE(AES_set_decrypt_key);
+RC_INTERPOSE(CCCrypt);
+RC_INTERPOSE(CCCryptorCreate);
 """
 
 HOOKED_CRYPTO_APIS = [
@@ -313,7 +364,16 @@ def compile_crypto_hook(workspace: Path) -> tuple[Path | None, Path, str | None]
 
     compile_cmd: list[str] = [compiler]
     if is_darwin:
-        compile_cmd.extend(["-dynamiclib", "-o", str(tmp_lib), str(c_path), "-ldl"])
+        compile_cmd.extend(
+            [
+                "-dynamiclib",
+                "-Wl,-undefined,dynamic_lookup",
+                "-o",
+                str(tmp_lib),
+                str(c_path),
+                "-ldl",
+            ]
+        )
     else:
         compile_cmd.extend(["-shared", "-fPIC", "-o", str(tmp_lib), str(c_path), "-ldl"])
 
@@ -505,8 +565,6 @@ async def extract_crypto_keys_dynamic(
         preload_var: str(lib_path),
         "REVERSECORE_CRYPTO_LOG": str(log_file),
     }
-    if is_darwin:
-        safe_env["DYLD_FORCE_FLAT_NAMESPACE"] = "1"
 
     cmd = [str(validated_path), *args_list]
     timed_out = False

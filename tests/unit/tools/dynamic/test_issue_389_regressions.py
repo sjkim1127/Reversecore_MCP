@@ -31,7 +31,7 @@ def test_hook_log_uses_real_fopen():
 
 def test_hook_connect_checks_addrlen_and_always_closes():
     src = api_hooker.C_HOOK_TEMPLATE
-    connect = src[src.index("int connect(") : src.index("long ptrace(")]
+    connect = src[src.index("int HOOK_FN(connect)(") : src.index("long ptrace(")]
     assert "addrlen >= sizeof(struct sockaddr_in)" in connect
     # The log is opened only after the family check, so non-IPv4 calls leak nothing
     assert connect.index("AF_INET") < connect.index("get_hook_log()")
@@ -98,6 +98,57 @@ def test_hook_runs_without_recursion_and_escapes_json(tmp_path):
     assert len(records) == len(log.read_text().splitlines())  # no forged/split lines
 
 
+# ------------------------------------------------------------ macOS interpose (#398)
+def test_hook_templates_register_interpose_tables_for_macos():
+    for n in ("fopen", "system", "execve", "connect", "ptrace"):
+        assert f"RC_INTERPOSE({n});" in api_hooker.C_HOOK_TEMPLATE
+    for n in ("CCCrypt", "CCCryptorCreate", "EVP_EncryptInit_ex", "AES_set_encrypt_key"):
+        assert f"RC_INTERPOSE({n});" in dynamic_extractor.CRYPTO_HOOK_TEMPLATE
+    # dlsym(RTLD_NEXT) is Linux-only now; macOS resolves originals via the interposee
+    assert 'section("__DATA,__interpose")' in api_hooker.C_HOOK_TEMPLATE
+    assert 'section("__DATA,__interpose")' in dynamic_extractor.CRYPTO_HOOK_TEMPLATE
+
+
+@pytest.mark.skipif(platform.system() != "Darwin" or not HAS_CC, reason="macOS only")
+def test_macos_api_hook_logs_and_forwards_original_calls(tmp_path):
+    lib, err = api_hooker.compile_api_hook(tmp_path)
+    assert lib is not None, err
+    prog = tmp_path / "t.c"
+    prog.write_text(
+        "#include <stdio.h>\n#include <stdlib.h>\nint main(void){"
+        ' FILE*f=fopen("/etc/hosts","r"); if(!f) return 2; fclose(f);'
+        ' return system("exit 7") == (7 << 8) ? 0 : 3; }\n'
+    )
+    exe = tmp_path / "t"
+    subprocess.run(["clang", str(prog), "-o", str(exe)], check=True)
+    log = tmp_path / "log.jsonl"
+    env = {**os.environ, "DYLD_INSERT_LIBRARIES": str(lib), "REVERSECORE_HOOK_LOG": str(log)}
+    proc = subprocess.run([str(exe)], env=env, timeout=10)
+    assert proc.returncode == 0  # original fopen/system ran, not just the logger
+    apis = log.read_text().splitlines()
+    assert any('"api":"fopen"' in line and "/etc/hosts" in line for line in apis)
+    assert any('"api":"system"' in line for line in apis)
+
+
+@pytest.mark.skipif(platform.system() != "Darwin" or not HAS_CC, reason="macOS only")
+def test_macos_crypto_hook_logs_cccrypt_and_forwards(tmp_path):
+    lib, _, err = dynamic_extractor.compile_crypto_hook(tmp_path)
+    assert lib is not None, err
+    prog = tmp_path / "t.c"
+    prog.write_text(
+        "#include <stdio.h>\n#include <CommonCrypto/CommonCryptor.h>\n"
+        'int main(void){ unsigned char key[16]="0123456789abcdef", iv[16]={0}, in[16]={1}, out[64];'
+        " size_t n=0; int r=CCCrypt(kCCEncrypt,kCCAlgorithmAES,kCCOptionPKCS7Padding,key,16,iv,in,16,out,64,&n);"
+        " return (r==0 && n==32) ? 0 : 1; }\n"
+    )
+    exe = tmp_path / "t"
+    subprocess.run(["clang", str(prog), "-o", str(exe)], check=True)
+    log = tmp_path / "crypto.jsonl"
+    env = {**os.environ, "DYLD_INSERT_LIBRARIES": str(lib), "REVERSECORE_CRYPTO_LOG": str(log)}
+    assert subprocess.run([str(exe)], env=env, timeout=10).returncode == 0
+    assert "30313233343536373839616263646566" in log.read_text()
+
+
 # ------------------------------------------------------------ dynamic_extractor
 def test_crypto_hook_has_no_fixed_size_reads_or_removed_macros():
     src = dynamic_extractor.CRYPTO_HOOK_TEMPLATE
@@ -115,7 +166,7 @@ def test_crypto_hook_never_leaks_file_handles():
         "AES_set_encrypt_key",
         "AES_set_decrypt_key",
     ):
-        body = src[src.index(f"int {api}(") : src.index(f"int {api}(") + 400]
+        body = src[src.index(f"int HOOK_FN({api})(") : src.index(f"int HOOK_FN({api})(") + 400]
         assert "get_crypto_log()" not in body  # logging moved into helpers that close the file
 
 
@@ -123,13 +174,14 @@ def test_crypto_hook_never_leaks_file_handles():
 def test_crypto_hook_compiles_without_warnings(tmp_path):
     cc = shutil.which("clang") or shutil.which("gcc")
     (tmp_path / "h.c").write_text(dynamic_extractor.CRYPTO_HOOK_TEMPLATE)
-    flag = "-dynamiclib" if platform.system() == "Darwin" else "-shared"
+    darwin = platform.system() == "Darwin"
+    flags = ["-dynamiclib", "-Wl,-undefined,dynamic_lookup"] if darwin else ["-shared"]
     proc = subprocess.run(
         [
             cc,
             "-Wall",
             "-Wextra",
-            flag,
+            *flags,
             "-fPIC",
             "-o",
             str(tmp_path / "h.lib"),
