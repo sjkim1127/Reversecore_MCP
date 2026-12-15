@@ -9,7 +9,7 @@ This guide helps AI agents understand the codebase structure and be immediately 
 - **Language**: Python 3.10+
 - **Framework**: [FastMCP](https://github.com/jlowin/fastmcp) 2.13.1+
 - **Architecture**: Layered (Prompts → Tools → Core Infrastructure → External Tools)
-- **Test Coverage**: 55%+ with 700+ tests
+- **Test Coverage**: 85%+ with 3,800+ tests
 - **Key External Dependencies**: Radare2 (disassembly/emulation), YARA (detection)
 
 ## Quick Commands
@@ -61,7 +61,7 @@ pytest tests/integration/ -v
 # Specific test with coverage
 pytest tests/unit/test_cli_tools.py::TestRunFile::test_success -v
 
-# Check coverage threshold (must exceed 54%)
+# Check coverage threshold (must be at least 85%)
 pytest --cov-report=term-missing
 ```
 
@@ -80,6 +80,10 @@ isort reversecore_mcp/
 # Auto-fix all issues
 ruff check --fix reversecore_mcp/
 black reversecore_mcp/
+
+# Refresh tool/test/coverage numbers quoted in README*.md and this file
+# (CI runs `--check` and fails when they drift from the code)
+python scripts/sync_docs_stats.py --write
 ```
 
 ## Architecture
@@ -276,7 +280,7 @@ logger.error(f"Error: {e}")  # Auto-includes stack trace
 - Mark tests with `@pytest.mark.unit` or `@pytest.mark.integration`
 - Slow tests should be marked `@pytest.mark.slow`
 - Test data goes in `tests/fixtures/` (binary samples, YARA rules, etc.)
-- Minimum coverage threshold is 54% (enforced in `pytest.ini`)
+- Minimum coverage threshold is 85% (enforced in `pytest.ini`)
 
 See [Testing Guide](docs/development/testing.md) for detailed test patterns.
 

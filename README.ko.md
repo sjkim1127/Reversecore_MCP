@@ -20,8 +20,8 @@
 [![CI/CD](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml/badge.svg)](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-3086%20passed-brightgreen)](#testing)
-[![Coverage](https://img.shields.io/badge/coverage-88%25-green)](#testing)
+[![Tests](https://img.shields.io/badge/tests-3800%2B%20passed-brightgreen)](#testing)
+[![Coverage](https://img.shields.io/badge/coverage-86%25-green)](#testing)
 [![FastMCP](https://img.shields.io/badge/FastMCP-3.4.11-purple)](https://github.com/jlowin/fastmcp)
 [![PyPI](https://img.shields.io/pypi/v/reversecore-mcp)](https://pypi.org/project/reversecore-mcp/)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-blue)](https://github.com/sjkim1127/Reversecore_MCP/pkgs/container/reversecore_mcp)
@@ -34,7 +34,7 @@
 
 <br />
 
-**[빠른 시작](#-빠른-시작-quick-start) · [보안 분석 워크플로우](#️-3대-보안-분석-워크플로우) · [분석 가능 대상](#-분석-가능한-타깃-what-you-can-analyze) · [컨텍스트 최적화](#-컨텍스트-효율성-tiered-router-compact-schema--paging) · [도구 카탈로그 (186개)](#tool-catalog-186-tools) · [FAQ](#-자주-묻는-질문-faq)**
+**[빠른 시작](#-빠른-시작-quick-start) · [보안 분석 워크플로우](#️-3대-보안-분석-워크플로우) · [분석 가능 대상](#-분석-가능한-타깃-what-you-can-analyze) · [컨텍스트 최적화](#-컨텍스트-효율성-tiered-router-compact-schema--paging) · [도구 카탈로그 (196개)](#tool-catalog-196-tools) · [FAQ](#-자주-묻는-질문-faq)**
 
 </div>
 
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/sjkim1127/Reversecore_MCP/main/inst
 npx skills add sjkim1127/Reversecore_MCP
 ```
 
-> 💡 **LLM 컨텍스트 토큰 비용 94.4% 절감:** `pipx run reversecore-mcp setup --tiered`를 실행하면 일상 핵심 보안 도구 15개 + 8개 도메인 서브 에이전트 라우터를 노출하면서 186개 전체 도구를 온디맨드로 호출할 수 있습니다.
+> 💡 **LLM 컨텍스트 토큰 비용 92.0% 절감:** `pipx run reversecore-mcp setup --tiered`를 실행하면 일상 핵심 보안 도구 15개 + 8개 도메인 서브 에이전트 라우터를 노출하면서 196개 전체 도구를 온디맨드로 호출할 수 있습니다.
 
 > 🧬 **관련 프로젝트: [Fission](https://github.com/fission-systems/Fission).** Reversecore MCP는 기존 분석 엔진(radare2, r2ghidra, YARA, LIEF, Capstone 등)을 AI 에이전트에 연결합니다. 같은 저자의 Fission은 그다음 단계로, 자체 엔진(SLEIGH 컴파일러, C 디컴파일러, p-code 에뮬레이터, 퍼저)을 갖춘 Rust 바이너리 분석 툴킷입니다. `verify` 명령은 디컴파일된 C를 원래 기계어와 나란히 실행해 확인합니다. 모든 명령이 버전 관리되는 JSON 계약으로 답하고, `fission_cli mcp`로 자체 MCP 서버를 제공합니다. 둘 중 하나만 써도, 함께 써도 됩니다.
 
@@ -61,7 +61,7 @@ npx skills add sjkim1127/Reversecore_MCP
 
 ## Reversecore MCP란 무엇인가요?
 
-**Reversecore MCP**는 **186개의 전문 리버스 엔지니어링·악성코드 분석·취약점 연구·디지털 포렌식 도구**를 단일 인터페이스로 통합한 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 서버입니다.
+**Reversecore MCP**는 **196개의 전문 리버스 엔지니어링·악성코드 분석·취약점 연구·디지털 포렌식 도구**를 단일 인터페이스로 통합한 [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) 서버입니다.
 
 디스어셈블러, 디컴파일러, YARA 스캐너, 메모리/네트워크 포렌식 도구의 복잡한 명령어를 일일이 다룰 필요 없이 자연어로 보안 분석 목표를 지시할 수 있습니다:
 
@@ -189,7 +189,7 @@ ASan/GDB 크래시 로그나 논리 폭탄(Logic Bomb)이 숨겨진 패킹 바�
 
 | 최적화 계층 | 활성화 방법 | 토큰 절감 효과 및 동작 방식 |
 |---|---|---|
-| **1. Tiered Router 모드** | `REVERSECORE_PROFILE=tiered`<br>*(또는 `reversecore-mcp setup --tiered`)* | **프롬프트 토큰 오버헤드 -94.4% 절감.** 일상 핵심 도구 12개 + 라우터 도구 3개(`call_expert_agent`, `search_tools`, `execute_domain_tool`)만 노출하며, 8개 도메인 전문 서브 에이전트(`vulnerability_hunter`, `forensics`, `malware_analyst`, `deobfuscator`, `symbolic_engine`, `diff_analyst`, `source_auditor`, `modern_runtime`)를 통해 186개 전체 도구를 온디맨드로 호출합니다. |
+| **1. Tiered Router 모드** | `REVERSECORE_PROFILE=tiered`<br>*(또는 `reversecore-mcp setup --tiered`)* | **프롬프트 토큰 오버헤드 -92.0% 절감.** 일상 핵심 도구 15개 + 라우터 도구 3개(`call_expert_agent`, `search_tools`, `execute_domain_tool`)만 노출하며, 8개 도메인 전문 서브 에이전트(`vulnerability_hunter`, `forensics`, `malware_analyst`, `deobfuscator`, `symbolic_engine`, `diff_analyst`, `source_auditor`, `modern_runtime`)를 통해 196개 전체 도구를 온디맨드로 호출합니다. |
 | **2. Compact Schema 프로필** | `REVERSECORE_SCHEMA_PROFILE=compact` | **`tools/list` 페이로드 약 65% 축소.** 장황한 독스트링 예시를 제거하고 깊은 `anyOf`/`oneOf` 유니온을 평탄화하며 스키마 깊이를 최대 10으로 제한합니다(서버 측 Pydantic 검증은 100% 동일하게 유지). |
 | **3. Summary-First Paging** | `r2_decompile`, `Radare2_disassemble*`, `Radare2_list_strings`, `memory_extract_strings` 호출 시 `detail="summary"` 전달 | 핵심 요약 정보와 함께 `evidence_id` 핸들(`ev_<12-hex>`)을 반환합니다. 이후 `inspect_analysis_view(evidence_id, facet, offset, limit, filter_query)`로 필요한 라인·문자열·함수 페이지만 정밀 조회합니다. |
 | **4. 온디맨드 가이드 검색** | 내장 도구: `search_guidance` & `read_guidance_section` | 시스템 프롬프트에 수만 줄의 매뉴얼을 넣는 대신, 에이전트가 필요한 순간에만 내장 플레이북(`playbook:target-routing`, `playbook:go-rust-reversing`, `playbook:electron-asar`, `playbook:unity-il2cpp`, `playbook:epistemological-discipline`)을 검색해 읽습니다. |
@@ -203,12 +203,12 @@ ASan/GDB 크래시 로그나 논리 폭탄(Logic Bomb)이 숨겨진 패킹 바�
 
 | 프로필 (`REVERSECORE_PROFILE`) | 노출 도구 수 | 스키마 크기 | Full 대비 컨텍스트 절감 | 권장 사용 시나리오 |
 |---|:---:|:---:|:---:|---|
-| `tiered` | **15** | ~11.5 KB | **-94.4%** (~28,500 토큰) | ⚡ **일상 대화형 보안 분석** (12개 코어 도구 + 8개 서브 에이전트 라우터) |
-| `full` | **186** | 144.2 KB | 기준 (0%) | 전체 엔터프라이즈 리버스 엔지니어링 & 보안 스위트 |
-| `vuln-research` | **138** | 96.4 KB | **-33.1%** (~10,000 토큰) | 퍼징, ASan 크래시 분류, CVE 헌팅, 익스플로잇 연구 |
-| `static` | **132** | 91.2 KB | **-36.8%** (~11,100 토큰) | 디스어셈블리, 디컴파일(r2ghidra), LIEF, 모던 런타임 정적 분석 |
-| `malware` | **100** | 76.5 KB | **-46.9%** (~14,100 토큰) | 위협 분류, YARA 스캔, 난독화 해제, 안티 분석 탐지 |
-| `forensics` | **81** | 51.8 KB | **-64.1%** (~19,300 토큰) | 메모리 포렌식(Volatility3), 네트워크 PCAP(Scapy), 디스크 분석 |
+| `tiered` | **18** | ~12.8 KB | **-92.0%** (~38,000 토큰) | ⚡ **일상 대화형 보안 분석** (15개 코어 도구 + 8개 서브 에이전트 라우터) |
+| `full` | **196** | 161.2 KB | 기준 (0%) | 전체 엔터프라이즈 리버스 엔지니어링 & 보안 스위트 |
+| `vuln-research` | **141** | 109.0 KB | **-32.4%** (~13,400 토큰) | 퍼징, ASan 크래시 분류, CVE 헌팅, 익스플로잇 연구 |
+| `static` | **135** | 103.4 KB | **-35.9%** (~14,800 토큰) | 디스어셈블리, 디컴파일(r2ghidra), LIEF, 모던 런타임 정적 분석 |
+| `malware` | **110** | 106.2 KB | **-34.1%** (~14,100 토큰) | 위협 분류, YARA 스캔, 난독화 해제, 안티 분석 탐지 |
+| `forensics` | **84** | 62.7 KB | **-61.1%** (~25,200 토큰) | 메모리 포렌식(Volatility3), 네트워크 PCAP(Scapy), 디스크 분석 |
 
 ---
 
