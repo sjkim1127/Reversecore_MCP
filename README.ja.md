@@ -4,7 +4,10 @@
 
 <br />
 
-<img src="icon.svg" alt="Reversecore MCP" width="440" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="icon-dark.svg">
+  <img src="icon.svg" alt="Reversecore MCP" width="440" />
+</picture>
 
 # Reversecore MCP
 

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 600" width="880" height="600" role="img" aria-labelledby="t d">
+  <title id="t">Reversecore MCP</title>
+  <desc id="d">A hexagonal core split into a circuit-trace half and a binary-digit half, above the Reversecore wordmark.</desc>
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5CC8FF"/>
+      <stop offset="1" stop-color="#B39DFF"/>
+    </linearGradient>
+    <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5CB8FF"/>
+      <stop offset="1" stop-color="#B39DFF"/>
+    </linearGradient>
+    <clipPath id="left"><rect x="0" y="0" width="440" height="600"/></clipPath>
+    <clipPath id="right"><rect x="440" y="0" width="440" height="600"/></clipPath>
+    <!-- Hexagon centred on (440, 235), circumradius 170 -->
+    <path id="hex" d="M440 65 L587.2 150 L587.2 320 L440 405 L292.8 320 L292.8 150 Z"/>
+  </defs>
+
+  <!-- Core body -->
+  <use href="#hex" fill="url(#brand)" fill-opacity="0.2"/>
+  <use href="#hex" fill="none" stroke="url(#brand)" stroke-width="12" stroke-linejoin="round"/>
+
+  <!-- Left half: circuit traces -->
+  <g clip-path="url(#left)" fill="none" stroke="#5CC8FF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M440 120 H392 L362 150 V190 L336 216"/>
+    <path d="M440 175 H405 L385 195 V240 H340"/>
+    <path d="M440 235 H400"/>
+    <path d="M440 295 H392 L372 275 H340"/>
+    <path d="M440 350 H395 L362 317 V292"/>
+  </g>
+  <g clip-path="url(#left)" fill="#5CC8FF">
+    <circle cx="336" cy="216" r="9"/>
+    <circle cx="340" cy="240" r="9"/>
+    <circle cx="400" cy="235" r="9"/>
+    <circle cx="340" cy="275" r="9"/>
+    <circle cx="362" cy="292" r="9"/>
+  </g>
+
+  <!-- Right half: binary digits -->
+  <g clip-path="url(#right)" fill="#CBB8FF" font-family="'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace" font-weight="700" font-size="40" text-anchor="middle">
+    <text x="488" y="152">1</text><text x="540" y="152">0</text>
+    <text x="488" y="212">0</text><text x="540" y="212">1</text>
+    <text x="488" y="272">1</text><text x="540" y="272">1</text>
+    <text x="488" y="332">0</text><text x="540" y="332">0</text>
+  </g>
+
+  <!-- Divider -->
+  <path d="M440 82 V388" stroke="#8E9CFF" stroke-width="3" stroke-opacity="0.55" stroke-linecap="round"/>
+
+  <!-- Wordmark -->
+  <text x="440" y="508" text-anchor="middle" fill="url(#word)" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-weight="700" font-size="92" letter-spacing="1">Reversecore</text>
+  <g stroke="#B39DFF" stroke-opacity="0.7" stroke-width="3" stroke-linecap="round">
+    <path d="M110 553 H190"/><path d="M690 553 H770"/>
+  </g>
+  <text x="440" y="561" text-anchor="middle" fill="#B39DFF" fill-opacity="0.9" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-weight="600" font-size="24" letter-spacing="6">AI REVERSE ENGINEERING</text>
+</svg>
