@@ -20,8 +20,8 @@
 [![CI/CD](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml/badge.svg)](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-3086%20passed-brightgreen)](#testing)
-[![Coverage](https://img.shields.io/badge/coverage-88%25-green)](#testing)
+[![Tests](https://img.shields.io/badge/tests-3800%2B%20passed-brightgreen)](#testing)
+[![Coverage](https://img.shields.io/badge/coverage-86%25-green)](#testing)
 [![FastMCP](https://img.shields.io/badge/FastMCP-3.4.11-purple)](https://github.com/jlowin/fastmcp)
 [![PyPI](https://img.shields.io/pypi/v/reversecore-mcp)](https://pypi.org/project/reversecore-mcp/)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-blue)](https://github.com/sjkim1127/Reversecore_MCP/pkgs/container/reversecore_mcp)
@@ -34,7 +34,7 @@
 
 <br />
 
-**[Quick Start](#quick-start) · [Security Analysis Workflows](#-security-analysis-workflows) · [Supported Targets](#what-you-can-analyze) · [Context Efficiency](#-context-efficiency-tiered-router-compact-schema--paging) · [Tool Catalog (186 Tools)](#tool-catalog-186-tools) · [FAQ](#faq)**
+**[Quick Start](#quick-start) · [Security Analysis Workflows](#-security-analysis-workflows) · [Supported Targets](#what-you-can-analyze) · [Context Efficiency](#-context-efficiency-tiered-router-compact-schema--paging) · [Tool Catalog (186 Tools)](#tool-catalog-196-tools) · [FAQ](#faq)**
 
 </div>
 
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/sjkim1127/Reversecore_MCP/main/inst
 npx skills add sjkim1127/Reversecore_MCP
 ```
 
-> 💡 **Reduce LLM context token usage by 94.4%:** Run `pipx run reversecore-mcp setup --tiered` to expose 15 core security tools + 8 domain sub-agents while keeping all 186 tools callable on demand.
+> 💡 **Reduce LLM context token usage by 92.0%:** Run `pipx run reversecore-mcp setup --tiered` to expose 15 core security tools + 8 domain sub-agents while keeping all 196 tools callable on demand.
 
 > 🧬 **Related project: [Fission](https://github.com/fission-systems/Fission).** Reversecore MCP connects existing engines (radare2, r2ghidra, YARA, LIEF, Capstone and more) to AI agents. Fission, by the same author, is the next step: a Rust binary analysis toolkit with its own engine (a SLEIGH compiler, a decompiler to C, a p-code emulator and a fuzzer) and a `verify` command that checks decompiled C by running it next to the original machine code. Every command answers in a versioned JSON contract, and `fission_cli mcp` is its own MCP server. Use either one, or both.
 
@@ -216,7 +216,7 @@ Large reverse-engineering MCP servers often suffer from **context window bloat**
 
 | Optimization Layer | How to Enable | Context Savings & Behavior |
 |---|---|---|
-| **1. Tiered Router Mode** | `REVERSECORE_PROFILE=tiered`<br>*(or `reversecore-mcp setup --tiered`)* | **-94.4% prompt token overhead.** Exposes 12 daily core tools + 3 router tools (`call_expert_agent`, `search_tools`, `execute_domain_tool`) backed by 8 domain sub-agents (`vulnerability_hunter`, `forensics`, `malware_analyst`, `deobfuscator`, `symbolic_engine`, `diff_analyst`, `source_auditor`, `modern_runtime`). |
+| **1. Tiered Router Mode** | `REVERSECORE_PROFILE=tiered`<br>*(or `reversecore-mcp setup --tiered`)* | **-92.0% prompt token overhead.** Exposes 15 daily core tools + 3 router tools (`call_expert_agent`, `search_tools`, `execute_domain_tool`) backed by 8 domain sub-agents (`vulnerability_hunter`, `forensics`, `malware_analyst`, `deobfuscator`, `symbolic_engine`, `diff_analyst`, `source_auditor`, `modern_runtime`). |
 | **2. Compact Schema Profile** | `REVERSECORE_SCHEMA_PROFILE=compact` | **~65% smaller `tools/list` payload.** Strips verbose docstring examples, flattens deep `anyOf`/`oneOf` unions, and caps JSON Schema depth at 10 while retaining full server-side Pydantic validation. |
 | **3. Summary-First Paging** | Pass `detail="summary"` to `r2_decompile`, `Radare2_disassemble*`, `Radare2_list_strings`, `memory_extract_strings` | Returns a compact structural digest + an `evidence_id` handle (`ev_<12-hex>`). Call `inspect_analysis_view(evidence_id, facet, offset, limit, filter_query)` to paginate or filter lines/strings/functions on demand. |
 | **4. On-Demand Guidance** | Built-in tools: `search_guidance` & `read_guidance_section` | Instead of stuffing 20,000 words of manuals into the system prompt, the agent queries built-in reversing playbooks (`playbook:target-routing`, `playbook:go-rust-reversing`, `playbook:electron-asar`, `playbook:unity-il2cpp`, `playbook:epistemological-discipline`) only when needed. |
@@ -304,25 +304,26 @@ The `reversecore_mcp/core/` directory contains the shared infrastructure that al
 
 ## Tool Catalog (196 Tools)
 
-> 📖 **[Authoritative Tool Catalog & Parameter Reference (186 Tools)](docs/TOOLS.md)**
+> 📖 **[Authoritative Tool Catalog & Parameter Reference (196 Tools)](docs/TOOLS.md)**
 > 📊 **[Tool Profile Footprint & Context Benchmark Matrix](docs/benchmarks/profile_footprint.md)**
 
 Every tool returns a structured `ToolResult` — either a `ToolSuccess` with typed `data` or a `ToolError` with an `RCMCP-E*` error code. Tools are organized into 11 domain plugins across 6 modular execution profiles (`tiered`, `full`, `static`, `malware`, `forensics`, `vuln-research`):
 
 | Profile | Registered Tools | Schema Size | LLM Context Saving vs Full | Recommended Domain |
 |---|:---:|:---:|:---:|---|
-| `tiered` | **15** | ~11.5 KB | **-94.4%** (~28,500 tokens) | ⚡ **Daily interactive AI pair programming** (12 core tools + 3 sub-agent router tools accessing all 186 tools on demand) |
-| `full` | **186** | 144.2 KB | Baseline (0%) | Complete enterprise reverse engineering suite |
-| `vuln-research` | **138** | 96.4 KB | **-33.1%** (~10,000 tokens) | Fuzzing, ASan crash triage, CVE hunting, exploit research |
-| `static` | **132** | 91.2 KB | **-36.8%** (~11,100 tokens) | Disassembly, decompilation (r2ghidra), LIEF, modern runtimes, static triage |
-| `malware` | **100** | 76.5 KB | **-46.9%** (~14,100 tokens) | Threat triage, YARA scanning, deobfuscation, anti-analysis |
-| `forensics` | **81** | 51.8 KB | **-64.1%** (~19,300 tokens) | Memory forensics (Volatility3), network PCAP (Scapy), disk |
+| `tiered` | **18** | ~12.8 KB | **-92.0%** (~38,000 tokens) | ⚡ **Daily interactive AI pair programming** (15 core tools + 3 sub-agent router tools accessing all 196 tools on demand) |
+| `full` | **196** | 161.2 KB | Baseline (0%) | Complete enterprise reverse engineering suite |
+| `vuln-research` | **141** | 109.0 KB | **-32.4%** (~13,400 tokens) | Fuzzing, ASan crash triage, CVE hunting, exploit research |
+| `static` | **135** | 103.4 KB | **-35.9%** (~14,800 tokens) | Disassembly, decompilation (r2ghidra), LIEF, modern runtimes, static triage |
+| `malware` | **110** | 106.2 KB | **-34.1%** (~14,100 tokens) | Threat triage, YARA scanning, deobfuscation, anti-analysis |
+| `forensics` | **84** | 62.7 KB | **-61.1%** (~25,200 tokens) | Memory forensics (Volatility3), network PCAP (Scapy), disk |
 
 ### ⚡ Tiered Tools & Multi-Agent Architecture (`REVERSECORE_PROFILE=tiered`)
 
-Exposing all 186 tools to an LLM on every turn wastes **~30,000+ tokens** of prompt context. Tiered mode solves this by exposing **only 15 high-frequency tools** while retaining seamless access to all 186 tools via specialized Sub-Agents and a dynamic tool router:
+Exposing all 196 tools to an LLM on every turn wastes **~30,000+ tokens** of prompt context. Tiered mode solves this by exposing **only 18 high-frequency tools** while retaining seamless access to all 196 tools via specialized Sub-Agents and a dynamic tool router:
 
-1. **Tier-1: Daily Core Tools (12 tools)**:
+1. **Tier-1: Daily Core Tools (15 tools)**:
+   - `analyze_binary`, `triage_incident`, `investigate_vulnerability` (1-turn orchestration entrypoints)
    - `run_file`, `parse_binary_with_lief`, `get_server_health`
    - `Radare2_open_file`, `Radare2_close_file`, `Radare2_list_functions`, `Radare2_list_strings`, `Radare2_disassemble_function`, `Radare2_decompile_function`
    - `extract_iocs`, `run_yara`, `create_analysis_report`
@@ -337,8 +338,8 @@ Exposing all 186 tools to an LLM on every turn wastes **~30,000+ tokens** of pro
      - `symbolic_engine`: angr symbolic path reachability, constraint solving, dataflow taint tracing
      - `diff_analyst`: Semantic binary diffing, 1-day patch review, cross-binary annotation transfer
      - `source_auditor`: AST vulnerability scanning (Python) and regex pattern auditing (C/C++)
-   - `search_tools`: Dynamic keyword and domain search across all 186 tools with parameter schemas and example invocations.
-   - `execute_domain_tool`: Universal execution gateway to invoke any of the 186 specialized tools on demand with custom arguments.
+   - `search_tools`: Dynamic keyword and domain search across all 196 tools with parameter schemas and example invocations.
+   - `execute_domain_tool`: Universal execution gateway to invoke any of the 196 specialized tools on demand with custom arguments.
 
 Enable tiered mode via `reversecore-mcp setup --tiered` or `export REVERSECORE_PROFILE=tiered`.
 
@@ -657,7 +658,7 @@ irm https://raw.githubusercontent.com/sjkim1127/Reversecore_MCP/main/install.ps1
 
 **Common Setup Options:**
 ```bash
-reversecore-mcp setup --tiered   # Tiered Mode: 15 essential tools (>90% context token reduction)
+reversecore-mcp setup --tiered   # Tiered Mode: 18 essential tools (>90% context token reduction)
 reversecore-mcp setup --docker   # Configure Docker container execution
 reversecore-mcp setup --dry-run  # Preview configuration changes without writing
 reversecore-mcp setup --list     # Inspect detected clients and config paths
@@ -1011,8 +1012,8 @@ pytest tests/ -m benchmark -v
 ```
 
 **Test status:**
-- ✅ **1,957 unit tests** passing across Python 3.10 / 3.11 / 3.12
-- 📊 **87% code coverage** (80% minimum enforced in CI)
+- ✅ **3,800+ unit tests** passing across Python 3.10 / 3.11 / 3.12
+- 📊 **86% code coverage** (85% minimum enforced in CI)
 - 🔒 Zero Bandit findings
 - ⚡ Fully async test suite via `pytest-asyncio`
 
@@ -1031,7 +1032,7 @@ pytest tests/ -m benchmark -v
 ```bash
 ruff check reversecore_mcp/      # Lint (E, W, F, I, B, C4, UP rules)
 ruff format reversecore_mcp/     # Format
-mypy reversecore_mcp/            # Type check (0 errors across 108 files)
+mypy reversecore_mcp/            # Type check (0 errors across 197 files)
 bandit -r reversecore_mcp/       # Security scan (all severities)
 pip-audit                        # Dependency CVE scan
 ```
@@ -1060,7 +1061,7 @@ Every push to `main` triggers 11 pipeline jobs. All must pass before deployment.
    ├─ Gitleaks (secret scan)         ├─ pytest 3.10 --cov-fail-under=80
    ├─ Hadolint (Dockerfile lint)     ├─ pytest 3.11 --cov-fail-under=80
    ├─ Ruff check + format            └─ pytest 3.12 --cov-fail-under=80
-   ├─ Mypy type check (108 files)
+   ├─ Mypy type check (197 files)
    ├─ Bandit (all severities)      Wheel Smoke Test
    ├─ pip-audit (no CVEs)            └─ Build wheel → install in /tmp
    └─ Security boundary tests            → verify plugin discovery
@@ -1284,7 +1285,7 @@ reversecore_mcp/
 
 ```
 tests/
-├── unit/                          # 1,957 unit tests
+├── unit/                          # 3,800+ unit tests
 ├── integration/                   # Docker-based integration tests
 ├── fixtures/                      # Test binaries, YARA rules, sample data
 └── conftest.py                    # Shared pytest fixtures
@@ -1380,7 +1381,7 @@ Then register it in the appropriate plugin's `__init__.py` and add tests in `tes
 
 1. Fork the repository
 2. Create a feature branch: `git checkout -b feat/my-feature`
-3. Write tests alongside your code — coverage must not drop below 80%
+3. Write tests alongside your code — coverage must not drop below 85%
 4. Ensure all gates pass: `pytest`, `ruff check`, `mypy`, `bandit`
 5. Open a pull request with a clear description
 

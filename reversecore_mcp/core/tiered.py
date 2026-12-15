@@ -2,8 +2,8 @@
 
 Exposes a compact, high-efficiency daily toolset (~15 tools) to LLM clients
 (Cursor, Claude Code, Windsurf, Claude Desktop, Antigravity, etc.) instead of
-exposing all 179 tools simultaneously, reducing prompt context token consumption
-by >90% while providing seamless on-demand access to all 179 specialized tools
+exposing every registered tool simultaneously, reducing prompt context token consumption
+by >90% while providing seamless on-demand access to every specialized tool
 via domain expert sub-agents and a universal execution router.
 """
 
@@ -50,7 +50,7 @@ TIER1_CORE_TOOLS: list[str] = [
 # ==============================================================================
 TIER2_ROUTER_TOOLS: list[str] = [
     "call_expert_agent",  # High-level domain expert sub-agent dispatcher
-    "search_tools",  # Dynamic capability search across all 179 tools
+    "search_tools",  # Dynamic capability search across every registered tool
     "execute_domain_tool",  # Universal on-demand router to execute any tool
 ]
 
@@ -786,7 +786,7 @@ async def search_tools(
     domain: str | None = None,
     limit: int = 10,
 ) -> ToolResult:
-    """Dynamically search and inspect any of Reversecore's 179 tools by keyword or domain.
+    """Dynamically search and inspect any of Reversecore's registered tools by keyword or domain.
 
     Args:
         server_mcp: FastMCP instance.
@@ -877,7 +877,7 @@ async def execute_domain_tool(
     tool_name: str,
     arguments: dict[str, Any] | None = None,
 ) -> ToolResult:
-    """Execute any of Reversecore_MCP's 179 specialized tools on demand.
+    """Execute any of Reversecore_MCP's registered tools on demand.
 
     Args:
         server_mcp: FastMCP instance.
@@ -942,7 +942,7 @@ def setup_tiered_mode(mcp_server: FastMCP, profile: str | None = None) -> None:
         mcp_server: The FastMCP server instance.
         profile: Active tool profile string. If in ('tiered', 'agents', 'core'),
                  tiered mode is activated, exposing only ~15 tools to clients while
-                 keeping all 179 tools accessible via the router and sub-agents.
+                 keeping every registered tool accessible via the router and sub-agents.
     """
     normalized = (profile or "").strip().lower()
 
@@ -989,12 +989,12 @@ def setup_tiered_mode(mcp_server: FastMCP, profile: str | None = None) -> None:
 
     mcp_server.tool(
         name="search_tools",
-        description="Search across Reversecore_MCP's full catalog of 179 tools by keyword or domain to inspect parameter schemas.",
+        description="Search across Reversecore_MCP's full catalog of registered tools by keyword or domain to inspect parameter schemas.",
     )(_search_tools)
 
     mcp_server.tool(
         name="execute_domain_tool",
-        description="Execute any of Reversecore_MCP's 179 specialized tools on demand with custom arguments.",
+        description="Execute any of Reversecore_MCP's registered tools on demand with custom arguments.",
     )(_execute_domain_tool)
 
     # 2. Wrap list_tools on mcp_server to filter public visibility to Tier-1 + Tier-2

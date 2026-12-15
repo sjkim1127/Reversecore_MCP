@@ -172,6 +172,53 @@ def render_markdown_report(results: list[dict[str, Any]]) -> str:
             f"{r['rc_modules']} | {r['rss_mb']} MB |"
         )
 
+    from reversecore_mcp.core.tiered import TIER1_CORE_TOOLS, TIER2_ROUTER_TOOLS
+
+    by = {r["profile"]: r for r in results}
+    full_count = by["full"]["tool_count"]
+    tiered_core = len(TIER1_CORE_TOOLS)
+    tiered_router = len(TIER2_ROUTER_TOOLS)
+
+    def saved(profile: str) -> str:
+        return f"~{int(round(by[profile]['tokens_saved'], -2)):,} tokens"
+
+    def pct(profile: str) -> str:
+        return f"{by[profile]['schema_reduction_pct']}%"
+
+    bullet_makers = [
+        (
+            "tiered",
+            lambda: (
+                f"- **`tiered` profile (Router)**: Reduces schema size by **{pct('tiered')}**, exposing {tiered_core} core tools + {tiered_router} router tools ({by['tiered']['tool_count']} total) and freeing up **{saved('tiered')}** in every conversation context."
+            ),
+        ),
+        (
+            "forensics",
+            lambda: (
+                f"- **`forensics` profile**: Reduces schema size by **{pct('forensics')}**, freeing up **{saved('forensics')}**."
+            ),
+        ),
+        (
+            "malware",
+            lambda: (
+                f"- **`malware` profile**: Cuts tool count from {full_count} to {by['malware']['tool_count']} (**-{pct('malware')} schema reduction**), preserving **{saved('malware')}**."
+            ),
+        ),
+        (
+            "static",
+            lambda: (
+                f"- **`static` profile**: Focuses strictly on reverse engineering and decompilation, trimming **{saved('static')}** (**-{pct('static')}**)."
+            ),
+        ),
+        (
+            "vuln-research",
+            lambda: (
+                f"- **`vuln-research` profile**: Trims **{saved('vuln-research')}** (**-{pct('vuln-research')}**) while keeping full CVE hunter, fuzzing, and static analysis suites."
+            ),
+        ),
+    ]
+    profile_bullets = [make() for name, make in bullet_makers if name in by]
+
     lines.extend(
         [
             "",
@@ -181,13 +228,9 @@ def render_markdown_report(results: list[dict[str, Any]]) -> str:
             "",
             "### 1. LLM Context Window & Token Efficiency",
             "In MCP (Model Context Protocol), clients fetch the full tool list and JSON schema during session initialization.",
-            "With the `full` profile (194 tools), the schema payload is approximately **156.8 KB (~40,000 tokens)**.",
+            f"With the `full` profile ({full_count} tools), the schema payload is approximately **{by['full']['schema_kb']} KB (~{by['full']['token_estimate']:,} tokens)**.",
             "By selecting a focused profile:",
-            "- **`tiered` profile (Router)**: Reduces schema size by **91.9%**, exposing 15 core tools + 3 router tools (18 total) and freeing up **~36,800 tokens** in every conversation context.",
-            "- **`forensics` profile**: Reduces schema size by **59.6%**, freeing up **~23,800 tokens**.",
-            "- **`malware` profile**: Cuts tool count from 194 to 108 (**-34.5% schema reduction**), preserving **~13,800 tokens**.",
-            "- **`static` profile**: Focuses strictly on reverse engineering and decompilation, trimming **~13,400 tokens** (**-33.5%**).",
-            "- **`vuln-research` profile**: Trims **~12,000 tokens** (**-30.0%**) while keeping full CVE hunter, fuzzing, and static analysis suites.",
+            *profile_bullets,
             "",
             "### 2. Pre-Import Module Isolation",
             "Reversecore MCP implements a pre-import filter (`MODULE_TO_PLUGIN_NAME` manifest in `PluginLoader`).",
@@ -203,12 +246,12 @@ def render_markdown_report(results: list[dict[str, Any]]) -> str:
             "",
             "| Analysis Task | Recommended Profile | Key Included Toolsets |",
             "|---|---|---|",
-            "| **Context-Optimized Orchestration (Router)** | `REVERSECORE_PROFILE=tiered` | 15 Core tools + 3 Router/Agent tools (`call_expert_agent`, `search_tools`, `execute_domain_tool`) with on-demand access to all 194 tools |",
+            f"| **Context-Optimized Orchestration (Router)** | `REVERSECORE_PROFILE=tiered` | {tiered_core} Core tools + {tiered_router} Router/Agent tools (`call_expert_agent`, `search_tools`, `execute_domain_tool`) with on-demand access to all {full_count} tools |",
             "| **Binary Reversing & Disassembly** | `REVERSECORE_PROFILE=static` | Radare2, r2ghidra, LIEF, strings, binwalk, static analysis, reports |",
             "| **Malware Triage & Reverse Engineering** | `REVERSECORE_PROFILE=malware` | Dynamic sandbox tracing, memory dumper, network capture, Seccomp profiles, API hooking, YARA, packer detection, dormant hunter, deobfuscator, anti-analysis, reports |",
             "| **Incident Response & Memory/PCAP** | `REVERSECORE_PROFILE=forensics` | Memory forensics (Volatility3), network PCAP (Scapy), disk forensics, artifacts |",
             "| **Vulnerability Hunting & Fuzzing** | `REVERSECORE_PROFILE=vuln-research` | CVE hunter, ASan triager, harness synthesizer, hybrid fuzzing, Radare2, source auditor |",
-            "| **Enterprise All-in-One** | `REVERSECORE_PROFILE=full` | All 194 tools across all domains (default) |",
+            f"| **Enterprise All-in-One** | `REVERSECORE_PROFILE=full` | All {full_count} tools across all domains (default) |",
             "",
             "---",
             "",
