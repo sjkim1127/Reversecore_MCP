@@ -345,8 +345,9 @@ async def trace_execution(
             "/",
             # Mount order matters: the tmpfs must come first, otherwise it hides a
             # workspace that lives under /tmp (bwrap applies mounts in order).
+            # "/tmp" is the mount point inside the sandbox, not a host temp file.
             "--tmpfs",
-            "/tmp",
+            "/tmp",  # nosec B108
             "--bind",
             str(workspace),
             str(workspace),
