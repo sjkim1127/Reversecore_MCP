@@ -78,6 +78,7 @@ mkdocs.yml
 .pre-commit-config.yaml
 docker-compose.yml
 icon.svg
+icon-dark.svg
 AGENTS.md
 SECURITY.md
 TOOL_TESTING_SUMMARY.md
