@@ -4,7 +4,7 @@
 
 <br />
 
-<img src="icon.png" alt="Reversecore MCP" width="440" />
+<img src="icon.svg" alt="Reversecore MCP" width="440" />
 
 # Reversecore MCP
 

@@ -77,7 +77,7 @@ mkdocs.yml
 .trivyignore
 .pre-commit-config.yaml
 docker-compose.yml
-icon.png
+icon.svg
 AGENTS.md
 SECURITY.md
 TOOL_TESTING_SUMMARY.md
