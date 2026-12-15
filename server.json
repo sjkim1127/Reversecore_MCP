@@ -7,19 +7,19 @@
     "url": "https://github.com/sjkim1127/Reversecore_MCP",
     "source": "github"
   },
-  "version": "3.2.0",
+  "version": "3.2.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "reversecore-mcp",
-      "version": "3.2.0",
+      "version": "3.2.1",
       "transport": {
         "type": "stdio"
       }
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/sjkim1127/reversecore_mcp:3.2.0",
+      "identifier": "ghcr.io/sjkim1127/reversecore_mcp:3.2.1",
       "transport": {
         "type": "stdio"
       }
