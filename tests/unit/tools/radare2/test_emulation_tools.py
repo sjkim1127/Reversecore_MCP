@@ -4,6 +4,15 @@ from reversecore_mcp.core import r2_helpers
 from reversecore_mcp.tools.radare2 import radare2_mcp_tools
 
 
+def _r2_output(cmd, registers: str) -> str:
+    """Output of a run that seeks, lists the memory maps and prints the registers."""
+    seek = ""
+    if r2_helpers.SEEK_MARKER in cmd[cmd.index("-c") + 1]:
+        seek = f"{r2_helpers.SEEK_MARKER}\n0x401000\n{r2_helpers.SEEK_MARKER}\n"
+    maps = '[{"from": 4198400, "to": 4202495, "name": "fmap.LOAD0"}]'
+    return f"{seek}{maps}\n{r2_helpers.MAPS_MARKER}\n{registers}"
+
+
 def test_parse_register_state_basic():
     """Test basic register state parsing."""
     ar_output = """rax = 0x00000000
@@ -101,7 +110,7 @@ rbx = 0x00401000
 rcx = 0xdeadbeef
 rsp = 0x7fff0000
 rip = 0x00401234"""
-        return (mock_output, len(mock_output))
+        return (_r2_output(cmd, mock_output), len(mock_output))
 
     # Mock r2_helpers where execute_subprocess_async is actually used
     monkeypatch.setattr(r2_helpers, "execute_subprocess_async", mock_exec)
@@ -127,8 +136,8 @@ async def test_emulate_machine_code_empty_registers(
     test_file.write_bytes(b"\x00" * 100)
 
     async def mock_exec(cmd, **kw):
-        # Empty output indicates emulation failure
-        return ("", 0)
+        # No registers after the seek indicates emulation failure
+        return (_r2_output(cmd, ""), 0)
 
     # Mock r2_helpers where execute_subprocess_async is actually used
     monkeypatch.setattr(r2_helpers, "execute_subprocess_async", mock_exec)
@@ -154,7 +163,7 @@ async def test_emulate_machine_code_default_instructions(
     async def mock_exec(cmd, **kw):
         executed_commands.append(cmd)
         mock_output = "rax = 0x00000000"
-        return (mock_output, len(mock_output))
+        return (_r2_output(cmd, mock_output), len(mock_output))
 
     # Mock r2_helpers where execute_subprocess_async is actually used
     monkeypatch.setattr(r2_helpers, "execute_subprocess_async", mock_exec)
@@ -178,7 +187,7 @@ async def test_emulate_machine_code_hex_address(
 
     async def mock_exec(cmd, **kw):
         mock_output = "rip = 0x00401000"
-        return (mock_output, len(mock_output))
+        return (_r2_output(cmd, mock_output), len(mock_output))
 
     # Mock r2_helpers where execute_subprocess_async is actually used
     monkeypatch.setattr(r2_helpers, "execute_subprocess_async", mock_exec)
@@ -201,7 +210,7 @@ async def test_emulate_machine_code_symbol_address(
 
     async def mock_exec(cmd, **kw):
         mock_output = "rax = 0x12345678"
-        return (mock_output, len(mock_output))
+        return (_r2_output(cmd, mock_output), len(mock_output))
 
     # Mock r2_helpers where execute_subprocess_async is actually used
     monkeypatch.setattr(r2_helpers, "execute_subprocess_async", mock_exec)

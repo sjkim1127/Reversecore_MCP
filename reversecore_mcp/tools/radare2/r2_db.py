@@ -38,9 +38,13 @@ from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_command
 from reversecore_mcp.core.r2_helpers import (
     is_literal_address,
+    mapped_size,
+    maps_commands,
     seek_commands,
+    split_maps_output,
     split_seek_output,
     symbol_not_found,
+    unmapped_address,
 )
 from reversecore_mcp.core.result import (
     PaginationMeta,
@@ -614,7 +618,11 @@ async def r2_read_memory(
     address: str,
     size: int = 64,
 ) -> ToolResult:
-    """Read raw bytes from a binary at a given virtual address."""
+    """Read raw bytes from a binary at a given virtual address.
+
+    Only mapped bytes are returned. A range that runs past a mapping is cut there
+    and marked ``truncated``; an address that is not mapped is an error.
+    """
     from reversecore_mcp.core.exceptions import ValidationError
     from reversecore_mcp.core.validators import validate_address_format
 
@@ -628,7 +636,9 @@ async def r2_read_memory(
 
     validated = validate_file_path(file_path)
 
-    cmds = seek_commands(address) + [
+    cmds = [
+        *seek_commands(address),
+        *maps_commands(),
         f"pxj {size}",  # hex dump as JSON byte array
         f"px {size}",  # human-readable hex dump
     ]
@@ -637,11 +647,15 @@ async def r2_read_memory(
         validated,
         cmds,
         analysis_level="aa" if is_literal_address(address) else "aaa",
-        max_output_size=100_000,
+        max_output_size=1_000_000,  # the map list grows with the number of sections
     )
     resolved, output = split_seek_output(output, address)
     if resolved is None:
         return symbol_not_found(address)
+    listing, output = split_maps_output(output)
+    mapped = mapped_size(listing, resolved, size)
+    if not mapped:
+        return unmapped_address(address, resolved)
 
     json_bytes: list[int] = []
     for line in output.splitlines():
@@ -656,14 +670,18 @@ async def r2_read_memory(
     if not json_bytes:
         return failure("READ_ERROR", f"radare2 returned no bytes for '{address}'.")
 
-    return success(
-        {
-            "address": address,
-            "size": size,
-            "bytes": " ".join(f"{b:02x}" for b in json_bytes),
-            "json_bytes": json_bytes,
-        }
-    )
+    # radare2 pads what is not mapped with 0xff, which is not the file's content
+    json_bytes = json_bytes[:mapped]
+    data: dict[str, Any] = {
+        "address": address,
+        "size": len(json_bytes),
+        "bytes": " ".join(f"{b:02x}" for b in json_bytes),
+        "json_bytes": json_bytes,
+    }
+    if mapped < size:
+        data["requested_size"] = size
+        data["truncated"] = True
+    return success(data)
 
 
 # ---------------------------------------------------------------------------

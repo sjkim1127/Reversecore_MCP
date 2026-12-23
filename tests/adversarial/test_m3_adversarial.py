@@ -580,6 +580,10 @@ class TestCrossReferenceBoundingHubFunctions:
 
         with (
             patch.object(plugin, "_get_or_create_session", return_value=mock_session),
+            # Symbol resolution seeks in the session, which this mock cannot do
+            patch.object(
+                plugin, "_resolve_address", new_callable=AsyncMock, return_value="0x400000"
+            ),
             patch.object(
                 plugin,
                 "_run_session_cmd",

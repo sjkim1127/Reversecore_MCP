@@ -384,7 +384,12 @@ class TestR2ReadMemory:
         with patch(
             "reversecore_mcp.tools.radare2.r2_db._execute_r2_command",
             new_callable=AsyncMock,
-            return_value=("[144,144,144,144]", 50),
+            return_value=(
+                '[{"from": 4198400, "to": 4202495, "name": "fmap.LOAD0"}]\n'
+                "RCMCP_MAPS\n"
+                "[144,144,144,144]",
+                50,
+            ),
         ):
             result = await r2_read_memory("/workspace/test.elf", "0x401000", 4)
 

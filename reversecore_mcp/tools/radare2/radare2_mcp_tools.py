@@ -35,7 +35,19 @@ from reversecore_mcp.core.exceptions import ToolExecutionError, ValidationError
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.plugin import Plugin
-from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout, r2_address
+from reversecore_mcp.core.r2_helpers import (
+    calculate_dynamic_timeout,
+    is_literal_address,
+    mapped_size,
+    maps_commands,
+    r2_address,
+    safe_parse_json_output,
+    seek_commands,
+    split_maps_output,
+    split_seek_output,
+    symbol_not_found,
+    unmapped_address,
+)
 from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_command
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
@@ -205,14 +217,37 @@ class Radare2ToolsPlugin(Plugin):
         return [record for record in records if isinstance(record, dict)]
 
     async def _resolve_address(self, session: R2Session, address: str) -> str:
-        """Return the address a symbol or expression stands for, failing if unknown."""
-        if address.startswith("0x") or address.lstrip("-").isdigit():
+        """Return the address a symbol or expression stands for, failing if unknown.
+
+        radare2 evaluates an unknown term to 0, so ``?v main+typo`` silently means
+        ``main``. A seek fails for such an expression, so seek and then return to
+        where the session was.
+        """
+        if is_literal_address(address) or address.lstrip("-").isdigit():
             return address
-        value = (await self._run_session_cmd(session, f"?v {address}")).strip()
-        # radare2 evaluates unknown names to 0.
-        if value == "0x0" and not await self._functions_at(session, address):
+
+        def lookup() -> str:
+            previous = session.cmd("s").strip()
+            try:
+                return session.cmd(";".join(seek_commands(address)))
+            finally:
+                if previous:
+                    session.cmd(f"s {previous}")
+
+        output = await self._with_session(
+            session, lookup, self._command_timeout(session), "Radare2 symbol lookup"
+        )
+        resolved, _ = split_seek_output(output, address)
+        if resolved is None:
             raise ToolExecutionError(f"Cannot resolve symbol or expression: {address}")
-        return value if value.startswith("0x") else address
+        return hex(resolved)
+
+    async def _flag_names(self, session: R2Session) -> set[str]:
+        """Names of every flag in the session."""
+        flags = safe_parse_json_output(await self._run_session_cmd(session, "fj"))
+        if not isinstance(flags, list):
+            raise ToolExecutionError("radare2 did not list its flags")
+        return {str(flag.get("name")) for flag in flags if isinstance(flag, dict)}
 
     async def _function_start(self, session: R2Session, address: str) -> str:
         """Resolve ``address`` to a function start, for commands that modify a function."""
@@ -389,7 +424,7 @@ class Radare2ToolsPlugin(Plugin):
         except Exception as e:
             logger.error(f"Failed to create R2 session for {file_path}: {e}")
             # Raise exception instead of returning dummy session that may also fail
-            raise ToolExecutionError(f"Cannot open file with radare2: {file_path}") from e
+            raise ToolExecutionError(f"Cannot open file with radare2: {file_path} ({e})") from e
 
     async def _ensure_analyzed(self, session: R2Session, level: int = 1) -> None:
         """
@@ -1327,7 +1362,10 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            result = await self._run_session_cmd(session, f"pd {num_instructions} @ {address}")
+            if not is_literal_address(address):
+                await self._ensure_analyzed(session)  # function names come from analysis
+            target = await self._resolve_address(session, address)
+            result = await self._run_session_cmd(session, f"pd {num_instructions} @ {target}")
 
             if detail == "summary":
                 lines = [line.strip() for line in result.splitlines() if line.strip()]
@@ -1969,9 +2007,22 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
+            # "fr" says nothing when it changes nothing, so check before and after.
+            flags = await self._flag_names(session)
+            if name not in flags:
+                return {"status": "error", "message": f"No flag is named '{name}'"}
+            if new_name != name and new_name in flags:
+                return {"status": "error", "message": f"A flag named '{new_name}' already exists"}
+
             result = await self._run_session_cmd(session, f"fr {name} {new_name} @ {address}")
             if result.strip():
                 return {"status": "error", "message": result}
+            flags = await self._flag_names(session)
+            if new_name not in flags or (new_name != name and name in flags):
+                return {
+                    "status": "error",
+                    "message": f"radare2 did not rename the flag '{name}' to '{new_name}'",
+                }
             return {"status": "success", "message": f"Flag renamed to {new_name}"}
 
         @mcp.tool()
@@ -2150,7 +2201,8 @@ async def emulate_machine_code(
 
     # 3. Build radare2 ESIL emulation command chain
     esil_cmds = [
-        f"s {start_address}",  # Seek to start address
+        *seek_commands(start_address),  # Seek, and report whether it worked
+        *maps_commands(),
         "aei",  # Initialize ESIL VM
         "aeim",  # Initialize ESIL memory (stack)
         "aeip",  # Initialize program counter to current seek
@@ -2168,7 +2220,15 @@ async def emulate_machine_code(
             base_timeout=timeout,
         )
 
-        # 5. Parse register state
+        # 5. Refuse to report registers for a start that is not the requested code
+        address, output = split_seek_output(output, start_address)
+        if address is None:
+            return symbol_not_found(start_address)
+        listing, output = split_maps_output(output)
+        if not mapped_size(listing, address, 1):
+            return unmapped_address(start_address, address)
+
+        # 6. Parse register state
         register_state = _parse_register_state(output)
 
         if not register_state:
@@ -2178,7 +2238,7 @@ async def emulate_machine_code(
                 hint="The binary may not be compatible with ESIL emulation, or the start address is invalid",
             )
 
-        # 6. Build result with metadata
+        # 7. Build result with metadata
         return success(
             register_state,
             bytes_read=bytes_read,

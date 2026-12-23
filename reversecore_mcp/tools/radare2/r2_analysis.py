@@ -1,6 +1,7 @@
 """Radare2-based analysis tools for binary analysis, cross-references, and execution tracing."""
 
 import os
+import re
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -332,6 +333,10 @@ for _base, _aliases in _SYMBOL_ALIASES.items():
         _ALIAS_REVERSE_LOOKUP[_alias.lower()] = _base
 
 
+# "KERNEL32.dll_" and "msvcrt.dll." in front of an imported function's name
+_MODULE_PREFIX_PATTERN = re.compile(r"^.*\.(?:dll|exe|sys|drv|ocx|so)[._]")
+
+
 def _clean_symbol_name(name: str) -> str:
     """Remove common prefixes and normalize symbol name."""
     if not name:
@@ -342,7 +347,7 @@ def _clean_symbol_name(name: str) -> str:
     # first (and only) match, so `clean` is never modified more than once.
     clean = name
     name_lower = name.lower()
-    for prefix in ["sym.imp.", "sym.", "imp.", "fcn.", "sub_", "loc_"]:
+    for prefix in ["sym.imp.", "sym.", "imp.", "dbg.", "fcn.", "sub_", "loc_"]:
         if name_lower.startswith(prefix):
             clean = clean[len(prefix) :]
             break
@@ -398,9 +403,49 @@ def _fuzzy_match_symbol(target: str, symbol: str) -> tuple[float, str]:
     return (0.0, "none")
 
 
+def _same_function_match(target: str, symbol: str) -> tuple[float, str] | None:
+    """Score ``symbol`` if it names the function ``target``, otherwise None.
+
+    A name that only contains the target, such as "curl_easy_free" for "free",
+    belongs to another function.
+
+    Returns:
+        Tuple of (score, match_method), or None
+    """
+    wanted = _clean_symbol_name(target)
+    found = _clean_symbol_name(symbol)
+    if not wanted or not found:
+        return None
+    if found == wanted:
+        return (1.0, "exact")
+
+    aliases = {_clean_symbol_name(alias) for alias in _SYMBOL_ALIASES.get(wanted, [])}
+    if found in aliases:
+        return (0.95, "alias")
+
+    # "KERNEL32.dll_CreateFileA", "__isoc99_scanf" and "__sprintf_chk" are
+    # spellings of "CreateFileA", "scanf" and "sprintf".
+    bare = _MODULE_PREFIX_PATTERN.sub("", found).lstrip("_")
+    bare = bare.removeprefix("isoc99_").removeprefix("isoc23_").removesuffix("_chk")
+    if bare == wanted:
+        return (0.9, "variant")
+    if bare in aliases:
+        return (0.9, "alias")
+    return None
+
+
+def _symbol_address(record: dict[str, Any]) -> int | None:
+    """Address of an ``isj``, ``aflj`` or ``iij`` record."""
+    return record.get("vaddr") or r2_address(record) or record.get("plt")
+
+
+def _symbol_names(record: dict[str, Any]) -> list[str]:
+    return [str(record[field]) for field in ("name", "realname") if record.get(field)]
+
+
 def _find_best_symbol_match(target: str, symbols: list[dict]) -> tuple[dict | None, float, str]:
     """
-    Find the best matching symbol from a list.
+    Find the symbol that names the target function.
 
     Args:
         target: Target function name to find
@@ -410,7 +455,7 @@ def _find_best_symbol_match(target: str, symbols: list[dict]) -> tuple[dict | No
         Tuple of (best_match_dict, score, match_method)
     """
     best_match = None
-    best_score = 0.0
+    best_rank = (0.0, False)  # score, then spelled exactly as requested
     best_method = "none"
 
     for sym_item in symbols:
@@ -418,19 +463,30 @@ def _find_best_symbol_match(target: str, symbols: list[dict]) -> tuple[dict | No
         if not isinstance(sym, dict):
             continue
 
-        # Check both 'name' and 'realname' fields
-        for name_field in ["name", "realname"]:
-            name = sym.get(name_field, "")
-            if not name:
-                continue
-
-            score, method = _fuzzy_match_symbol(target, name)
-            if score > best_score:
-                best_score = score
+        for name in _symbol_names(sym):
+            match = _same_function_match(target, name)
+            if match and (match[0], name == target) > best_rank:
+                best_rank = (match[0], name == target)
                 best_match = sym
-                best_method = method
+                best_method = match[1]
 
-    return (best_match, best_score, best_method)
+    return (best_match, best_rank[0], best_method)
+
+
+def _similar_symbol_names(target: str, symbols: list[Any], limit: int = 5) -> list[str]:
+    """Names that resemble ``target`` without naming that function, closest first."""
+    scores: dict[str, float] = {}
+    for sym in symbols:
+        if not isinstance(sym, dict):
+            continue
+        names = _symbol_names(sym)
+        if any(_same_function_match(target, name) for name in names):
+            continue
+        for name in names:
+            score, _ = _fuzzy_match_symbol(target, name)
+            if score >= 0.5:
+                scores[name] = score
+    return sorted(scores, key=lambda name: -scores[name])[:limit]
 
 
 # OPTIMIZATION: Pre-define translation table for faster function name cleaning
@@ -469,13 +525,17 @@ async def trace_execution_path(
     Args:
         file_path: Path to the binary file
         target_function: Name or address of the target function (e.g., 'sym.imp.system', '0x401000')
-        max_depth: Maximum depth of backtrace (default: 2, reduce for speed)
+        max_depth: Maximum depth of backtrace (default: 5, reduce for speed)
         max_paths: Maximum number of paths to return (default: 5)
         timeout: Execution timeout in seconds (uses dynamic timeout if None)
         prioritize_sinks: Prioritize paths through dangerous sink APIs (default: True)
 
     Returns:
-        ToolResult with a list of execution paths (call chains).
+        ToolResult with ``paths`` (call chains), ``truncated`` (a limit cut the
+        search short) and ``depth_limited_paths`` (chains cut at ``max_depth``).
+        No paths does not show that the target is unreachable: indirect calls are
+        not traced. A name resolves only to a spelling or known variant of that
+        function, reported as ``resolved_name``.
     """
     validated_path = validate_file_path(file_path)
     from reversecore_mcp.core.validators import validate_address_format
@@ -504,11 +564,13 @@ async def trace_execution_path(
         clean_name_lower = clean_name.lower()
         return any(sink in clean_name_lower for sink in _DANGEROUS_SINKS_LOWER)
 
-    # Enhanced symbol resolution with fuzzy matching
+    # Symbol resolution across the symbol, function and import lists
     match_info = {"score": 0.0, "method": "none", "resolved_name": None}
+    similar_names: list[str] = []
+    other_candidates: list[str] = []
 
     async def resolve_symbol_address(func_name: str) -> int | None:
-        """Enhanced symbol resolution with fuzzy matching and multi-source lookup."""
+        """Find the address of the named function in any of the symbol sources."""
         nonlocal match_info
 
         # If already an address, return as-is
@@ -542,19 +604,25 @@ async def trace_execution_path(
         if not all_symbols:
             return None
 
-        # Use fuzzy matching to find best match
-        best_match, score, method = _find_best_symbol_match(func_name, all_symbols)
+        located = [s for s in all_symbols if isinstance(s, dict) and _symbol_address(s)]
+        best_match, score, method = _find_best_symbol_match(func_name, located)
+        if best_match is None:
+            similar_names.extend(_similar_symbol_names(func_name, all_symbols))
+            return None
 
-        if best_match and score >= 0.5:  # Minimum confidence threshold
-            match_info = {
-                "score": score,
-                "method": method,
-                "resolved_name": best_match.get("name") or best_match.get("realname"),
-            }
-            # Get address from match (different fields for symbols vs functions)
-            return best_match.get("vaddr") or r2_address(best_match) or best_match.get("plt")
-
-        return None
+        address = _symbol_address(best_match)
+        name = best_match.get("name") or best_match.get("realname")
+        match_info = {"score": score, "method": method, "resolved_name": name}
+        for symbol in located:
+            names = _symbol_names(symbol)
+            if (
+                names
+                and names[0] not in (name, *other_candidates)
+                and _symbol_address(symbol) != address
+                and any(_same_function_match(func_name, n) for n in names)
+            ):
+                other_candidates.append(names[0])
+        return address
 
     # Resolve target address
     resolved_addr = await resolve_symbol_address(target_function)
@@ -564,13 +632,25 @@ async def trace_execution_path(
         out, _ = await execute_subprocess_async(cmd, timeout=effective_timeout)
         resolved_addr, _ = split_seek_output(out, target_function)
         if resolved_addr is None:
-            return symbol_not_found(target_function)
+            return symbol_not_found(target_function, similar_names)
+        match_info = {"score": 1.0, "method": "radare2_name", "resolved_name": target_function}
     target_addr = target_function if resolved_addr is None else hex(resolved_addr)
+    traced_name = str(match_info["resolved_name"] or target_function)
 
     paths: list[list[dict[str, Any]]] = []
+    depth_limited: list[list[dict[str, Any]]] = []
+    depth_cut = False
+    path_limit_hit = False
 
     async def recursive_backtrace(current_addr, current_path, depth):
-        if depth >= max_depth or len(paths) >= max_paths:
+        nonlocal depth_cut, path_limit_hit
+        if len(paths) >= max_paths:
+            path_limit_hit = True
+            return
+        if depth >= max_depth:
+            depth_cut = True
+            if len(depth_limited) < max_paths:
+                depth_limited.append(current_path)
             return
 
         # Get xrefs TO this address
@@ -625,6 +705,7 @@ async def trace_execution_path(
 
         for xref, ref_type, caller_addr in callers:
             if len(paths) >= max_paths:
+                path_limit_hit = True
                 break
 
             caller_name = xref.get("fcn_name", "unknown")
@@ -637,23 +718,49 @@ async def trace_execution_path(
                 await recursive_backtrace(caller_addr, current_path + [new_node], depth + 1)
 
     # Start trace
-    root_node = {"addr": target_addr, "name": target_function, "type": "target"}
+    root_node = {"addr": target_addr, "name": traced_name, "type": "target"}
     await recursive_backtrace(target_addr, [root_node], 0)
 
-    # Format results
-    # OPTIMIZATION: Use list comprehension with generator expression in join
-    # This reduces memory by avoiding intermediate list creation in the join
-    formatted_paths = [" -> ".join(f"{n['name']} ({n['addr']})" for n in p[::-1]) for p in paths]
+    def format_path(path: list[dict[str, Any]]) -> str:
+        return " -> ".join(f"{n['name']} ({n['addr']})" for n in path[::-1])
+
+    description = (
+        f"Found {len(paths)} execution paths to {traced_name} "
+        f"(match: {match_info['method']}, confidence: {match_info['score']:.0%})."
+    )
+    if traced_name != target_function:
+        description += f" '{target_function}' was requested and '{traced_name}' was traced."
+    limits = []
+    if depth_cut:
+        limits.append(f"chains were cut at max_depth={max_depth}")
+    if path_limit_hit:
+        limits.append(f"the search stopped at max_paths={max_paths}")
+    if limits:
+        description += (
+            f" The search is incomplete ({' and '.join(limits)}), so it cannot show that "
+            "anything is unreachable."
+        )
+    elif not paths:
+        description += (
+            " No chain of callers was found. This does not prove the target is unreachable: "
+            "indirect calls are not traced."
+        )
 
     return success(
-        {"paths": formatted_paths, "raw_paths": paths},
+        {
+            "paths": [format_path(p) for p in paths],
+            "raw_paths": paths,
+            "truncated": bool(limits),
+            "depth_limited_paths": [format_path(p) for p in depth_limited],
+        },
         path_count=len(paths),
         target=target_function,
         resolved_address=target_addr,
         match_confidence=match_info["score"],
         match_method=match_info["method"],
         resolved_name=match_info["resolved_name"],
-        description=f"Found {len(paths)} execution paths to {target_function} (match: {match_info['method']}, confidence: {match_info['score']:.0%})",
+        other_candidates=other_candidates,
+        description=description,
     )
 
 

@@ -17,7 +17,7 @@ import asyncio
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, cast
 
@@ -49,6 +49,90 @@ def r2_process_exited(r2: Any) -> bool:
     return isinstance(process.poll(), int)
 
 
+def _kill_r2(r2: Any) -> None:
+    """Kill the radare2 child behind a handle that cannot be asked to quit."""
+    process = getattr(r2, "process", None)
+    if process is None:
+        return
+    try:
+        process.kill()
+        process.wait(timeout=2)
+    except Exception as e:
+        logger.debug("Could not reap radare2 process: %s", e)
+    # r2pipe waits for its greeting in a loop that does not notice end of file
+    for stream in (getattr(process, "stdin", None), getattr(process, "stdout", None)):
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except Exception as e:
+            logger.debug("Could not close radare2 pipe: %s", e)
+
+
+def open_r2pipe(
+    opener: Callable[..., Any], file_path: str, *, timeout: float, **kwargs: Any
+) -> Any:
+    """Call ``r2pipe.open`` with a deadline.
+
+    r2pipe waits for radare2's greeting without any timeout, and spins forever if
+    radare2 exits before completing it. The call therefore runs in a helper thread
+    while this one watches the child process, and kills it if need be.
+
+    Args:
+        opener: ``r2pipe.open``
+        file_path: File to open
+        timeout: Seconds radare2 has to answer
+        **kwargs: Passed on to ``opener``
+
+    Returns:
+        Whatever ``opener`` returned
+
+    Raises:
+        ToolExecutionError: If radare2 did not answer in time or exited first.
+    """
+    # r2pipe.open is a class. Creating the instance before initialising it keeps a
+    # handle on the child, which __init__ stores before waiting for the greeting.
+    pipe: Any = object.__new__(opener) if isinstance(opener, type) else None
+    lock = threading.Lock()
+    done = threading.Event()
+    abandoned = threading.Event()
+    opened: list[Any] = []
+    errors: list[BaseException] = []
+
+    def connect() -> None:
+        try:
+            if pipe is None:
+                handle = opener(file_path, **kwargs)
+            else:
+                pipe.__init__(file_path, **kwargs)  # type: ignore[misc]
+                handle = pipe
+            with lock:
+                if abandoned.is_set():
+                    _kill_r2(handle)
+                else:
+                    opened.append(handle)
+        except BaseException as exc:  # re-raised by the caller
+            errors.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=connect, name="r2pipe-open", daemon=True).start()
+    deadline = time.monotonic() + timeout
+    while not done.wait(0.05):
+        exited = r2_process_exited(pipe)
+        if exited or time.monotonic() >= deadline:
+            with lock:
+                abandoned.set()
+                _kill_r2(opened[0] if opened else pipe)
+            if exited:
+                raise ToolExecutionError(f"radare2 exited while opening {file_path}")
+            raise ToolExecutionError(f"radare2 did not open {file_path} within {timeout:g}s")
+    if errors:
+        _kill_r2(pipe)
+        raise errors[0]
+    return opened[0]
+
+
 class R2ConnectionPool:
     """
     Manages a pool of persistent r2pipe connections.
@@ -72,6 +156,7 @@ class R2ConnectionPool:
         max_connections: int | None = None,
         acquisition_timeout: int | None = None,
         health_check_interval: int = 60,
+        open_timeout: int | None = None,
     ):
         """Initialize the connection pool.
 
@@ -81,11 +166,14 @@ class R2ConnectionPool:
             acquisition_timeout: Timeout in seconds for acquiring a connection.
                                If None, uses config value or default of 30.
             health_check_interval: Interval in seconds for health checks.
+            open_timeout: Base number of seconds radare2 has to open a file (more
+                        for large files). If None, uses the configured tool timeout.
         """
         # Lazy-load config to avoid circular imports
         self._max_connections = max_connections
         self._acquisition_timeout = acquisition_timeout
         self._health_check_interval = health_check_interval
+        self._open_timeout = open_timeout
         self._config_loaded = False
 
         self._pool: OrderedDict[str, Any] = OrderedDict()
@@ -148,6 +236,14 @@ class R2ConnectionPool:
         """Get acquisition timeout, loading from config if needed."""
         self._load_config()
         return self._acquisition_timeout or 30
+
+    def _open_timeout_for(self, file_path: str) -> int:
+        """Seconds radare2 has to open ``file_path``."""
+        from reversecore_mcp.core.config import get_config
+        from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout
+
+        base = self._open_timeout or get_config().default_tool_timeout
+        return calculate_dynamic_timeout(file_path, base)
 
     def _get_connection_semaphore(self) -> threading.Semaphore:
         """Get or create a connection semaphore for rate limiting."""
@@ -525,7 +621,12 @@ class R2ConnectionPool:
         # Create new connection
         logger.info(f"Opening new r2 connection for {file_path}")
         try:
-            r2 = r2pipe.open(file_path, flags=["-2"])
+            r2 = open_r2pipe(
+                r2pipe.open,
+                file_path,
+                timeout=self._open_timeout_for(file_path),
+                flags=["-2"],
+            )
             self._pool[file_path] = r2
             self._last_health_check[file_path] = time.time()
             self._stats["connections_created"] += 1

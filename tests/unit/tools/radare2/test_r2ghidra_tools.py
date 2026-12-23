@@ -363,6 +363,10 @@ class TestR2GetCallGraph:
 # ---------------------------------------------------------------------------
 
 
+# The map listing radare2 prints ahead of the original bytes
+_MAPPED = '[{"from": 4198400, "to": 4202495, "name": "fmap.LOAD0"}]\nRCMCP_MAPS\n'
+
+
 @pytest.mark.unit
 class TestR2SimulatePatch:
     """Tests for r2_simulate_patch tool."""
@@ -394,7 +398,7 @@ class TestR2SimulatePatch:
 
         from reversecore_mcp.tools.radare2.r2ghidra_tools import r2_simulate_patch
 
-        mock_r2_run.return_value = ("0x401000  90 90  nop; nop\n", 50)
+        mock_r2_run.return_value = (_MAPPED + "0x401000  90 90  nop; nop\n", 50)
         source = patched_config.workspace / "test.elf"
         source.write_bytes(b"test binary")
         mock_validate_file_path.return_value = source
@@ -429,7 +433,7 @@ class TestR2SimulatePatch:
         from reversecore_mcp.core.exceptions import ExecutionTimeoutError
         from reversecore_mcp.tools.radare2.r2ghidra_tools import r2_simulate_patch
 
-        mock_r2_run.return_value = ("0x401000  90 90  nop; nop\n", 50)
+        mock_r2_run.return_value = (_MAPPED + "0x401000  90 90  nop; nop\n", 50)
         source = patched_config.workspace / "test.elf"
         source.write_bytes(b"test binary")
         mock_validate_file_path.return_value = source

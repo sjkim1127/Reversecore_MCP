@@ -32,7 +32,8 @@ except ImportError:
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.exceptions import ToolExecutionError, ValidationError
 from reversecore_mcp.core.logging_config import get_logger
-from reversecore_mcp.core.r2_pool import r2_process_exited
+from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout
+from reversecore_mcp.core.r2_pool import open_r2pipe, r2_process_exited
 
 logger = get_logger(__name__)
 
@@ -296,7 +297,11 @@ class R2Session:
             if not os.path.exists(file_path):
                 raise FileNotFoundError(f"File not found: {file_path}")
 
-            self._r2 = r2pipe.open(file_path)
+            self._r2 = open_r2pipe(
+                r2pipe.open,
+                file_path,
+                timeout=calculate_dynamic_timeout(file_path, DEFAULT_TIMEOUT),
+            )
             if not self._r2:
                 raise RuntimeError("r2pipe.open returned None")
 

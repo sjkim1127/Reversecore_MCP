@@ -14,6 +14,7 @@ Functions:
     - _extract_first_json: Extract JSON from noisy output
     - _parse_json_output: Parse JSON from command output
     - seek_commands / split_seek_output: Seek to a symbol and detect failure
+    - maps_commands / split_maps_output / mapped_size: Check that memory is mapped
 """
 
 import hashlib
@@ -50,6 +51,10 @@ _LITERAL_TERM_PATTERN = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|\d+)")
 # Seeking here first makes that failure visible: no binary maps this address.
 SEEK_SENTINEL = 0xFFFFFFFFFFFFFFF1
 SEEK_MARKER = "RCMCP_SEEK"
+
+MAPS_MARKER = "RCMCP_MAPS"
+# "mem." maps are the ESIL stack that analysis or "aeim" adds, not file content.
+_EMULATION_MAP_PREFIX = "mem."
 
 
 def strip_address_prefixes(address: str) -> str:
@@ -346,12 +351,93 @@ def split_seek_output(output: str, target: str) -> tuple[int | None, str]:
     return (None if resolved == SEEK_SENTINEL else resolved), parts[2].lstrip("\r\n")
 
 
-def symbol_not_found(target: str) -> ToolResult:
-    """Failure for a name or expression that radare2 cannot resolve."""
+def symbol_not_found(target: str, similar: list[str] | None = None) -> ToolResult:
+    """Failure for a name or expression that radare2 cannot resolve.
+
+    Args:
+        target: The name that was asked for
+        similar: Symbols with a resembling name, which may be other functions
+    """
+    hint = "List the known names with run_radare2 'afl' or 'is', or pass a hex address."
+    if similar:
+        hint = (
+            f"Similar names, which may be other functions: {', '.join(similar)}. "
+            "Pass one of them exactly if it is the one you mean."
+        )
     return failure(
         "SYMBOL_NOT_FOUND",
         f"'{target}' does not resolve to an address in this binary.",
-        hint="List the known names with run_radare2 'afl' or 'is', or pass a hex address.",
+        hint=hint,
+    )
+
+
+def maps_commands() -> list[str]:
+    """radare2 commands that list the memory maps, followed by a marker.
+
+    Pass the output to ``split_maps_output``.
+    """
+    return ["omj", f"?e {MAPS_MARKER}"]
+
+
+def split_maps_output(output: str) -> tuple[str, str]:
+    """Separate the result of ``maps_commands`` from the output that follows it.
+
+    Args:
+        output: Output of a radare2 run that continued with ``maps_commands()``
+
+    Returns:
+        Tuple of (map listing, output of the following commands)
+
+    Raises:
+        ToolExecutionError: If the output carries no map listing.
+    """
+    listing, marker, rest = output.partition(MAPS_MARKER)
+    if not marker:
+        raise ToolExecutionError("radare2 did not list its memory maps")
+    return listing, rest.lstrip("\r\n")
+
+
+def mapped_size(listing: str, address: int, size: int) -> int:
+    """Count how many of ``size`` bytes starting at ``address`` are mapped.
+
+    radare2 answers a read of unmapped memory with 0xff filler and no error, so
+    the range has to be checked before bytes are reported as the file's.
+
+    Args:
+        listing: Output of ``omj``
+        address: First address of the range
+        size: Length of the range in bytes
+
+    Returns:
+        Number of leading bytes of the range that are mapped (0 to ``size``)
+
+    Raises:
+        ToolExecutionError: If radare2 did not list its maps.
+    """
+    maps = safe_parse_json_output(listing)
+    if not isinstance(maps, list):
+        raise ToolExecutionError("radare2 did not list its memory maps")
+
+    # "to" is the last address of a map, not the one after it.
+    ranges = sorted(
+        (entry["from"], entry["to"] + 1)
+        for entry in maps
+        if not str(entry.get("name", "")).startswith(_EMULATION_MAP_PREFIX)
+    )
+    end = address
+    for start, stop in ranges:
+        if start > end:
+            break
+        end = max(end, stop)
+    return min(size, end - address)
+
+
+def unmapped_address(target: str, address: int) -> ToolResult:
+    """Failure for an address that the binary does not map."""
+    return failure(
+        "UNMAPPED_ADDRESS",
+        f"'{target}' ({address:#x}) is not fully mapped in this binary.",
+        hint="List the mapped ranges with run_radare2 'iS', or pass an address inside one.",
     )
 
 

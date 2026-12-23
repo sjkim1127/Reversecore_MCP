@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from reversecore_mcp.core.r2_helpers import r2_address
+
 # ---------------------------------------------------------------------------
 # Type alias
 # ---------------------------------------------------------------------------
@@ -351,7 +353,11 @@ def build_dormant_hints(
     # Suggest decompiling top-priority orphan functions (max 5)
     top_orphans = orphan_functions[:5]
     for func in top_orphans:
-        addr = func.get("address") or func.get("offset") or func.get("fcn_addr", "")
+        addr = func.get("address")
+        if addr is None:
+            addr = r2_address(func, func.get("fcn_addr"))
+        if isinstance(addr, int):
+            addr = hex(addr)
         name = func.get("name") or func.get("function_name") or str(addr)
 
         if addr:

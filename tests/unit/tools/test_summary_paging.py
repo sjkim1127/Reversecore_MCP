@@ -105,7 +105,7 @@ async def test_radare2_disassemble_function_summary(registered_plugin, mock_sess
 @pytest.mark.asyncio
 async def test_radare2_decompile_function_summary(registered_plugin, mock_session):
     plugin = registered_plugin
-    mock_session.cmd.return_value = """int main(int argc, char **argv) {
+    code = """int main(int argc, char **argv) {
         int x = 0;
         while (x < 10) {
             printf("Value: %d", x);
@@ -116,6 +116,10 @@ async def test_radare2_decompile_function_summary(registered_plugin, mock_sessio
         }
         return 1;
     }"""
+    # "main" is resolved by seeking before it is decompiled
+    mock_session.cmd.side_effect = lambda command: (
+        "RCMCP_SEEK\n0x401000\nRCMCP_SEEK\n" if "RCMCP_SEEK" in command else code
+    )
 
     with patch.object(plugin, "_get_or_create_session", return_value=mock_session):
         tool = plugin._tools["Radare2_decompile_function"]

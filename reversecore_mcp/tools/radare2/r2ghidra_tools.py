@@ -7,7 +7,7 @@ radare2 — no JDK or Ghidra installation required.
 
 Available tools (MCP-registered):
     r2_decompile             — Decompile a function via r2ghidra ``pdg``
-    r2_recover_structures    — Recover C struct layouts from memory access patterns
+    r2_recover_structures    — List a function's arguments and local variables
     r2_analyze_function      — Full function metadata (args, vars, calls, complexity)
     r2_get_call_graph        — Caller/callee graph for a function
     r2_simulate_patch        — Simulate a byte-level patch and re-analyse
@@ -40,10 +40,14 @@ from reversecore_mcp.core.r2_helpers import (
     analysis_is_skipped,
     analysis_skipped_failure,
     is_literal_address,
+    mapped_size,
+    maps_commands,
     r2_address,
     seek_commands,
+    split_maps_output,
     split_seek_output,
     symbol_not_found,
+    unmapped_address,
 )
 from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_command
 from reversecore_mcp.core.resilience import circuit_breaker
@@ -415,18 +419,21 @@ async def r2_recover_structures(
     function_address: str,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> ToolResult:
-    """Recover C struct layouts from a function's memory access patterns.
+    """List a function's arguments and local variables.
 
-    Analyses local variables (``afvf``), function arguments (``afvj``), and
-    cross-references (``axtj``) to infer struct field offsets and types.
+    Reads radare2's variable analysis (``afvj``). The variables are not grouped
+    into C structures, and no struct layout is inferred from memory accesses.
 
     Args:
         file_path: Path to the binary (must be inside the workspace).
-        function_address: Function whose local variables / struct usage to analyse.
+        function_address: Function whose variables to list.
         timeout: Maximum execution time in seconds.
 
     Returns:
-        ToolResult with list of inferred structs and their fields.
+        ToolResult with ``field_count`` and ``structures``, a flat list with one
+        record per variable: ``name``, ``type``, ``offset`` (from ``base``; 0 for
+        register variables), ``size`` (0 when radare2 reports none), ``source``,
+        and ``register`` or ``base``.
 
     Example:
         >>> result = await r2_recover_structures("/workspace/game.exe", "0x4012a0")
@@ -637,8 +644,10 @@ async def r2_get_call_graph(
 ) -> ToolResult:
     """Generate a caller/callee call graph for a function.
 
-    Uses radare2's ``agCd`` (call-graph dot) and ``axtj`` (cross-reference JSON)
-    commands to build a structured graph.
+    Takes radare2's call graph of the whole binary (``agCj``), finds the function
+    containing ``function_address`` (``afij``) and follows its callees and callers
+    up to ``depth`` calls away. Calls that radare2 cannot resolve statically, such
+    as indirect calls, may be missing.
 
     Args:
         file_path: Path to the binary (must be inside the workspace).
@@ -647,7 +656,9 @@ async def r2_get_call_graph(
         timeout: Maximum execution time in seconds.
 
     Returns:
-        ToolResult with ``nodes`` and ``edges`` lists.
+        ToolResult with ``root`` (as requested), ``root_function``, ``depth``,
+        ``nodes``, ``edges`` (``from``/``to`` names), ``node_count``,
+        ``edge_count`` and ``truncated`` (the node limit cut the graph short).
 
     Example:
         >>> result = await r2_get_call_graph("/workspace/malware.elf", "main")
@@ -724,7 +735,8 @@ async def r2_simulate_patch(
 
     Args:
         file_path: Path to the binary (must be inside the workspace).
-        address: Target address (e.g. ``0x401020``).
+        address: Target address (e.g. ``0x401020``). Every patched byte must be
+            mapped by the binary.
         patch_bytes: Hex string of bytes to write (e.g. ``"9090"`` for 2 NOPs).
         timeout: Maximum execution time in seconds.
 
@@ -748,14 +760,21 @@ async def r2_simulate_patch(
     validated = validate_file_path(file_path)
 
     # Read original bytes first (read-only session)
-    read_cmds = seek_commands(address) + [
-        f"px {len(patch_bytes_clean) // 2}",  # show original bytes
-        f"pd {len(patch_bytes_clean) // 2}",  # disassemble original
+    byte_count = len(patch_bytes_clean) // 2
+    read_cmds = [
+        *seek_commands(address),
+        *maps_commands(),
+        f"px {byte_count}",  # show original bytes
+        f"pd {byte_count}",  # disassemble original
     ]
     original_output, _ = await _r2_run(validated, read_cmds, timeout=timeout)
     resolved, original_output = split_seek_output(original_output, address)
     if resolved is None:
         return symbol_not_found(address)
+    listing, original_output = split_maps_output(original_output)
+    needed = max(byte_count, 1)
+    if mapped_size(listing, resolved, needed) < needed:
+        return unmapped_address(address, resolved)
 
     # Simulate the patch only on a separate, temporary copy.
     patch_cmds = [
@@ -821,7 +840,7 @@ async def r2_simulate_patch(
         {
             "address": address,
             "patch_bytes": patch_bytes_clean,
-            "byte_count": len(patch_bytes_clean) // 2,
+            "byte_count": byte_count,
             "original_disasm": original_output.strip(),
             "patched_output": patched_output.strip(),
             "note": "Original file is NOT modified. Patch was applied to a temporary copy.",

@@ -953,7 +953,16 @@ class TestMcpToolsMocked:
     @pytest.mark.asyncio
     async def test_Radare2_rename_flag_success(self, registered_plugin, mock_session):
         plugin = registered_plugin
-        mock_session.cmd.return_value = ""
+        flags = ["old_flag"]
+
+        def fake_cmd(command):
+            if command == "fj":
+                return "[" + ",".join(f'{{"name": "{name}"}}' for name in flags) + "]"
+            if command.startswith("fr "):
+                flags[:] = [command.split()[2]]
+            return ""
+
+        mock_session.cmd.side_effect = fake_cmd
         with patch.object(plugin, "_get_or_create_session", return_value=mock_session):
             tool = plugin._tools["Radare2_rename_flag"]
             result = await tool(
