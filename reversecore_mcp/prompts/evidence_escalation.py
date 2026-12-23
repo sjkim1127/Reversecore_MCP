@@ -58,7 +58,7 @@ def evidence_escalation_mode(
        - RECORD CONTRADICTION: "Function has 0 incoming xrefs and is not an entrypoint".
        - REFUTE HYPOTHESIS: Downgrade to REFUTED (False Positive). STOP here.
     3. If xrefs exist:
-       - Inspect callers via `r2_cfg` or `Radare2_disassemble_function`.
+       - Inspect callers via `generate_function_graph` or `Radare2_disassemble_function`.
        - DO NOT assume taint or exploitability yet. Control-flow path is merely POSSIBLE/INFERRED.
 
     ───────────────────────────────────────────────────────────────────────────
@@ -97,7 +97,7 @@ def evidence_escalation_mode(
     Goal: Dynamically observe the target instruction execute under the recovered trigger.
     1. Emulate with recovered constraints:
        - Call `dormant_detector(file_path="{target_file}", focus_function="{target_function}", hypothesis={{"registers": {{...}}}})`
-       - Or call `emulate_machine_code` / `r2_simulate_esil`.
+       - Or call `emulate_machine_code` / `emulate_binary`.
     2. If target sink/block executes:
        - Escalate to: Evidence Level OBSERVED, Status VERIFIED, Confidence 95%+.
     3. If emulation encounters unexpected crash, trap, or divergence:

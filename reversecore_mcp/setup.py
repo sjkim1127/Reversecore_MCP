@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import sys
 import tempfile
@@ -21,7 +22,16 @@ from typing import Any
 
 from reversecore_mcp.core.logging_config import get_logger
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # installed with the pinned fastmcp dependency tree
+    import tomli as tomllib
+
 logger = get_logger(__name__)
+
+DOCKER_IMAGE = "ghcr.io/sjkim1127/reversecore_mcp:latest"
+
+_LAUNCHER_ARGS = {"uvx": ["reversecore-mcp"], "pipx": ["run", "reversecore-mcp"]}
 
 BANNER = r"""
 ========================================================================
@@ -194,6 +204,36 @@ def get_supported_clients(home: Path | None = None) -> list[ClientDefinition]:
     return clients
 
 
+def _ephemeral_launcher(prefix: Path) -> str | None:
+    """Name the launcher whose throwaway environment ``prefix`` is, if any.
+
+    ``uvx`` and ``pipx run`` execute packages from cache directories that are pruned
+    later, so a path inside one must never be written into a client configuration.
+    Persistent installs (``uv tool install``, ``pipx install``, virtualenvs) do not
+    match.
+
+    Args:
+        prefix: The running interpreter's ``sys.prefix``.
+
+    Returns:
+        ``"uvx"``, ``"pipx"`` or None.
+    """
+    parent = prefix.parent
+    # uv cache buckets: <cache>/archive-v0/<hash>, environments-v2/..., builds-v0/...
+    if re.fullmatch(r"(?:archive|environments|builds)-v\d+", parent.name):
+        return "uvx"
+    # pipx run: <user cache>/pipx/<hash> or <PIPX_HOME>/.cache/<hash>
+    if re.fullmatch(r"[0-9a-f]{15,}", prefix.name):
+        pipx_home = os.environ.get("PIPX_HOME")
+        if (
+            parent.name == "pipx"
+            or (parent.name in (".cache", "Cache") and parent.parent.name == "pipx")
+            or (pipx_home and parent == Path(pipx_home).expanduser() / ".cache")
+        ):
+            return "pipx"
+    return None
+
+
 def resolve_server_command(
     mode: str = "auto",
     custom_command: str | None = None,
@@ -236,23 +276,31 @@ def resolve_server_command(
         ]
         if tiered:
             docker_args.extend(["-e", "REVERSECORE_PROFILE=tiered"])
-        docker_args.append("ghcr.io/sjkim1127/reversecore-mcp:latest")
+        docker_args.append(DOCKER_IMAGE)
         return (
             "docker",
             docker_args,
             {},
         )
 
-    if mode == "uvx":
-        return "uvx", ["reversecore-mcp"], env_vars
-
-    if mode == "pipx":
-        return "pipx", ["run", "reversecore-mcp"], env_vars
+    if mode in _LAUNCHER_ARGS:
+        return mode, list(_LAUNCHER_ARGS[mode]), env_vars
 
     if mode == "python":
         return sys.executable, ["-m", "reversecore_mcp.server"], env_vars
 
     # Default 'auto' mode
+    # Under uvx / pipx run, register the launcher instead of a path inside its cache.
+    ephemeral = _ephemeral_launcher(Path(sys.prefix))
+    if ephemeral:
+        # pipx can run apps out of the uv cache without uvx being installed.
+        for launcher in (ephemeral, "pipx" if ephemeral == "uvx" else "uvx"):
+            # Absolute path: GUI clients often start servers with a minimal PATH.
+            launcher_path = shutil.which(launcher)
+            if launcher_path:
+                return launcher_path, list(_LAUNCHER_ARGS[launcher]), env_vars
+        return ephemeral, list(_LAUNCHER_ARGS[ephemeral]), env_vars
+
     # 1. Prefer 'reversecore-mcp' if already on PATH
     which_bin = shutil.which("reversecore-mcp")
     if which_bin:
@@ -266,13 +314,10 @@ def resolve_server_command(
     except ImportError:
         pass
 
-    # 3. Check for uvx
-    if shutil.which("uvx"):
-        return "uvx", ["reversecore-mcp"], env_vars
-
-    # 4. Check for pipx
-    if shutil.which("pipx"):
-        return "pipx", ["run", "reversecore-mcp"], env_vars
+    # 3. Check for uvx, then 4. pipx
+    for launcher, launcher_args in _LAUNCHER_ARGS.items():
+        if shutil.which(launcher):
+            return launcher, list(launcher_args), env_vars
 
     # 5. Fallback to python3
     return "python3", ["-m", "reversecore_mcp.server"], env_vars
@@ -328,7 +373,6 @@ def configure_client(
     config_path = client.default_config_path
 
     if client.format_type == "toml":
-        # Basic TOML handling for Codex
         return _configure_toml_client(
             client, command, args, env=env, dry_run=dry_run, remove=remove
         )
@@ -426,6 +470,169 @@ def configure_client(
     )
 
 
+# The table Codex reads, and the keys of it this installer owns. Everything else the
+# user put there (timeouts, per-tool approval modes, comments) is preserved.
+_CODEX_SERVER = ("mcp_servers", "reversecore")
+_CODEX_ENV = (*_CODEX_SERVER, "env")
+_CODEX_MANAGED = ("command", "args", "env")
+# A one-line ``key = "..."`` or ``key = [...]``. Earlier releases wrote some of these
+# without escaping, so they are replaced instead of failing on them.
+_ASSIGNMENT_LINE = re.compile(r'\s*([\w-]+)\s*=\s*(?:"(?!"").*"|\[.*\])\s*')
+
+
+@dataclass
+class _TomlStatement:
+    """One top-level TOML statement (header, key/value, comment or blank line)."""
+
+    text: str
+    path: tuple[str, ...]  # full key path; empty for comments and blank lines
+    is_header: bool = False
+
+
+def _toml_key_path(parsed: dict[str, Any]) -> tuple[str, ...]:
+    """Return the key path defined by a single parsed TOML statement."""
+    path: list[str] = []
+    node: Any = parsed
+    while isinstance(node, dict) and len(node) == 1:
+        key, node = next(iter(node.items()))
+        path.append(key)
+    return tuple(path)
+
+
+def _split_toml(content: str) -> list[_TomlStatement] | None:
+    """Split TOML source into top-level statements.
+
+    A statement is the shortest run of lines that parses on its own, which keeps
+    multi-line strings and arrays together and tolerates duplicated tables.
+
+    Returns:
+        The statements, or None if part of the file cannot be understood.
+    """
+    statements: list[_TomlStatement] = []
+    table: tuple[str, ...] = ()
+    buffer = ""
+    for line in re.split(r"(?<=\n)", content):
+        buffer += line
+        try:
+            parsed = tomllib.loads(buffer)
+        except tomllib.TOMLDecodeError:
+            broken = _ASSIGNMENT_LINE.fullmatch(buffer.rstrip("\n"))
+            if broken and (
+                table == _CODEX_ENV or (table == _CODEX_SERVER and broken[1] in ("command", "args"))
+            ):
+                statements.append(_TomlStatement(buffer, (*table, broken[1])))
+                buffer = ""
+            continue
+        if buffer.lstrip().startswith("["):
+            table = _toml_key_path(parsed)
+            statements.append(_TomlStatement(buffer, table, is_header=True))
+        else:
+            path = (*table, *_toml_key_path(parsed)) if parsed else ()
+            statements.append(_TomlStatement(buffer, path))
+        buffer = ""
+    return None if buffer else statements
+
+
+def _toml_value(value: str | list[str]) -> str:
+    """Format a string or list of strings as a TOML value."""
+    # JSON syntax is valid TOML if non-ASCII stays literal (TOML rejects the surrogate
+    # pairs json would emit) and DEL, which json leaves raw, is escaped.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _codex_block(command: str, args: list[str], env: dict[str, str] | None) -> str:
+    """Format the ``[mcp_servers.reversecore]`` table."""
+    lines = [
+        "[mcp_servers.reversecore]",
+        f"command = {_toml_value(command)}",
+        f"args = {_toml_value(args)}",
+    ]
+    if env:
+        pairs = ", ".join(
+            f"{key if re.fullmatch(r'[A-Za-z0-9_-]+', key) else _toml_value(key)}"
+            f" = {_toml_value(value)}"
+            for key, value in env.items()
+        )
+        lines.append(f"env = {{ {pairs} }}")
+    return "\n".join(lines) + "\n"
+
+
+def _codex_entry(content: str) -> Any:
+    """Return the parsed reversecore entry of a Codex config, or None.
+
+    Raises:
+        tomllib.TOMLDecodeError: If ``content`` is not valid TOML.
+    """
+    servers = tomllib.loads(content).get("mcp_servers")
+    return servers.get("reversecore") if isinstance(servers, dict) else None
+
+
+def _managed_settings(entry: dict[str, Any]) -> tuple[Any, Any, Any]:
+    """Return the settings of a server entry that this installer owns."""
+    return entry.get("command"), entry.get("args", []), entry.get("env", {})
+
+
+def _edit_codex_config(content: str, block: str | None) -> str | None:
+    """Replace the reversecore settings with ``block``, or remove them if it is None.
+
+    Returns:
+        The new file content, or None if a correct result cannot be guaranteed.
+    """
+    statements = _split_toml(content)
+    if statements is None:
+        return None
+
+    pieces: list[str] = []
+    position: int | None = None
+    for statement in statements:
+        path = statement.path
+        if path[:2] == _CODEX_SERVER:
+            if block is None:
+                continue
+            if statement.is_header and path == _CODEX_SERVER:
+                position = len(pieces)
+                continue
+            if len(path) > 2 and path[2] in _CODEX_MANAGED:
+                continue
+        pieces.append(statement.text)
+
+    if block is not None and position is not None:
+        pieces.insert(position, block)
+    updated = "".join(pieces)
+    if block is not None and position is None:
+        if updated.strip():
+            updated = updated.rstrip("\n") + "\n\n"
+        updated += block
+
+    try:
+        entry = _codex_entry(updated)
+    except tomllib.TOMLDecodeError:
+        return None
+    if block is None:
+        return updated if entry is None else None
+    expected = _managed_settings(_codex_entry(block))
+    if isinstance(entry, dict) and _managed_settings(entry) == expected:
+        return updated
+    return None
+
+
+def _write_text_atomically(target_path: Path, text: str) -> None:
+    """Replace a text file atomically, keeping symlinks and permissions intact."""
+    target = Path(os.path.realpath(target_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp_fd, temp_path = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(temp_fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if target.exists():
+            shutil.copymode(target, temp_path)
+        os.replace(temp_path, target)
+    finally:
+        Path(temp_path).unlink(missing_ok=True)
+
+
 def _configure_toml_client(
     client: ClientDefinition,
     command: str,
@@ -434,131 +641,64 @@ def _configure_toml_client(
     dry_run: bool = False,
     remove: bool = False,
 ) -> ClientSetupResult:
-    """Configure or remove Reversecore in TOML configuration (Codex)."""
+    """Configure or remove Reversecore in TOML configuration (Codex).
+
+    The file is rewritten only if the result parses and holds exactly the requested
+    entry; otherwise it is left untouched and the client is reported as failed.
+    """
     config_path = client.default_config_path
-    content = ""
-    if config_path.exists():
-        try:
-            content = config_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            return ClientSetupResult(
-                client_name=client.name,
-                display_name=client.display_name,
-                status="failed",
-                config_path=config_path,
-                message=f"Failed to read file: {exc}",
-            )
 
-    header = "[mcp_servers.reversecore]"
-    has_entry = header in content
-
-    if remove:
-        if not has_entry:
-            return ClientSetupResult(
-                client_name=client.name,
-                display_name=client.display_name,
-                status="unchanged",
-                config_path=config_path,
-                message="Reversecore was not registered.",
-            )
-        if dry_run:
-            return ClientSetupResult(
-                client_name=client.name,
-                display_name=client.display_name,
-                status="removed",
-                config_path=config_path,
-                message="[Dry run] Would remove reversecore block from TOML.",
-            )
-        backup_path = _create_backup(config_path)
-        # Remove block from header until next bracketed section or EOF
-        lines = content.splitlines(keepends=True)
-        new_lines: list[str] = []
-        skipping = False
-        for line in lines:
-            if line.strip() == header or line.strip() == "[mcp_servers.reversecore.env]":
-                skipping = True
-                continue
-            if skipping and line.strip().startswith("[") and line.strip().endswith("]"):
-                if not line.strip().startswith("[mcp_servers.reversecore"):
-                    skipping = False
-            if not skipping:
-                new_lines.append(line)
-        config_path.write_text("".join(new_lines), encoding="utf-8")
+    def outcome(status: str, message: str, backup_path: Path | None = None) -> ClientSetupResult:
         return ClientSetupResult(
             client_name=client.name,
             display_name=client.display_name,
-            status="removed",
+            status=status,
             config_path=config_path,
             backup_path=backup_path,
-            message="Reversecore block removed from TOML.",
+            message=message,
         )
 
-    # Format new TOML block
-    args_toml = json.dumps(args)
-    env_lines = ""
-    if env:
-        env_lines = (
-            "\n[mcp_servers.reversecore.env]\n"
-            + "\n".join(f'{k} = "{v}"' for k, v in env.items())
-            + "\n"
-        )
+    try:
+        content = config_path.read_text(encoding="utf-8-sig") if config_path.exists() else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return outcome("failed", f"Failed to read file: {exc}")
 
-    new_block = f"""
-{header}
-command = "{command}"
-args = {args_toml}
-{env_lines}"""
-    if has_entry and f'command = "{command}"' in content and f"args = {args_toml}" in content:
-        if not env or all(f'{k} = "{v}"' in content for k, v in env.items()):
-            return ClientSetupResult(
-                client_name=client.name,
-                display_name=client.display_name,
-                status="unchanged",
-                config_path=config_path,
-                message="Already configured in TOML.",
-            )
+    block = None if remove else _codex_block(command, args, env)
+    try:
+        entry = _codex_entry(content)
+    except tomllib.TOMLDecodeError:
+        pass  # possibly damaged by an earlier release, which the edit below repairs
+    else:
+        if block is None and entry is None:
+            return outcome("unchanged", "Reversecore was not registered.")
+        if (
+            block is not None
+            and isinstance(entry, dict)
+            and _managed_settings(entry) == _managed_settings(_codex_entry(block))
+        ):
+            return outcome("unchanged", "Already configured in TOML.")
+
+    updated = _edit_codex_config(content, block)
+    if updated is None:
+        return outcome(
+            "failed",
+            "Left unchanged: the file is not valid TOML, or defines reversecore in a "
+            "form that cannot be edited safely. Fix it by hand and run setup again.",
+        )
 
     if dry_run:
-        return ClientSetupResult(
-            client_name=client.name,
-            display_name=client.display_name,
-            status="configured",
-            config_path=config_path,
-            message="[Dry run] Would append reversecore block to TOML.",
-        )
+        if remove:
+            return outcome("removed", "[Dry run] Would remove reversecore block from TOML.")
+        return outcome("configured", "[Dry run] Would write reversecore block to TOML.")
 
     backup_path = _create_backup(config_path)
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    if has_entry:
-        # Replace existing block
-        lines = content.splitlines(keepends=True)
-        new_lines = []
-        skipping = False
-        for line in lines:
-            if line.strip() == header:
-                skipping = True
-                new_lines.append(new_block.lstrip())
-                continue
-            if skipping and line.strip().startswith("[") and line.strip().endswith("]"):
-                skipping = False
-            if not skipping:
-                new_lines.append(line)
-        config_path.write_text("".join(new_lines), encoding="utf-8")
-    else:
-        # Append block
-        with config_path.open("a", encoding="utf-8") as f:
-            if content and not content.endswith("\n"):
-                f.write("\n")
-            f.write(new_block)
-
-    return ClientSetupResult(
-        client_name=client.name,
-        display_name=client.display_name,
-        status="configured",
-        config_path=config_path,
-        backup_path=backup_path,
-        message="Configured reversecore in TOML.",
-    )
+    try:
+        _write_text_atomically(config_path, updated)
+    except (OSError, UnicodeError) as exc:
+        return outcome("failed", f"Failed to write file: {exc}", backup_path)
+    if remove:
+        return outcome("removed", "Reversecore block removed from TOML.", backup_path)
+    return outcome("configured", "Configured reversecore in TOML.", backup_path)
 
 
 def run_setup(

@@ -37,9 +37,23 @@ EOF
 
 # Restore standard input from controlling terminal when script is piped (curl | bash)
 restore_tty() {
-    if [ ! -t 0 ] && [ -e /dev/tty ]; then
+    # /dev/tty exists even without a controlling terminal (CI, cron, ssh without -t),
+    # where opening it fails and "set -e" would end the script; probe it first.
+    if [ ! -t 0 ] && (: < /dev/tty) 2>/dev/null; then
         exec 0< /dev/tty
     fi
+}
+
+# True when the options only ask for help, a listing or a preview. The setup parser
+# also accepts abbreviations such as --dry, hence the prefix matches.
+is_read_only() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -h | --h* | --dr* | --l*) return 0 ;;
+        esac
+    done
+    return 1
 }
 
 # Find suitable Python 3.10+ executable
@@ -96,6 +110,18 @@ main() {
         local install_dir="$HOME/.reversecore-mcp"
         local venv_dir="$install_dir/venv"
 
+        # --help, --list and --dry-run must leave the system unchanged.
+        if is_read_only "$@"; then
+            if [ -x "$venv_dir/bin/python" ] &&
+                "$venv_dir/bin/python" -c "import reversecore_mcp" 2>/dev/null; then
+                exec "$venv_dir/bin/python" -m reversecore_mcp.setup "$@"
+            fi
+            echo "Nothing was installed: reversecore-mcp is not installed yet, and --help," \
+                "--list and --dry-run do not install it." >&2
+            echo "Run the installer without these options to install it first." >&2
+            exit 1
+        fi
+
         echo "📦 Installing Reversecore_MCP into isolated environment: $venv_dir"
         mkdir -p "$install_dir"
         if [ ! -d "$venv_dir" ]; then
@@ -121,7 +147,7 @@ main() {
             exec docker run --rm -it \
                 -v "$HOME:$HOME" \
                 -e "HOME=$HOME" \
-                ghcr.io/sjkim1127/reversecore-mcp:latest \
+                ghcr.io/sjkim1127/reversecore_mcp:latest \
                 python -m reversecore_mcp.setup "$@"
         fi
     done

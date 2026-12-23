@@ -53,12 +53,12 @@ def security_regression_mode(
     ───────────────────────────────────────────────────────────────────────────
     For each materially changed function:
     1. Decompile old vs new versions:
-       - Call `r2_decompile(file_path="{old_binary}", function="{target_function or "sub_..."}")`
-       - Call `r2_decompile(file_path="{new_binary}", function="{target_function or "sub_..."}")`
+       - Call `r2_decompile(file_path="{old_binary}", function_address="{target_function or "sub_..."}")`
+       - Call `r2_decompile(file_path="{new_binary}", function_address="{target_function or "sub_..."}")`
     2. Check for added or removed dangerous sinks:
        - Inspect for `system()`, `popen()`, `strcpy()`, `sprintf()`, or raw pointer arithmetic.
     3. Check for added bounds validation:
-       - Call `explain_patch(original_binary="{old_binary}", patched_binary="{new_binary}", function_name="{target_function or "sub_..."}")`
+       - Call `explain_patch(file_path_a="{old_binary}", file_path_b="{new_binary}", function_name="{target_function or "sub_..."}")`
        - Check if new conditional branches perform size or integer validation.
 
     ───────────────────────────────────────────────────────────────────────────
@@ -66,7 +66,7 @@ def security_regression_mode(
     ───────────────────────────────────────────────────────────────────────────
     If a new dangerous sink or altered branch is observed in v2:
     1. Trace untrusted inputs to the sink:
-       - Call `taint_trace(file_path="{new_binary}", source_address="0x...", sink_address="0x...")`
+       - Call `taint_trace(file_path="{new_binary}", sources=["<source API>"], sinks=["<sink API>"])`
     2. Verify reachability:
        - Call `Radare2_xrefs_to(file_path="{new_binary}", address="0x...")`
        - If unreachable, mark as dead code / low severity.

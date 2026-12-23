@@ -227,7 +227,7 @@ Large reverse-engineering MCP servers often suffer from **context window bloat**
 
 ```
 AI Client (Claude / Cursor / any MCP-compatible client)
-        │  MCP Protocol (stdio or HTTP/SSE)
+        │  MCP Protocol (stdio or Streamable HTTP)
         ▼
 ┌──────────────────────────────────────────────────────┐
 │                   FastMCP 3.4.11 Server              │
@@ -750,19 +750,24 @@ If you have the container running via Docker Compose, this mode channels stdio d
 
 ---
 
-### 🌐 Option 2: SSE HTTP Mode
+### 🌐 Option 2: Streamable HTTP Mode
 
-For network-based streaming (Server-Sent Events):
+For a server running with `MCP_TRANSPORT=http` (the Docker Compose services do). The endpoint is `/mcp/`, including the trailing slash:
 
 ```json
 {
   "mcpServers": {
     "Reversecore_MCP": {
-      "url": "http://localhost:8000/mcp/sse"
+      "url": "http://localhost:8000/mcp/",
+      "headers": {
+        "X-API-Key": "YOUR_MCP_API_KEY"
+      }
     }
   }
 }
 ```
+
+The key must match the server's `MCP_API_KEY`. With Docker it is required: without one, the container accepts MCP requests only from its own loopback interface, so requests through the published port get `403`. For example, `MCP_API_KEY="$(openssl rand -hex 32)" docker compose --profile x86 up -d`. A server started with `python server.py` and no key listens on `127.0.0.1` only, and `headers` can be omitted.
 
 ---
 
@@ -1753,7 +1758,7 @@ No. The r2ghidra plugin embeds the Ghidra decompiler engine directly inside Rada
 <details>
 <summary><b>What MCP clients are supported?</b></summary>
 
-Any client that implements the [Model Context Protocol](https://modelcontextprotocol.io/) specification. Tested with: Claude Desktop, Cursor, Windsurf, and Google Antigravity. The server supports both stdio and HTTP/SSE transports.
+Any client that implements the [Model Context Protocol](https://modelcontextprotocol.io/) specification. Tested with: Claude Desktop, Cursor, Windsurf, and Google Antigravity. The server supports both stdio and Streamable HTTP transports.
 </details>
 
 <details>

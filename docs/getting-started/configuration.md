@@ -23,7 +23,7 @@ Reversecore MCP is configured using environment variables. When the server boots
 
 | Environment Variable | Default | Description |
 |----------------------|---------|-------------|
-| `MCP_TRANSPORT` | `stdio` | Transport protocol to use: `stdio` (standard input/output, for Cursor/Claude Desktop) or `http` (SSE-based HTTP server). |
+| `MCP_TRANSPORT` | `stdio` | Transport protocol to use: `stdio` (standard input/output, for Cursor/Claude Desktop) or `http` (Streamable HTTP server, endpoint `/mcp/`). |
 | `MCP_HOST` | `0.0.0.0` | Bind IP interface for the HTTP server. |
 | `MCP_PORT` | `8000` | Port on which the HTTP server listens. |
 | `MCP_API_KEY` | *(unset)* | An API key used to protect HTTP endpoints. If set, clients must include `X-API-Key: <key>` or `Authorization: Bearer <key>`. |
@@ -82,7 +82,7 @@ MCP_TRANSPORT=stdio
 
 ### 2. Enterprise Remote Server Setup (`.env`)
 
-For running a centralized HTTP SSE service behind a reverse proxy:
+For running a centralized HTTP service behind a reverse proxy:
 
 ```ini
 REVERSECORE_WORKSPACE=/var/lib/reversecore/workspace

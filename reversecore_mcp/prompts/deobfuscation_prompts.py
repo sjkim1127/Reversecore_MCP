@@ -42,11 +42,11 @@ def malware_deobfuscation_mode(filename: str = "target_binary") -> str:
     - RC4 / AES Encryption: Identify S-Box initialization (0..255 array) or standard AES constants (Rcon/S-box).
     - Custom Substitution Ciphers / Base64 variants.
 
-    Tool commands:
+    Tool command (recovers stack strings and XOR/additive loop strings; no algorithm or
+    key can be passed, so RC4/AES data needs manual analysis):
         deobfuscate_strings(
             file_path="{filename}",
-            algorithm="xor",           # or: rc4, stack_strings, auto
-            key="<hex key if known>"
+            function_address="0x401200"   # optional: omit to scan the whole binary
         )
 
     LAYER 2: DYNAMIC API RESOLUTION (API HASHING)
@@ -63,9 +63,10 @@ def malware_deobfuscation_mode(filename: str = "target_binary") -> str:
     Tool command:
         resolve_api_hashes(
             file_path="{filename}",
-            hashes=["0x0726774C", "0xA77E6F26"],
-            algorithm="ror13"          # or: crc32, djb2, fnv1a, murmur
+            algorithm="ror13"          # or: ror7, crc32, djb2, sdbm, fnv1a, fnv1, murmurhash3, auto
         )
+    Hash constants are collected from the binary itself. To resolve APIs outside the
+    built-in tables, add custom_hashes={{"0x0726774C": "kernel32.dll!LoadLibraryA"}}.
 
     LAYER 3: CONTROL-FLOW FLATTENING & DEAD CODE ELIMINATION
     ---------------------------------------------------------------------------

@@ -15,7 +15,7 @@ Each analyzed sample is fingerprinted across distinct analytical dimensions, cat
 | **API Hash Resolvers** | `STRONG` | `resolve_api_hashes` | `algorithm:<algo>` | `CRC32`, `FNV-1a`, `Murmur3` |
 | **Persistence Capabilities** | `STRONG` | `run_capa`, decompilation | `mechanism:<name>` | `HKCU\Software\...\Run\UpdaterService` |
 | **C2 Infrastructure** | `STRONG` | `extract_iocs` | `domain_suffix:<dom>` | `.cdn-telemetry-cache.net` |
-| **Crypto Constants** | `STRONG` | `find_crypto_constants` | `constant:<name>` | `rc4_sbox_init`, ChaCha20 constants |
+| **Crypto Constants** | `STRONG` | `scan_crypto_constants` | `constant:<name>` | `rc4_sbox_init`, ChaCha20 constants |
 | **Function Bytecode Signatures** | `STRONG` | `generate_signature` | `function:<name>` | `554889e54883ec2048894df8...` |
 | **Behavioral Capabilities** | `MEDIUM` | `run_capa` | `capa:<capability>` | `inject_thread`, `evade_sandbox` |
 | **Notable IOCs** | `MEDIUM` | `extract_iocs` | `<type>:<value>` | `Global\AgentX_Mutex_v1` |

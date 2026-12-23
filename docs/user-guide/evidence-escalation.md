@@ -11,10 +11,10 @@ Instead of jumping directly from a static heuristic to an unconfirmed exploit cl
 | Stage | Verification Question | Tools Reused | Evidence Origin | Maximum Evidence Level |
 |---|---|---|---|---|
 | **1. Static Observation** | Is there a pattern or heuristic suggesting suspicious behavior? | `dormant_detector`, `Radare2_list_strings`, `vulnerability_hunter` | `ARTIFACT` | `POSSIBLE` (confidence ~35%) |
-| **2. Structural Reachability** | Does a control-flow path connect entrypoints or exports to the suspect function? | `Radare2_xrefs_to`, `r2_cfg`, `r2_call_graph` | `STRUCTURAL` | `INFERRED` (confidence ~55%) |
+| **2. Structural Reachability** | Does a control-flow path connect entrypoints or exports to the suspect function? | `Radare2_xrefs_to`, `generate_function_graph`, `r2_get_call_graph` | `STRUCTURAL` | `INFERRED` (confidence ~55%) |
 | **3. Data-Flow Taint** | Does untrusted external input (stdin, network, argv) flow to the function arguments? | `taint_trace` | `CAPABILITY` | `INFERRED` (confidence ~70%) |
 | **4. Symbolic Constraint** | Can path conditions be solved for concrete trigger values (SAT)? | `verify_path_and_get_args` | `CAPABILITY` | `INFERRED` (confidence ~80%) |
-| **5. Emulation Runtime** | Does concrete execution under the trigger input reach the dangerous sink? | `dormant_detector`, `emulate_machine_code`, `r2_simulate_esil` | `RUNTIME` | `OBSERVED` (confidence ~95%) |
+| **5. Emulation Runtime** | Does concrete execution under the trigger input reach the dangerous sink? | `dormant_detector`, `emulate_machine_code`, `emulate_binary` | `RUNTIME` | `OBSERVED` (confidence ~95%) |
 
 ---
 

@@ -92,7 +92,7 @@ def test_resolve_server_command(fake_home: Path):
     )
     assert cmd == "docker"
     assert "run" in args
-    assert "ghcr.io/sjkim1127/reversecore-mcp:latest" in args
+    assert "ghcr.io/sjkim1127/reversecore_mcp:latest" in args
     assert f"{fake_home / 'ws'}:/app/workspace" in args
 
     # 3. uvx mode
