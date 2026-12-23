@@ -347,6 +347,33 @@ class TestTraceExecutionPath:
         assert result.data["paths"] == ["cb (0x2000) -> 0x1000 (0x1000)"]
 
     @pytest.mark.asyncio
+    async def test_jump_back_to_a_function_entry_does_not_drop_the_path(self, stub):
+        """A loop to the first instruction is a CODE reference, not another caller."""
+
+        async def fake(cmd, **_kwargs):
+            script = cmd[cmd.index("-c") + 1]
+            if "axtj @ 0x1000" in script:
+                return json.dumps([{"type": "CALL", "fcn_addr": 0x2000, "fcn_name": "loop"}]), 0
+            return json.dumps([{"type": "CODE", "fcn_addr": 0x2000, "fcn_name": "loop"}]), 0
+
+        with patch.object(r2_analysis, "execute_subprocess_async", side_effect=fake):
+            result = await r2_analysis.trace_execution_path(str(stub), "0x1000")
+
+        assert result.data["paths"] == ["loop (0x2000) -> 0x1000 (0x1000)"]
+
+    @pytest.mark.asyncio
+    async def test_two_call_sites_in_one_caller_are_one_path(self, stub):
+        call = {"type": "CALL", "fcn_addr": 0x2000, "fcn_name": "main"}
+
+        async def fake(cmd, **_kwargs):
+            return json.dumps([{**call, "from": 0x2004}, {**call, "from": 0x2010}]), 0
+
+        with patch.object(r2_analysis, "execute_subprocess_async", side_effect=fake):
+            result = await r2_analysis.trace_execution_path(str(stub), "0x1000")
+
+        assert result.data["paths"] == ["main (0x2000) -> 0x1000 (0x1000)"]
+
+    @pytest.mark.asyncio
     async def test_unknown_target_is_an_error(self, binary):
         result = await r2_analysis.trace_execution_path(str(binary), "sym.zzqqxx")
 

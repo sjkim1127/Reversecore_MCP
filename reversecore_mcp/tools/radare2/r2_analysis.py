@@ -573,12 +573,6 @@ async def trace_execution_path(
         if depth >= max_depth or len(paths) >= max_paths:
             return
 
-        # The last node of the path is current_addr itself, so a cycle means it
-        # already appears among its ancestors.
-        ancestor_addrs = {p["addr"] for p in current_path[:-1]}
-        if current_addr in ancestor_addrs:
-            return  # Cycle detected
-
         # Get xrefs TO this address
         cmd = _build_r2_cmd(str(validated_path), [f"axtj @ {current_addr}"], "aaa")
         out, _ = await execute_subprocess_async(cmd, timeout=effective_timeout)
@@ -591,14 +585,19 @@ async def trace_execution_path(
             # radare2 prints "[]" when there are no references, so this is a failure
             raise ToolExecutionError(f"radare2 returned no cross-reference data for {current_addr}")
 
-        # Only references made by code inside a function lead to a caller
-        callers = [
-            (xref, str(xref.get("type", "")).upper(), hex(xref["fcn_addr"]))
-            for xref in xrefs
-            if isinstance(xref, dict)
-            and str(xref.get("type", "")).upper() in _CONTROL_FLOW_REF_TYPES
-            and isinstance(xref.get("fcn_addr"), int)
-        ]
+        # Only references made by code inside a function lead to a caller. A function
+        # already on the path (a loop to its own entry, recursion) is not a new one,
+        # and several call sites in one function are still one caller.
+        on_path = {node["addr"] for node in current_path}
+        found: dict[str, tuple[dict[str, Any], str]] = {}
+        for xref in xrefs:
+            if not isinstance(xref, dict) or not isinstance(xref.get("fcn_addr"), int):
+                continue
+            ref_type = str(xref.get("type", "")).upper()
+            caller_addr = hex(xref["fcn_addr"])
+            if ref_type in _CONTROL_FLOW_REF_TYPES and caller_addr not in on_path:
+                found.setdefault(caller_addr, (xref, ref_type))
+        callers = [(xref, ref_type, addr) for addr, (xref, ref_type) in found.items()]
 
         if not callers:
             # End of chain (root caller found or no xrefs)
