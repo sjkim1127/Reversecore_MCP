@@ -58,6 +58,100 @@ TIERED_TOOL_NAMES: set[str] = set(TIER1_CORE_TOOLS + TIER2_ROUTER_TOOLS)
 
 
 # ==============================================================================
+# Sub-Agent Run Bookkeeping
+# ==============================================================================
+def _tool_error(payload: Any) -> dict[str, Any] | None:
+    """Describe the failure a tool payload reports, or return None if it succeeded.
+
+    Args:
+        payload: Structured content of a tool call. FastMCP wraps ``ToolResult``
+            return values as ``{"result": {...}}``.
+
+    Returns:
+        ``error_code``, ``message``, ``hint``, ``retryable``, ``recovery_hint`` and
+        ``details`` of the failure, or None.
+    """
+    body = payload
+    if isinstance(body, dict) and set(body) == {"result"}:
+        body = body["result"]
+    if not isinstance(body, dict) or (
+        body.get("ok") is not False and body.get("status") != "error"
+    ):
+        return None
+
+    info = body.get("error")
+    nested: dict[str, Any] = info if isinstance(info, dict) else {}
+    message = body.get("message") or nested.get("message") or info or "The tool reported an error."
+    return {
+        "error_code": str(body.get("error_code") or nested.get("code") or "TOOL_ERROR"),
+        "message": str(message),
+        "hint": body.get("hint"),
+        "retryable": bool(nested.get("retryable", False)),
+        "recovery_hint": nested.get("recovery_hint"),
+        "details": body.get("details"),
+    }
+
+
+class _AgentRun:
+    """Collects the steps of one sub-agent run and derives its status from them."""
+
+    def __init__(self, server_mcp: FastMCP) -> None:
+        self._server_mcp = server_mcp
+        self._problems: list[str] = []
+        self.invoked: list[str] = []
+        self.findings: list[dict[str, Any]] = []
+        self.needs_input: list[str] = []
+
+    async def call(self, step: str, tool: str, arguments: dict[str, Any]) -> None:
+        """Run one tool and record whether it succeeded."""
+        result = await _call_tool_safe(self._server_mcp, tool, arguments)
+        self.invoked.append(tool)
+        error = _tool_error(result)
+        if error:
+            self._problems.append(f"{tool} failed: {error['message'][:200]}")
+        self._record(step, tool, "error" if error else "success", result)
+
+    def skip(self, step: str, tool: str, parameter: str, reason: str) -> None:
+        """Record a step that cannot run because the caller did not supply an input."""
+        self.needs_input.append(parameter)
+        self._problems.append(f"{tool} not run: {reason}")
+        self._record(step, tool, "needs_input", {"missing_parameter": parameter, "message": reason})
+
+    def _record(self, step: str, tool: str, status: str, result: dict[str, Any]) -> None:
+        self.findings.append({"step": step, "tool": tool, "status": status, "result": result})
+
+    def report(
+        self, agent: DomainSubAgent, task: str, file_path: str, activity: str
+    ) -> dict[str, Any]:
+        """Build the agent report.
+
+        The status is ``success`` when every step succeeded, ``partial`` when only
+        some did and ``error`` when none did.
+        """
+        succeeded = any(f["status"] == "success" for f in self.findings)
+        if not self._problems:
+            status = "success"
+            summary = (
+                f"Completed {activity} for {file_path}. Invoked tools: {', '.join(self.invoked)}."
+            )
+        else:
+            status = "partial" if succeeded else "error"
+            verdict = "Partially completed" if succeeded else "Could not complete"
+            summary = f"{verdict} {activity} for {file_path}: {'; '.join(self._problems)}"
+        return {
+            "agent": agent.name,
+            "display_name": agent.display_name,
+            "status": status,
+            "task": task,
+            "file_path": file_path,
+            "tools_invoked": self.invoked,
+            "findings": self.findings,
+            "needs_input": self.needs_input,
+            "summary": summary,
+        }
+
+
+# ==============================================================================
 # Domain Sub-Agents
 # ==============================================================================
 class DomainSubAgent(ABC):
@@ -108,50 +202,44 @@ class VulnerabilityHunterAgent(DomainSubAgent):
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         params = parameters or {}
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
+        run = _AgentRun(server_mcp)
+        task_lower = task.lower()
+        crash_file = params.get("crash_file") or params.get("crash_log")
 
         # 1. Run primary static vulnerability scan
-        scan_res = await _call_tool_safe(
-            server_mcp, "vulnerability_hunter", {"file_path": file_path}
+        await run.call(
+            "static_vulnerability_scan", "vulnerability_hunter", {"file_path": file_path}
         )
-        invoked.append("vulnerability_hunter")
-        findings.append({"step": "static_vulnerability_scan", "result": scan_res})
 
         # 2. Check for ROP gadgets if task suggests exploitability
-        task_lower = task.lower()
         if any(w in task_lower for w in ("rop", "gadget", "exploit", "chain")):
-            rop_res = await _call_tool_safe(server_mcp, "build_rop_chain", {"file_path": file_path})
-            invoked.append("build_rop_chain")
-            findings.append({"step": "rop_gadgets", "result": rop_res})
+            await run.call("rop_gadgets", "build_rop_chain", {"file_path": file_path})
 
-        # 3. Crash triage if crash log provided
-        if "crash_log" in params or "crash" in task_lower:
-            crash_args = {"file_path": file_path}
-            if "crash_log" in params:
-                crash_args["crash_log"] = params["crash_log"]
-            crash_res = await _call_tool_safe(server_mcp, "triage_crash", crash_args)
-            invoked.append("triage_crash")
-            findings.append({"step": "crash_triage", "result": crash_res})
+        # 3. Crash triage if a crash input is provided or requested
+        if crash_file:
+            await run.call(
+                "crash_triage",
+                "triage_crash",
+                {"binary_path": file_path, "crash_file": crash_file},
+            )
+        elif "crash" in task_lower:
+            run.skip(
+                "crash_triage",
+                "triage_crash",
+                "crash_file",
+                "pass parameters.crash_file (a crash input file in the workspace)",
+            )
 
         # 4. Heap analysis if heap requested
         if "heap" in task_lower:
-            heap_res = await _call_tool_safe(
-                server_mcp, "analyze_heap_exploit", {"file_path": file_path}
-            )
-            invoked.append("analyze_heap_exploit")
-            findings.append({"step": "heap_exploit_analysis", "result": heap_res})
+            heap_args: dict[str, Any] = {"file_path": file_path}
+            if crash_file:
+                heap_args["crash_file"] = crash_file
+            if params.get("target_object"):
+                heap_args["target_object"] = params["target_object"]
+            await run.call("heap_exploit_analysis", "analyze_heap_exploit", heap_args)
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed vulnerability assessment for {file_path}. Invoked tools: {', '.join(invoked)}.",
-        }
+        return run.report(self, task, file_path, "vulnerability assessment")
 
 
 class ForensicsAgent(DomainSubAgent):
@@ -183,8 +271,7 @@ class ForensicsAgent(DomainSubAgent):
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         params = parameters or {}
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
+        run = _AgentRun(server_mcp)
         fp_lower = file_path.lower()
         task_lower = task.lower()
 
@@ -193,57 +280,30 @@ class ForensicsAgent(DomainSubAgent):
             any(fp_lower.endswith(ext) for ext in (".pcap", ".pcapng", ".cap"))
             or "pcap" in task_lower
         ):
-            pcap_res = await _call_tool_safe(server_mcp, "pcap_analyze", {"pcap_path": file_path})
-            invoked.append("pcap_analyze")
-            findings.append({"step": "pcap_traffic_overview", "result": pcap_res})
-
-            c2_res = await _call_tool_safe(server_mcp, "pcap_extract_c2", {"pcap_path": file_path})
-            invoked.append("pcap_extract_c2")
-            findings.append({"step": "c2_traffic_extraction", "result": c2_res})
-
-            dns_res = await _call_tool_safe(
-                server_mcp, "pcap_extract_dns", {"pcap_path": file_path}
-            )
-            invoked.append("pcap_extract_dns")
-            findings.append({"step": "dns_queries_extraction", "result": dns_res})
+            pcap_args = {"pcap_path": file_path}
+            await run.call("pcap_traffic_overview", "pcap_analyze", pcap_args)
+            await run.call("c2_traffic_extraction", "pcap_extract_c2", pcap_args)
+            await run.call("dns_queries_extraction", "pcap_extract_dns", pcap_args)
 
         # Memory Dump workflow
         elif (
             any(fp_lower.endswith(ext) for ext in (".dmp", ".raw", ".vmem"))
             or "memory" in task_lower
         ):
-            mem_res = await _call_tool_safe(
-                server_mcp,
+            await run.call(
+                "memory_process_list",
                 "memory_analyze",
                 {"dump_path": file_path, "plugin": params.get("plugin", "windows.pslist")},
             )
-            invoked.append("memory_analyze")
-            findings.append({"step": "memory_process_list", "result": mem_res})
-
-            inj_res = await _call_tool_safe(
-                server_mcp, "memory_detect_injections", {"dump_path": file_path}
+            await run.call(
+                "code_injection_scan", "memory_detect_injections", {"dump_path": file_path}
             )
-            invoked.append("memory_detect_injections")
-            findings.append({"step": "code_injection_scan", "result": inj_res})
 
         # Disk & Filesystem workflow
         else:
-            disk_res = await _call_tool_safe(
-                server_mcp, "disk_list_files", {"image_path": file_path}
-            )
-            invoked.append("disk_list_files")
-            findings.append({"step": "disk_files", "result": disk_res})
+            await run.call("disk_files", "disk_list_files", {"image_path": file_path})
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed forensic analysis for {file_path}. Invoked tools: {', '.join(invoked)}.",
-        }
+        return run.report(self, task, file_path, "forensic analysis")
 
 
 class MalwareSpecialistAgent(DomainSubAgent):
@@ -272,49 +332,41 @@ class MalwareSpecialistAgent(DomainSubAgent):
         file_path: str,
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
+        params = parameters or {}
+        run = _AgentRun(server_mcp)
+        target = {"file_path": file_path}
 
         # 1. Extract network & host IOCs
-        iocs_res = await _call_tool_safe(server_mcp, "extract_iocs", {"file_path": file_path})
-        invoked.append("extract_iocs")
-        findings.append({"step": "iocs_extraction", "result": iocs_res})
+        await run.call("iocs_extraction", "extract_iocs", target)
 
         # 2. Check for anti-analysis / sandbox evasion
-        anti_res = await _call_tool_safe(
-            server_mcp, "detect_anti_analysis", {"file_path": file_path}
-        )
-        invoked.append("detect_anti_analysis")
-        findings.append({"step": "anti_analysis_evasion", "result": anti_res})
+        await run.call("anti_analysis_evasion", "detect_anti_analysis", target)
 
         # 3. Check for dormant logic / time-bombs
-        dorm_res = await _call_tool_safe(server_mcp, "dormant_detector", {"file_path": file_path})
-        invoked.append("dormant_detector")
-        findings.append({"step": "dormant_backdoors", "result": dorm_res})
+        await run.call("dormant_backdoors", "dormant_detector", target)
 
         # 4. CAPA capabilities mapping
-        capa_res = await _call_tool_safe(server_mcp, "run_capa_quick", {"file_path": file_path})
-        invoked.append("run_capa_quick")
-        findings.append({"step": "capa_capabilities", "result": capa_res})
+        await run.call("capa_capabilities", "run_capa_quick", target)
 
         # 5. Adaptive vaccine generation if requested
-        if "vaccine" in task.lower() or (parameters and parameters.get("generate_vaccine")):
-            vac_res = await _call_tool_safe(
-                server_mcp, "adaptive_vaccine", {"file_path": file_path}
-            )
-            invoked.append("adaptive_vaccine")
-            findings.append({"step": "adaptive_vaccine", "result": vac_res})
+        if "vaccine" in task.lower() or params.get("generate_vaccine"):
+            threat_report = params.get("threat_report")
+            if isinstance(threat_report, dict) and threat_report:
+                await run.call(
+                    "adaptive_vaccine",
+                    "adaptive_vaccine",
+                    {"threat_report": threat_report, "file_path": file_path},
+                )
+            else:
+                run.skip(
+                    "adaptive_vaccine",
+                    "adaptive_vaccine",
+                    "threat_report",
+                    "pass parameters.threat_report (function, address, instruction and reason "
+                    "of the threat)",
+                )
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed malware threat assessment for {file_path}. Invoked tools: {', '.join(invoked)}.",
-        }
+        return run.report(self, task, file_path, "malware threat assessment")
 
 
 class DeobfuscationAgent(DomainSubAgent):
@@ -342,39 +394,20 @@ class DeobfuscationAgent(DomainSubAgent):
         file_path: str,
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
+        run = _AgentRun(server_mcp)
+        target = {"file_path": file_path}
 
         # 1. Detect packer
-        pack_res = await _call_tool_safe(server_mcp, "detect_packer", {"file_path": file_path})
-        invoked.append("detect_packer")
-        findings.append({"step": "packer_detection", "result": pack_res})
+        await run.call("packer_detection", "detect_packer", target)
 
         # 2. Run deobfuscation pipeline or string decryption
-        deobf_res = await _call_tool_safe(
-            server_mcp, "run_deobfuscation_pipeline", {"file_path": file_path}
-        )
-        invoked.append("run_deobfuscation_pipeline")
-        findings.append({"step": "deobfuscation_pipeline", "result": deobf_res})
+        await run.call("deobfuscation_pipeline", "run_deobfuscation_pipeline", target)
 
         # 3. Resolve API hashes if requested or relevant
         if "hash" in task.lower() or "api" in task.lower():
-            api_res = await _call_tool_safe(
-                server_mcp, "resolve_api_hashes", {"file_path": file_path}
-            )
-            invoked.append("resolve_api_hashes")
-            findings.append({"step": "api_hashing_resolution", "result": api_res})
+            await run.call("api_hashing_resolution", "resolve_api_hashes", target)
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed deobfuscation analysis for {file_path}. Invoked tools: {', '.join(invoked)}.",
-        }
+        return run.report(self, task, file_path, "deobfuscation analysis")
 
 
 class SymbolicEngineAgent(DomainSubAgent):
@@ -402,36 +435,29 @@ class SymbolicEngineAgent(DomainSubAgent):
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         params = parameters or {}
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
+        run = _AgentRun(server_mcp)
+        args: dict[str, Any] = {"file_path": file_path}
 
         if "taint" in task.lower():
-            args = {"file_path": file_path}
-            if "source" in params:
-                args["source"] = params["source"]
-            if "sink" in params:
-                args["sink"] = params["sink"]
-            taint_res = await _call_tool_safe(server_mcp, "taint_trace", args)
-            invoked.append("taint_trace")
-            findings.append({"step": "taint_tracing", "result": taint_res})
+            for plural, singular in (("sources", "source"), ("sinks", "sink")):
+                value = params.get(plural) or params.get(singular)
+                if value:
+                    args[plural] = [value] if isinstance(value, str) else list(value)
+            await run.call("taint_tracing", "taint_trace", args)
         else:
-            args = {"file_path": file_path}
-            if "target_address" in params:
-                args["target_address"] = params["target_address"]
-            symb_res = await _call_tool_safe(server_mcp, "verify_path_and_get_args", args)
-            invoked.append("verify_path_and_get_args")
-            findings.append({"step": "symbolic_path_verification", "result": symb_res})
+            address = params.get("target_addr") or params.get("target_address")
+            if address:
+                args["target_addr"] = hex(address) if isinstance(address, int) else address
+                await run.call("symbolic_path_verification", "verify_path_and_get_args", args)
+            else:
+                run.skip(
+                    "symbolic_path_verification",
+                    "verify_path_and_get_args",
+                    "target_addr",
+                    "pass parameters.target_addr (the instruction address to reach)",
+                )
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed symbolic verification for {file_path}. Invoked tools: {', '.join(invoked)}.",
-        }
+        return run.report(self, task, file_path, "symbolic verification")
 
 
 class DiffAnalystAgent(DomainSubAgent):
@@ -461,27 +487,26 @@ class DiffAnalystAgent(DomainSubAgent):
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         params = parameters or {}
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
-        target_path = params.get("target_path") or params.get("file_b") or file_path
+        run = _AgentRun(server_mcp)
+        target_path = params.get("target_path") or params.get("file_path_b") or params.get("file_b")
 
-        diff_res = await _call_tool_safe(
-            server_mcp, "patch_diff_1day", {"file_a": file_path, "file_b": target_path}
-        )
-        invoked.append("patch_diff_1day")
-        findings.append({"step": "1day_patch_diff", "result": diff_res})
+        if target_path:
+            await run.call(
+                "1day_patch_diff",
+                "patch_diff_1day",
+                {"file_path_a": file_path, "file_path_b": target_path},
+            )
+        else:
+            run.skip(
+                "1day_patch_diff",
+                "patch_diff_1day",
+                "target_path",
+                "pass parameters.target_path (the patched binary to compare against)",
+            )
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "target_path": target_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed binary diff analysis between {file_path} and {target_path}.",
-        }
+        report = run.report(self, task, file_path, "binary diff analysis")
+        report["target_path"] = target_path
+        return report
 
 
 class SourceAuditorAgent(DomainSubAgent):
@@ -500,44 +525,29 @@ class SourceAuditorAgent(DomainSubAgent):
         file_path: str,
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
-
+        run = _AgentRun(server_mcp)
         params = parameters or {}
         addr_or_sym = (
             params.get("address") or params.get("symbol") or params.get("address_or_symbol")
         )
 
         if addr_or_sym:
-            recon_res = await _call_tool_safe(
-                server_mcp,
+            await run.call(
+                "feature_reconstruction",
                 "reconstruct_feature_code",
                 {
                     "file_path": file_path,
-                    "address_or_symbol": addr_or_sym,
+                    "address_or_symbol": (
+                        hex(addr_or_sym) if isinstance(addr_or_sym, int) else addr_or_sym
+                    ),
                     "target_language": params.get("target_language", "c"),
                     "test_inputs": params.get("test_inputs"),
                 },
             )
-            invoked.append("reconstruct_feature_code")
-            findings.append({"step": "feature_reconstruction", "result": recon_res})
         else:
-            audit_res = await _call_tool_safe(
-                server_mcp, "audit_source_code", {"file_path": file_path}
-            )
-            invoked.append("audit_source_code")
-            findings.append({"step": "source_code_audit", "result": audit_res})
+            await run.call("source_code_audit", "audit_source_code", {"file_path": file_path})
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed source code operation for {file_path}.",
-        }
+        return run.report(self, task, file_path, "source code operation")
 
 
 class ModernRuntimeAgent(DomainSubAgent):
@@ -567,14 +577,13 @@ class ModernRuntimeAgent(DomainSubAgent):
         parameters: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         params = parameters or {}
-        invoked: list[str] = []
-        findings: list[dict[str, Any]] = []
+        run = _AgentRun(server_mcp)
         fp_lower = file_path.lower()
         task_lower = task.lower()
 
         if fp_lower.endswith(".asar") or "asar" in task_lower or "electron" in task_lower:
-            asar_res = await _call_tool_safe(
-                server_mcp,
+            await run.call(
+                "electron_asar_inspection",
                 "inspect_electron_asar",
                 {
                     "file_path": file_path,
@@ -583,15 +592,13 @@ class ModernRuntimeAgent(DomainSubAgent):
                     "detail": params.get("detail", "summary"),
                 },
             )
-            invoked.append("inspect_electron_asar")
-            findings.append({"step": "electron_asar_inspection", "result": asar_res})
         elif (
             fp_lower.endswith("global-metadata.dat")
             or "il2cpp" in task_lower
             or "unity" in task_lower
         ):
-            il2cpp_res = await _call_tool_safe(
-                server_mcp,
+            await run.call(
+                "unity_il2cpp_inspection",
                 "inspect_unity_il2cpp",
                 {
                     "metadata_path": file_path,
@@ -599,30 +606,14 @@ class ModernRuntimeAgent(DomainSubAgent):
                     "detail": params.get("detail", "summary"),
                 },
             )
-            invoked.append("inspect_unity_il2cpp")
-            findings.append({"step": "unity_il2cpp_inspection", "result": il2cpp_res})
         else:
-            gorust_res = await _call_tool_safe(
-                server_mcp,
+            await run.call(
+                "go_rust_binary_inspection",
                 "inspect_go_rust_binary",
-                {
-                    "file_path": file_path,
-                    "detail": params.get("detail", "summary"),
-                },
+                {"file_path": file_path, "detail": params.get("detail", "summary")},
             )
-            invoked.append("inspect_go_rust_binary")
-            findings.append({"step": "go_rust_binary_inspection", "result": gorust_res})
 
-        return {
-            "agent": self.name,
-            "display_name": self.display_name,
-            "status": "success",
-            "task": task,
-            "file_path": file_path,
-            "tools_invoked": invoked,
-            "findings": findings,
-            "summary": f"Completed modern runtime analysis for {file_path} via {', '.join(invoked)}.",
-        }
+        return run.report(self, task, file_path, "modern runtime analysis")
 
 
 # ==============================================================================
@@ -762,7 +753,9 @@ async def call_expert_agent(
         parameters: Optional dictionary of fine-tuned parameters.
 
     Returns:
-        ToolResult with structured findings and execution summary.
+        ToolResult with structured findings and execution summary. A run in which
+        some steps failed or lacked input succeeds with a warning and
+        ``status="partial"``; a run in which no step succeeded is an error.
     """
     agent = _GLOBAL_AGENT_REGISTRY.get_agent(agent_name)
     if not agent:
@@ -774,7 +767,15 @@ async def call_expert_agent(
 
     try:
         result = await agent.run(server_mcp, task=task, file_path=file_path, parameters=parameters)
-        return success(data=result, message=result.get("summary", "Analysis completed."))
+        if result["status"] == "error":
+            step_failed = any(f["status"] == "error" for f in result["findings"])
+            return failure(
+                "AGENT_STEPS_FAILED" if step_failed else "AGENT_NEEDS_INPUT",
+                result["summary"],
+                **result,
+            )
+        warnings = [result["summary"]] if result["status"] == "partial" else None
+        return success(data=result, message=result["summary"], warnings=warnings)
     except Exception as exc:
         logger.error(f"Expert agent {agent_name} failed: {exc}", exc_info=True)
         return failure("AGENT_EXECUTION_ERROR", f"Agent '{agent_name}' failed: {exc}")
@@ -904,29 +905,27 @@ async def execute_domain_tool(
     try:
         res = await server_mcp.call_tool(target_name, arguments or {})
         # Extract structured content or text
+        data: Any = {"output": str(res)}
         if hasattr(res, "structured_content") and res.structured_content:
-            return success(
-                data=res.structured_content,
-                message=f"Successfully executed tool '{target_name}'.",
+            data = res.structured_content
+        elif hasattr(res, "content") and res.content and hasattr(res.content[0], "text"):
+            try:
+                data = json.loads(res.content[0].text)
+            except Exception:
+                data = {"text": res.content[0].text}
+
+        error = _tool_error(data)
+        if error:
+            return failure(
+                error["error_code"],
+                error["message"],
+                error["hint"],
+                retryable=error["retryable"],
+                recovery_hint=error["recovery_hint"],
+                tool_name=target_name,
+                tool_details=error["details"],
             )
-        if hasattr(res, "content") and res.content:
-            first = res.content[0]
-            if hasattr(first, "text"):
-                try:
-                    loaded = json.loads(first.text)
-                    return success(
-                        data=loaded,
-                        message=f"Successfully executed tool '{target_name}'.",
-                    )
-                except Exception:
-                    return success(
-                        data={"text": first.text},
-                        message=f"Successfully executed tool '{target_name}'.",
-                    )
-        return success(
-            data={"output": str(res)},
-            message=f"Successfully executed tool '{target_name}'.",
-        )
+        return success(data=data, message=f"Successfully executed tool '{target_name}'.")
     except Exception as exc:
         logger.error(f"execute_domain_tool failed on {target_name}: {exc}", exc_info=True)
         return failure("EXECUTION_ERROR", f"Failed to execute '{target_name}': {exc}")

@@ -26,6 +26,7 @@ from typing import Any
 
 from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.logging_config import get_logger
+from reversecore_mcp.core.r2_helpers import r2_address
 from reversecore_mcp.core.security import validate_file_path
 
 logger = get_logger(__name__)
@@ -240,7 +241,7 @@ class CrossBinaryTransferEngine:
 
             fingerprints: list[FunctionFingerprint] = []
             for f in funcs_data:
-                offset = f.get("offset")
+                offset = r2_address(f)
                 if offset is None:
                     continue
                 name = f.get("name", f"fcn.{offset:08x}")

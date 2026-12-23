@@ -423,6 +423,8 @@ class PlanStep(BaseModel):
     tool: str
     purpose: str
     parameters: dict[str, Any] = Field(default_factory=dict)
+    # Parameters the caller still has to supply before the tool can be invoked
+    needs_input: list[str] = Field(default_factory=list)
     cost: str = "medium"  # low, medium, high
     required_dependencies: list[str] = Field(default_factory=list)
     available: bool = True
@@ -458,6 +460,10 @@ class AnalysisPlan(BaseModel):
 # Raw template definition: (tool, phase, purpose, cost, default_args_fn)
 StepDef = tuple[str, str, str, str, dict[str, Any]]
 
+# Template value of a parameter the planner cannot know (an address, a second
+# sample, an artifact list, ...). It ends up in PlanStep.needs_input.
+_ASK = object()
+
 
 def _build_step(
     step_num: int,
@@ -492,7 +498,8 @@ def _build_step(
         phase=phase,
         tool=tool,
         purpose=purpose,
-        parameters=params,
+        parameters={name: value for name, value in params.items() if value is not _ASK},
+        needs_input=[name for name, value in params.items() if value is _ASK],
         cost=cost,
         required_dependencies=req_deps,
         available=available,
@@ -513,7 +520,11 @@ def _get_pipelines(
       standard = quick_steps + standard_additional_steps
       deep     = quick_steps + standard_additional_steps + deep_additional_steps
     """
-    farg: dict[str, Any] = {"file_path": target_file} if target_file else {}
+    target: Any = target_file or _ASK
+    farg: dict[str, Any] = {"file_path": target}
+    report_args: dict[str, Any] = {"template_type": "full_analysis"}
+    if target_file:
+        report_args["sample_path"] = target_file
     quick: list[StepDef] = []
     standard_add: list[StepDef] = []
     deep_add: list[StepDef] = []
@@ -526,14 +537,14 @@ def _get_pipelines(
                 "identification",
                 "Static audit of source files for dangerous functions and sinks",
                 "low",
-                {"source_path": target_file or "."},
+                farg,
             ),
             (
                 "hunt_cve_vulnerabilities",
                 "vulnerability",
-                "Identify known CVE patterns and AST flaws in source tree",
+                "Fuzz and triage a LibFuzzer harness compiled from this source",
                 "low",
-                {"target_path": target_file or "."},
+                {"target_path": _ASK},
             ),
         ]
         standard_add = [
@@ -549,7 +560,7 @@ def _get_pipelines(
                 "verification",
                 "Synthesize reproducible fuzz harness for vulnerable sinks",
                 "medium",
-                {"source_file": target_file or "main.c"},
+                {"header_or_binary_path": target},
             ),
         ]
         deep_add = [
@@ -558,21 +569,21 @@ def _get_pipelines(
                 "fuzzing",
                 "Launch localized hybrid fuzzing to prove vulnerability reachability",
                 "high",
-                {"target": target_file or "a.out"},
+                {"target_binary_path": _ASK},
             ),
             (
                 "generate_poc_exploit",
                 "exploit",
                 "Synthesize weaponized or non-destructive PoC verification script",
                 "high",
-                {"vulnerability_details": "Buffer overflow in target function"},
+                {"file_path": _ASK},
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate structured vulnerability audit and remediation report",
                 "low",
-                {"title": "Source Code Security Audit"},
+                report_args,
             ),
         ]
         branches = [
@@ -596,7 +607,7 @@ def _get_pipelines(
                 "identification",
                 "Fast packet capture overview, protocol breakdown, and conversation summary",
                 "low",
-                {"pcap_path": target_file or "capture.pcap"},
+                {"pcap_path": target},
             ),
             (
                 "extract_iocs",
@@ -612,21 +623,21 @@ def _get_pipelines(
                 "traffic",
                 "Enumerate TCP/UDP sessions, byte counters, and timing anomalies",
                 "low",
-                {"pcap_path": target_file or "capture.pcap"},
+                {"pcap_path": target},
             ),
             (
                 "pcap_extract_dns",
                 "dns",
                 "Extract DNS queries, NXDOMAIN patterns, and DGA indicators",
                 "low",
-                {"pcap_path": target_file or "capture.pcap"},
+                {"pcap_path": target},
             ),
             (
                 "artifact_timeline",
                 "timeline",
                 "Synthesize chronological network activity timeline",
                 "medium",
-                {"session_id": "current"},
+                {"artifacts": _ASK},
             ),
         ]
         deep_add = [
@@ -635,35 +646,35 @@ def _get_pipelines(
                 "c2",
                 "Analyze beaconing intervals, periodic keepalives, and suspicious C2 handshakes",
                 "medium",
-                {"pcap_path": target_file or "capture.pcap"},
+                {"pcap_path": target},
             ),
             (
                 "pcap_reconstruct_stream",
                 "reassembly",
                 "Reconstruct and carve transmitted binaries or dropped payloads",
                 "high",
-                {"pcap_path": target_file or "capture.pcap", "stream_id": 0},
+                {"pcap_path": target, "src_ip": _ASK, "dst_ip": _ASK, "dst_port": _ASK},
             ),
             (
                 "run_file",
                 "payload_triage",
                 "Fingerprint carved payloads extracted from network streams",
                 "low",
-                {"file_path": "carved_payload.bin"},
+                {"file_path": _ASK},
             ),
             (
                 "artifact_generate_yara",
                 "signature",
                 "Generate threat hunting YARA signatures from extracted network artifacts",
                 "medium",
-                {"artifact_type": "network"},
+                {"artifacts": _ASK},
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate formal incident network reconstruction report",
                 "low",
-                {"title": "PCAP Network Incident Triage"},
+                report_args,
             ),
         ]
         branches = [
@@ -693,7 +704,7 @@ def _get_pipelines(
                 "processes",
                 "List running processes, parentage, PIDs, and command lines from dump",
                 "medium",
-                {"dump_path": target_file or "memory.raw"},
+                {"dump_path": target},
             ),
             (
                 "extract_iocs",
@@ -709,21 +720,21 @@ def _get_pipelines(
                 "triage",
                 "Execute Volatility kernel analysis and detect anomalous rootkits/hooks",
                 "medium",
-                {"dump_path": target_file or "memory.raw"},
+                {"dump_path": target},
             ),
             (
                 "memory_detect_injections",
                 "injection",
                 "Scan for hollowed processes, injected DLLs, and RWX memory sections",
                 "high",
-                {"dump_path": target_file or "memory.raw"},
+                {"dump_path": target},
             ),
             (
                 "artifact_timeline",
                 "timeline",
                 "Correlate process creation timestamps and thread lifecycles",
                 "medium",
-                {"session_id": "current"},
+                {"artifacts": _ASK},
             ),
         ]
         deep_add = [
@@ -732,35 +743,35 @@ def _get_pipelines(
                 "carving",
                 "Dump suspicious hollowed process memory or injected PE to disk",
                 "high",
-                {"dump_path": target_file or "memory.raw", "pid": 0},
+                {"dump_path": target, "process_name": _ASK},
             ),
             (
                 "run_file",
                 "carved_triage",
                 "Classify dumped injected module",
                 "low",
-                {"file_path": "dumped_module.bin"},
+                {"file_path": _ASK},
             ),
             (
                 "detect_packer",
                 "packing",
                 "Determine if injected module is packed or encrypted",
                 "low",
-                {"file_path": "dumped_module.bin"},
+                {"file_path": _ASK},
             ),
             (
                 "run_yara",
                 "signature_scan",
                 "Scan dumped processes with YARA rules for in-memory malware signatures",
                 "medium",
-                {"rule_path": "malware.yar", "target_path": "dumped_module.bin"},
+                {"file_path": _ASK},
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate structured memory forensics incident report",
                 "low",
-                {"title": "Memory Forensics Triage"},
+                report_args,
             ),
         ]
         branches = [
@@ -784,14 +795,14 @@ def _get_pipelines(
                 "integrity",
                 "Compute MD5/SHA256 image hashes and verify acquisition integrity",
                 "low",
-                {"image_path": target_file or "disk.img"},
+                {"image_path": target},
             ),
             (
                 "disk_list_partition",
                 "partitioning",
                 "Parse master boot record / GPT partition layout",
                 "low",
-                {"image_path": target_file or "disk.img"},
+                {"image_path": target},
             ),
         ]
         standard_add = [
@@ -800,14 +811,14 @@ def _get_pipelines(
                 "file_system",
                 "Enumerate filesystem directories, attributes, and file allocations",
                 "medium",
-                {"image_path": target_file or "disk.img", "path": "/"},
+                {"image_path": target, "directory": "/"},
             ),
             (
                 "disk_analyze_mft",
                 "mft",
                 "Parse NTFS MFT records for $STANDARD_INFORMATION and $FILE_NAME timestamps",
                 "medium",
-                {"image_path": target_file or "disk.img"},
+                {"image_path": target},
             ),
             (
                 "extract_iocs",
@@ -823,28 +834,28 @@ def _get_pipelines(
                 "carving",
                 "Recover deleted executables, documents, or event logs from unallocated sectors",
                 "high",
-                {"image_path": target_file or "disk.img", "inode": 0},
+                {"image_path": target, "inode": _ASK, "output_path": _ASK},
             ),
             (
                 "run_file",
                 "triage_recovered",
                 "Identify file type of carved unallocated clusters",
                 "low",
-                {"file_path": "recovered.bin"},
+                {"file_path": _ASK},
             ),
             (
                 "artifact_timeline",
                 "timeline",
                 "Synthesize filesystem super-timeline correlating MACB timestamps",
                 "high",
-                {"session_id": "current"},
+                {"artifacts": _ASK},
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate forensic disk examination report",
                 "low",
-                {"title": "Disk Forensics Artifact Analysis"},
+                report_args,
             ),
         ]
         branches = [
@@ -957,21 +968,21 @@ def _get_pipelines(
                 "structures",
                 "Automatically infer struct offsets and member alignments",
                 "medium",
-                farg,
+                {"function_address": "main", **farg},
             ),
             (
                 "r2_decompile",
                 "decompilation",
                 "Decompile entrypoint and high-complexity functions via r2ghidra",
                 "high",
-                {"function": "main", **farg},
+                {"function_address": "main", **farg},
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate comprehensive static triage report",
                 "low",
-                {"title": "Static Binary Triage Report"},
+                report_args,
             ),
         ]
         branches = [
@@ -1020,9 +1031,9 @@ def _get_pipelines(
             (
                 "hunt_cve_vulnerabilities",
                 "known_cves",
-                "Match known public CVE patterns and vulnerable third-party components",
+                "Fuzz and triage a LibFuzzer harness compiled for this target",
                 "low",
-                farg,
+                {"target_path": _ASK},
             ),
         ]
         standard_add = [
@@ -1052,14 +1063,14 @@ def _get_pipelines(
                 "disassembly",
                 "Analyze control flow graph of functions containing sinks",
                 "medium",
-                {"function": "main", **farg},
+                {"function_address": "main", **farg},
             ),
             (
                 "r2_decompile",
                 "decompilation",
                 "Decompile candidate vulnerable functions for boundary audit",
                 "high",
-                {"function": "main", **farg},
+                {"function_address": "main", **farg},
             ),
         ]
         deep_add = [
@@ -1075,28 +1086,28 @@ def _get_pipelines(
                 "fuzzing_prep",
                 "Generate automated fuzzing harness targeting vulnerable functions",
                 "high",
-                {"source_file": "harness.c"},
+                {"header_or_binary_path": target},
             ),
             (
                 "cve_fuzz_target",
                 "fuzzing",
                 "Execute targeted hybrid fuzzing campaign to trigger crashes",
                 "high",
-                {"target": target_file or "target"},
+                {"target_binary_path": _ASK},
             ),
             (
                 "generate_poc_exploit",
                 "poc",
                 "Generate functional proof-of-concept exploit verifying the flaw",
                 "high",
-                {"vulnerability_details": "Stack buffer overflow"},
+                farg,
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate vulnerability assessment and CVSS remediation report",
                 "low",
-                {"title": "Vulnerability Assessment Report"},
+                report_args,
             ),
         ]
         branches = [
@@ -1211,14 +1222,14 @@ def _get_pipelines(
                 "emulation",
                 "Emulate unpacker stub execution in ESIL until OEP jump",
                 "high",
-                {"instructions": 5000, **farg},
+                farg,
             ),
             (
                 "r2_read_memory",
                 "dump_oep",
                 "Dump unpacked memory pages from emulated process space",
                 "medium",
-                {"address": "0x400000", "size": 4096, **farg},
+                {"address": _ASK, "size": 4096, **farg},
             ),
             (
                 "run_binwalk_extract",
@@ -1232,7 +1243,7 @@ def _get_pipelines(
                 "reporting",
                 "Generate detailed unpacking and deobfuscation report",
                 "low",
-                {"title": "Unpacking and Deobfuscation Report"},
+                report_args,
             ),
         ]
         branches = [
@@ -1276,7 +1287,7 @@ def _get_pipelines(
                 "initial_diff",
                 "Compute coarse binary diff, section changes, and byte similarity",
                 "medium",
-                {"file_a": target_file or "v1.bin", "file_b": "v2.bin"},
+                {"file_path_a": target, "file_path_b": _ASK},
             ),
         ]
         standard_add = [
@@ -1285,28 +1296,28 @@ def _get_pipelines(
                 "patch_diff",
                 "Perform automated function-level CFG diffing between pre/post patch",
                 "high",
-                {"file_a": target_file or "v1.bin", "file_b": "v2.bin"},
+                {"file_path_old": target, "file_path_new": _ASK},
             ),
             (
                 "patch_diff_1day",
                 "1day_triage",
                 "Evaluate 1-day vulnerability fix characteristics in modified basic blocks",
                 "high",
-                {"file_a": target_file or "v1.bin", "file_b": "v2.bin"},
+                {"file_path_a": target, "file_path_b": _ASK},
             ),
             (
                 "analyze_variant_changes",
                 "variant_diff",
                 "Analyze variant modifications across related target binaries",
                 "medium",
-                {"file_a": target_file or "v1.bin", "file_b": "v2.bin"},
+                {"file_path_a": target, "file_path_b": _ASK},
             ),
             (
                 "explain_patch",
                 "explanation",
                 "Provide human-readable explanation of security significance of patch",
                 "low",
-                {"patch_description": "Bounds check addition"},
+                {"file_path_a": target, "file_path_b": _ASK},
             ),
         ]
         deep_add = [
@@ -1315,42 +1326,42 @@ def _get_pipelines(
                 "disassembly",
                 "Disassemble modified functions side-by-side",
                 "medium",
-                {"function": "patched_func", **farg},
+                {"address": _ASK, **farg},
             ),
             (
                 "r2_decompile",
                 "decompilation",
                 "Decompile pre- and post-patch functions for source-level comparison",
                 "high",
-                {"function": "patched_func", **farg},
+                {"function_address": _ASK, **farg},
             ),
             (
                 "r2_simulate_patch",
                 "simulation",
                 "Simulate patch semantics under ESIL to verify bug mitigation",
                 "high",
-                {"patch_hex": "9090", **farg},
+                {"address": _ASK, "patch_bytes": _ASK, **farg},
             ),
             (
                 "generate_signature",
                 "signatures",
                 "Generate robust function signatures for modified routines",
                 "medium",
-                farg,
+                {"address": _ASK, **farg},
             ),
             (
                 "generate_vex_report",
                 "vex",
                 "Generate Vulnerability Exploitability eXchange (VEX) advisory",
                 "low",
-                {"vulnerability_id": "CVE-PENDING"},
+                {"product_name": _ASK, "product_version": _ASK, "vulnerabilities": _ASK},
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate formal patch differential security review",
                 "low",
-                {"title": "Patch Differential Analysis Report"},
+                report_args,
             ),
         ]
         branches = [
@@ -1381,14 +1392,14 @@ def _get_pipelines(
                 "integrity",
                 "Verify image/artifact hash integrity against custody chain",
                 "low",
-                {"image_path": target_file or "artifact.raw"},
+                {"image_path": target},
             ),
             (
                 "artifact_collect",
                 "collection",
                 "Collect file metadata, hashes, entropy, and triage signatures",
                 "low",
-                farg,
+                {"artifacts": _ASK},
             ),
             (
                 "extract_iocs",
@@ -1404,35 +1415,35 @@ def _get_pipelines(
                 "filesystem",
                 "Enumerate filesystem entries and timestamp metadata",
                 "medium",
-                {"image_path": target_file or "artifact.raw"},
+                {"image_path": target, "directory": "/"},
             ),
             (
                 "pcap_analyze",
                 "network",
                 "Analyze captured network sessions if PCAP evidence present",
                 "medium",
-                {"pcap_path": "capture.pcap"},
+                {"pcap_path": _ASK},
             ),
             (
                 "memory_analyze",
                 "memory",
                 "Inspect memory artifacts for injected modules or anomalies",
                 "medium",
-                {"dump_path": "memory.raw"},
+                {"dump_path": _ASK},
             ),
             (
                 "artifact_timeline",
                 "timeline",
                 "Synthesize unified multi-source timeline of incident events",
                 "medium",
-                {"session_id": "current"},
+                {"artifacts": _ASK},
             ),
             (
                 "artifact_correlate_ioc",
                 "correlation",
                 "Correlate extracted indicators against known threat feeds",
                 "low",
-                {"ioc": "192.168.1.1"},
+                {"artifacts": _ASK},
             ),
         ]
         deep_add = [
@@ -1441,49 +1452,49 @@ def _get_pipelines(
                 "mft_analysis",
                 "Deep NTFS MFT analysis of timestomping and deleted entries",
                 "high",
-                {"image_path": target_file or "artifact.raw"},
+                {"image_path": target},
             ),
             (
                 "disk_recover_deleted",
                 "carving",
                 "Recover deleted files from unallocated clusters",
                 "high",
-                {"image_path": target_file or "artifact.raw", "inode": 0},
+                {"image_path": target, "inode": _ASK, "output_path": _ASK},
             ),
             (
                 "memory_detect_injections",
                 "injection_hunt",
                 "Hunt reflective DLL and shellcode injections in active processes",
                 "high",
-                {"dump_path": "memory.raw"},
+                {"dump_path": _ASK},
             ),
             (
                 "pcap_extract_c2",
                 "c2_hunting",
                 "Identify automated C2 beacons and encrypted communication channels",
                 "medium",
-                {"pcap_path": "capture.pcap"},
+                {"pcap_path": _ASK},
             ),
             (
                 "artifact_generate_yara",
                 "signature",
                 "Generate threat hunting YARA signatures from incident artifacts",
                 "medium",
-                {"artifact_type": "disk"},
+                {"artifacts": _ASK},
             ),
             (
                 "generate_sigma_rule",
                 "siem_rules",
                 "Generate SIEM detection rules for identified adversary behavior",
                 "low",
-                {"title": "Incident Adversary Activity"},
+                {"title": "Incident Adversary Activity", "iocs": _ASK},
             ),
             (
                 "create_analysis_report",
                 "reporting",
                 "Generate comprehensive forensic incident reconstruction report",
                 "low",
-                {"title": "Digital Forensics Incident Report"},
+                report_args,
             ),
         ]
         branches = [
@@ -1558,7 +1569,7 @@ def _get_pipelines(
             "matching",
             "Match sample against malware family YARA signatures",
             "medium",
-            {"target_path": target_file or "sample.bin", "rule_path": "malware.yar"},
+            farg,
         ),
         (
             "Radare2_list_imports",
@@ -1579,7 +1590,7 @@ def _get_pipelines(
             "structures",
             "Infer C/C++ structs, object layouts, and global data pointers",
             "medium",
-            farg,
+            {"function_address": "main", **farg},
         ),
         (
             "dormant_detector",
@@ -1593,7 +1604,7 @@ def _get_pipelines(
             "signature",
             "Generate initial threat hunting YARA rule from extracted strings/bytes",
             "low",
-            farg,
+            {"function_address": _ASK, **farg},
         ),
     ]
     deep_add = [
@@ -1616,7 +1627,7 @@ def _get_pipelines(
             "decompilation",
             "Decompile suspicious main routine and C2 handlers via r2ghidra",
             "high",
-            {"function": "main", **farg},
+            {"function_address": "main", **farg},
         ),
         (
             "vulnerability_hunter",
@@ -1630,14 +1641,14 @@ def _get_pipelines(
             "mitigation",
             "Generate host vaccine (killswitch domain, mutex lock, vaccine patch)",
             "medium",
-            farg,
+            {"threat_report": _ASK, **farg},
         ),
         (
             "create_analysis_report",
             "reporting",
             "Generate comprehensive malware triage and defense dossier",
             "low",
-            {"title": "Malware Threat Analysis Report"},
+            report_args,
         ),
     ]
     branches = [
