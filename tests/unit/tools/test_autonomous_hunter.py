@@ -44,9 +44,10 @@ class TestShouldAnalyze:
         func = {"name": "sym.imp.strcpy", "size": 64}
         assert _should_analyze(func) is False
 
-    def test_fcn_0_prefix_filtered(self):
+    def test_stripped_binary_function_passes(self):
+        # radare2 names every function of a stripped binary fcn.*
         func = {"name": "fcn.00401234", "size": 256}
-        assert _should_analyze(func) is False
+        assert _should_analyze(func) is True
 
     def test_entry0_filtered(self):
         func = {"name": "entry0", "size": 128}
@@ -68,9 +69,10 @@ class TestShouldAnalyze:
         func = {"name": "loc.80481a0", "size": 100}
         assert _should_analyze(func) is False
 
-    def test_dbg_prefix_filtered(self):
+    def test_debug_info_function_passes(self):
+        # radare2 names application functions dbg.* when debug info is present
         func = {"name": "dbg.main", "size": 200}
-        assert _should_analyze(func) is False
+        assert _should_analyze(func) is True
 
     def test_reloc_prefix_filtered(self):
         func = {"name": "reloc.printf", "size": 64}
