@@ -355,7 +355,7 @@ class TestDashboardRoutes:
                 with patch("reversecore_mcp.tools.malware.ioc_tools.extract_iocs") as mock_extract:
                     mock_extract.return_value = MagicMock(
                         status="success",
-                        data={"urls": ["https://example.test"], "ips": ["192.0.2.1"]},
+                        data={"urls": ["https://example.test"], "ipv4": ["192.0.2.1"]},
                     )
                     with patch("starlette.templating.Jinja2Templates.TemplateResponse") as mock_tr:
                         mock_tr.return_value = MagicMock()
@@ -364,7 +364,7 @@ class TestDashboardRoutes:
                         result = await dashboard_iocs(request, "test.exe")
 
         assert result is not None
-        mock_extract.assert_called_once_with(str(binary_path))
+        mock_extract.assert_called_once_with(file_path=str(binary_path))
         context = mock_tr.call_args.args[2]
         assert context["iocs"]["urls"] == ["https://example.test"]
         assert context["iocs"]["ips"] == ["192.0.2.1"]

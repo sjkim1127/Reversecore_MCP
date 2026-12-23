@@ -13,6 +13,12 @@
 </div>
 {% else %}
 
+{% if iocs.partial %}
+<div class="alert alert-warning">
+    Only part of this file was analysed ({{ iocs.partial }}). The lists may be incomplete.
+</div>
+{% endif %}
+
 <div class="ioc-grid">
     <div class="ioc-card">
         <h3>🌐 URLs ({{ iocs.urls|length if iocs.urls else 0 }})</h3>
@@ -48,14 +54,60 @@
     </div>
 </div>
 
-<div class="section">
-    <h3>📝 Interesting Strings</h3>
-    <div class="strings-list">
-        {% for s in iocs.strings or [] %}
-        <code class="string-item">{{ s }}</code>
-        {% else %}
-        <p class="empty">No interesting strings found</p>
-        {% endfor %}
+<div class="ioc-grid">
+    <div class="ioc-card">
+        <h3>#️⃣ Hashes found in file ({{ iocs.hashes|length }})</h3>
+        <ul class="ioc-list">
+            {% for h in iocs.hashes %}
+            <li class="ioc-item">{{ h }}</li>
+            {% else %}
+            <li class="empty">No hashes found</li>
+            {% endfor %}
+        </ul>
+    </div>
+
+    <div class="ioc-card">
+        <h3>🛡️ CVE IDs ({{ iocs.cves|length }})</h3>
+        <ul class="ioc-list">
+            {% for cve in iocs.cves %}
+            <li class="ioc-item">{{ cve }}</li>
+            {% else %}
+            <li class="empty">No CVE IDs found</li>
+            {% endfor %}
+        </ul>
+    </div>
+
+    <div class="ioc-card">
+        <h3>🗝️ Registry Keys ({{ iocs.registry_keys|length }})</h3>
+        <ul class="ioc-list">
+            {% for key in iocs.registry_keys %}
+            <li class="ioc-item">{{ key }}</li>
+            {% else %}
+            <li class="empty">No registry keys found</li>
+            {% endfor %}
+        </ul>
+    </div>
+
+    <div class="ioc-card">
+        <h3>₿ Bitcoin Addresses ({{ iocs.bitcoin_addresses|length }})</h3>
+        <ul class="ioc-list">
+            {% for address in iocs.bitcoin_addresses %}
+            <li class="ioc-item">{{ address }}</li>
+            {% else %}
+            <li class="empty">No Bitcoin addresses found</li>
+            {% endfor %}
+        </ul>
+    </div>
+
+    <div class="ioc-card">
+        <h3>🔌 MAC Addresses ({{ iocs.mac_addresses|length }})</h3>
+        <ul class="ioc-list">
+            {% for mac in iocs.mac_addresses %}
+            <li class="ioc-item">{{ mac }}</li>
+            {% else %}
+            <li class="empty">No MAC addresses found</li>
+            {% endfor %}
+        </ul>
     </div>
 </div>
 
@@ -63,6 +115,6 @@
 
 <div class="actions-bar">
     <a href="/dashboard/" class="btn btn-secondary">← Back</a>
-    <a href="/dashboard/analysis/{{ filename }}" class="btn btn-primary">View Analysis</a>
+    <a href="/dashboard/analysis/{{ filename_raw | urlencode }}" class="btn btn-primary">View Analysis</a>
 </div>
 {% endblock %}

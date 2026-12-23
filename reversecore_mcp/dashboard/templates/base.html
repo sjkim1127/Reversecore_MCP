@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- htmx would inject an inline <style>, which the CSP blocks -->
+    <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
     <title>{% block title %}Reversecore MCP{% endblock %}</title>
     <link rel="stylesheet" href="/dashboard/static/css/style.css">
     <script src="/dashboard/static/htmx.min.js"></script>

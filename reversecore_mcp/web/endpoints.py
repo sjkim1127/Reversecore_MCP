@@ -20,6 +20,7 @@ from reversecore_mcp.core.audit import AuditAction, audit_logger
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import metrics_collector
+from reversecore_mcp.core.resource_manager import UPLOAD_PREFIX
 from reversecore_mcp.core.security import invalidate_path_cache
 
 logger = get_logger(__name__)
@@ -262,7 +263,11 @@ async def upload_file(file: UploadFile = File(...)):
         upload_dir.mkdir(parents=True, exist_ok=True)
 
         original_filename = file.filename or "unnamed"
-        safe_filename = f"{uuid.uuid4().hex[:8]}_{_secure_filename(original_filename)}"
+        # The prefix marks the file as a server-owned upload, so that retention
+        # cleanup can never mistake one of the user's own files for it.
+        safe_filename = (
+            f"{UPLOAD_PREFIX}{uuid.uuid4().hex[:8]}_{_secure_filename(original_filename)}"
+        )
         file_path = upload_dir / safe_filename
 
         max_size = getattr(settings, "max_upload_size", 100_000_000)
@@ -311,6 +316,8 @@ async def upload_file(file: UploadFile = File(...)):
                 "status": "success",
                 "message": "File uploaded successfully",
                 "filename": safe_filename,
+                # Absolute path, ready to pass to any analysis tool.
+                "path": str(file_path),
                 "original_filename": original_filename,
                 "size": file_path.stat().st_size,
             }

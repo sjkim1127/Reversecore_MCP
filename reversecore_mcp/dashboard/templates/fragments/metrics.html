@@ -3,16 +3,20 @@
         <span class="stat-value">{{ metrics.requests.total }}</span>
         <span class="stat-label">Total Requests</span>
     </div>
+    {% if metrics.r2_pool %}
     <div class="stat-card">
         <span class="stat-value">{{ metrics.r2_pool.cache_hits }}</span>
         <span class="stat-label">R2 Pool Hits</span>
     </div>
+    {% endif %}
     <div class="stat-card">
         <span class="stat-value">{{ metrics.cache.hits }}</span>
         <span class="stat-label">Result Cache Hits</span>
     </div>
+    {% if metrics.system.memory_percent is not none %}
     <div class="stat-card">
         <span class="stat-value">{{ metrics.system.memory_percent }}%</span>
-        <span class="stat-label">Memory Usage</span>
+        <span class="stat-label">Server Memory Usage</span>
     </div>
+    {% endif %}
 </div>
