@@ -79,11 +79,9 @@ class TestDisassemblyAdversarialStress:
             disasm_fn = tools["Radare2_disassemble_function"]
             res = await disasm_fn("/workspace/test.bin", "0x401000", format="compact")
 
-            assert res["status"] == "success"
-            assert res["format"] == "raw"
-            assert res["disassembly"] == ""
-            assert res["has_more"] is False
-            assert res["next_cursor"] is None
+            # Nothing to show is a failure, not an empty listing.
+            assert res["status"] == "error"
+            assert "No function found" in res["message"]
 
     @pytest.mark.asyncio
     async def test_disasm_malformed_ops_missing_fields(self):

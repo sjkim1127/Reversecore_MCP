@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from reversecore_mcp.core.exceptions import ValidationError
+from reversecore_mcp.core.exceptions import ToolExecutionError, ValidationError
 from reversecore_mcp.tools.radare2.r2_session import (
     _REGEX_FILTER_CAPACITY,
     _REGEX_FILTER_MAX_IN_FLIGHT,
@@ -216,14 +216,13 @@ class TestR2Session:
         assert result == "push ebp"
 
     def test_cmd_error(self):
-        """Should return error string on failure."""
+        """A failed command must raise instead of becoming command output."""
         session = R2Session()
         mock_r2 = MagicMock()
         mock_r2.cmd = MagicMock(side_effect=RuntimeError("broken"))
         session._r2 = mock_r2
-        result = session.cmd("pdf")
-        assert "Error:" in result
-        assert "broken" in result
+        with pytest.raises(ToolExecutionError, match="broken"):
+            session.cmd("pdf")
 
     def test_cmdj_no_r2(self):
         """Should return None with no r2."""
@@ -240,12 +239,13 @@ class TestR2Session:
         assert result == [{"name": "main"}]
 
     def test_cmdj_error(self):
-        """Should return None on JSON failure."""
+        """A failed JSON command must raise instead of looking like no data."""
         session = R2Session()
         mock_r2 = MagicMock()
         mock_r2.cmdj = MagicMock(side_effect=RuntimeError("broken"))
         session._r2 = mock_r2
-        assert session.cmdj("aflj") is None
+        with pytest.raises(ToolExecutionError, match="broken"):
+            session.cmdj("aflj")
 
     @pytest.mark.asyncio
     async def test_safe_cmd(self):

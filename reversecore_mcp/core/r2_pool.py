@@ -7,7 +7,7 @@ It helps reduce the overhead of spawning new radare2 processes for every command
 Features:
 - Configurable pool size via REVERSECORE_R2_POOL_SIZE
 - Configurable timeout via REVERSECORE_R2_POOL_TIMEOUT
-- LRU eviction policy to limit memory usage
+- LRU eviction of idle connections to limit memory usage
 - Thread-safe and async-safe execution
 - Automatic reconnection on failure
 - Health checking for stale connections
@@ -26,16 +26,27 @@ try:
 except ImportError:
     r2pipe = None
 
-from reversecore_mcp.core.exceptions import ExecutionTimeoutError
+from reversecore_mcp.core.exceptions import ExecutionTimeoutError, ToolExecutionError
 from reversecore_mcp.core.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 
-class R2PoolTimeout(Exception):
+class R2PoolTimeout(ToolExecutionError):
     """Raised when connection acquisition times out."""
 
-    pass
+
+def r2_process_exited(r2: Any) -> bool:
+    """Return whether the radare2 child behind an r2pipe handle has exited.
+
+    r2pipe answers commands sent to a dead child with empty output, so callers
+    must check the process itself. Handles without a child process (HTTP, TCP)
+    are reported as alive.
+    """
+    process = getattr(r2, "process", None)
+    if process is None:
+        return False
+    return isinstance(process.poll(), int)
 
 
 class R2ConnectionPool:
@@ -45,7 +56,7 @@ class R2ConnectionPool:
     Features:
     - Configurable pool size (default from config or 10)
     - Configurable acquisition timeout
-    - LRU eviction policy to limit memory usage
+    - LRU eviction of idle connections; callers wait while all are in use
     - Thread-safe and async-safe execution
     - Automatic reconnection on failure
     - Health checking for stale connections
@@ -87,6 +98,9 @@ class R2ConnectionPool:
         self._last_access: dict[str, float] = {}
         self._analyzed_files: set[str] = set()
         self._last_health_check: dict[str, float] = {}
+        # Callers currently holding each connection; these must not be evicted.
+        self._in_use: dict[str, int] = {}
+        self._slot_freed = threading.Condition(self._lock)
 
         # Semaphore for limiting concurrent connections
         self._connection_semaphore: threading.Semaphore | None = None
@@ -202,6 +216,48 @@ class R2ConnectionPool:
                 self._file_thread_locks[file_path] = threading.Lock()
             return self._file_thread_locks[file_path]
 
+    def _notify_slot_freed(self) -> None:
+        """Wake callers waiting for a connection slot."""
+        with self._slot_freed:
+            self._slot_freed.notify_all()
+
+    @contextmanager
+    def _hold(self, file_path: str) -> Generator[None, None, None]:
+        """Mark a file's connection as in use so that eviction leaves it alone."""
+        with self._lock:
+            self._in_use[file_path] = self._in_use.get(file_path, 0) + 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._in_use[file_path] -= 1
+                if not self._in_use[file_path]:
+                    del self._in_use[file_path]
+                    self._notify_slot_freed()
+
+    @asynccontextmanager
+    async def _async_slot(self) -> AsyncGenerator[None, None]:
+        """Admit at most ``max_connections`` concurrent async users.
+
+        Waiting happens on the event loop, so queued requests do not occupy the
+        worker threads that the current holders need to finish.
+        """
+        semaphore = self._get_async_semaphore()
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=self.acquisition_timeout)
+        except asyncio.TimeoutError as exc:
+            raise self._busy_error() from exc
+        try:
+            yield
+        finally:
+            semaphore.release()
+
+    def _busy_error(self) -> R2PoolTimeout:
+        return R2PoolTimeout(
+            f"All {self.max_connections} radare2 connections stayed busy for "
+            f"{self.acquisition_timeout}s; retry later or raise REVERSECORE_R2_POOL_SIZE"
+        )
+
     def _run_session_open_hooks_and_startup(self, file_path: str, r2: Any) -> None:
         """Execute R2 extension session open hooks and startup commands."""
         try:
@@ -253,13 +309,16 @@ class R2ConnectionPool:
                     except Exception as e:
                         logger.debug("Error terminating r2 process for %s: %s", file_path, e)
                 self._cleanup_connection_state(file_path)
+                self._notify_slot_freed()
 
     def _is_connection_healthy(self, file_path: str, r2: Any) -> bool:
         """Check if a connection is still healthy."""
+        if r2_process_exited(r2):
+            return False
         try:
-            # Quick health check: try to get current seek position
-            result = r2.cmd("s")
-            return result is not None
+            # A dead or desynchronised pipe answers with empty output; a working
+            # radare2 always prints its version.
+            return bool(str(r2.cmd("?V") or "").strip())
         except Exception:
             return False
 
@@ -284,9 +343,16 @@ class R2ConnectionPool:
         self._last_health_check.pop(file_path, None)
         self._analyzed_files.discard(file_path)
 
-    def _evict_oldest_connection(self) -> None:
-        """Evict the least-recently-used connection (caller must hold lock)."""
-        oldest_file, oldest_r2 = self._pool.popitem(last=False)
+    def _evict_oldest_connection(self) -> bool:
+        """Evict the least-recently-used idle connection (caller must hold lock).
+
+        Returns:
+            False if every pooled connection is in use.
+        """
+        oldest_file = next((path for path in self._pool if not self._in_use.get(path)), None)
+        if oldest_file is None:
+            return False
+        oldest_r2 = self._pool.pop(oldest_file)
         logger.debug(f"Evicting r2 connection for {oldest_file}")
         self._stats["connections_evicted"] += 1
         self._run_session_close_hooks(oldest_file)
@@ -295,6 +361,8 @@ class R2ConnectionPool:
         except Exception as e:
             logger.warning(f"Error closing r2 connection: {e}")
         self._cleanup_connection_state(oldest_file)
+        self._notify_slot_freed()
+        return True
 
     def _remove_connection_unsafe(self, file_path: str) -> None:
         """Remove a connection without locking (caller must hold lock)."""
@@ -305,7 +373,16 @@ class R2ConnectionPool:
             except Exception as e:
                 logger.debug("r2 quit on remove: %s", e)
             del self._pool[file_path]
+            self._notify_slot_freed()
         self._cleanup_connection_state(file_path)
+
+    @staticmethod
+    def _run_on_connection(r2: Any, command: str) -> str:
+        """Run a command, rejecting whatever an exited radare2 child returned."""
+        result = r2.cmd(command)
+        if r2_process_exited(r2):
+            raise ToolExecutionError(f"radare2 exited while running '{command}'")
+        return cast(str, result)
 
     def _execute_file(
         self,
@@ -318,35 +395,48 @@ class R2ConnectionPool:
         with file_lock:
             if cancel_token is not None and cancel_token.is_set():
                 raise ExecutionTimeoutError(0)
-            r2 = self.get_connection(file_path)
-            try:
-                if cancel_token is not None and cancel_token.is_set():
-                    raise ExecutionTimeoutError(0)
-                return cast(str, r2.cmd(command))
-            except Exception as e:
-                # If execution timed out or was cancelled, suppress background retry and reconnection
-                if cancel_token is not None and cancel_token.is_set():
-                    logger.info(
-                        "Execution timed out or cancelled for %s, suppressing retry: %s",
-                        file_path,
-                        e,
-                    )
-                    raise ExecutionTimeoutError(0) from e
-
-                logger.warning(f"r2 command failed, retrying connection: {e}")
-                with self._lock:
-                    self._remove_connection_unsafe(file_path)
-                    self._stats["reconnections"] += 1
-                if cancel_token is not None and cancel_token.is_set():
-                    raise ExecutionTimeoutError(0)
+            with self._hold(file_path):
                 r2 = self.get_connection(file_path)
                 try:
                     if cancel_token is not None and cancel_token.is_set():
                         raise ExecutionTimeoutError(0)
-                    return cast(str, r2.cmd(command))
-                except Exception as retry_error:
-                    logger.error(f"Retry failed: {retry_error}")
-                    raise
+                    return self._run_on_connection(r2, command)
+                except Exception as e:
+                    # If execution timed out or was cancelled, suppress background retry and reconnection
+                    if cancel_token is not None and cancel_token.is_set():
+                        logger.info(
+                            "Execution timed out or cancelled for %s, suppressing retry: %s",
+                            file_path,
+                            e,
+                        )
+                        raise ExecutionTimeoutError(0) from e
+
+                    # A command that killed radare2 is not replayed: the new process
+                    # would lack the analysis state the command may depend on.
+                    if r2_process_exited(r2):
+                        with self._lock:
+                            self._remove_connection_unsafe(file_path)
+                        raise ToolExecutionError(
+                            f"radare2 exited while running '{command}' on {file_path}"
+                        ) from e
+
+                    logger.warning(f"r2 command failed, retrying connection: {e}")
+                    with self._lock:
+                        self._remove_connection_unsafe(file_path)
+                        self._stats["reconnections"] += 1
+                    if cancel_token is not None and cancel_token.is_set():
+                        raise ExecutionTimeoutError(0)
+                    r2 = self.get_connection(file_path)
+                    try:
+                        if cancel_token is not None and cancel_token.is_set():
+                            raise ExecutionTimeoutError(0)
+                        return self._run_on_connection(r2, command)
+                    except Exception as retry_error:
+                        logger.error(f"Retry failed: {retry_error}")
+                        if r2_process_exited(r2):
+                            with self._lock:
+                                self._remove_connection_unsafe(file_path)
+                        raise
 
     def execute(
         self,
@@ -365,7 +455,7 @@ class R2ConnectionPool:
     ) -> str:
         """Execute a command asynchronously with per-file async lock and optional timeout."""
         cancel_token = threading.Event()
-        async with self._get_file_async_lock(file_path):
+        async with self._get_file_async_lock(file_path), self._async_slot():
             coro = asyncio.to_thread(self._execute_file, file_path, command, cancel_token)
             if timeout is None:
                 try:
@@ -403,20 +493,34 @@ class R2ConnectionPool:
 
         if file_path in self._pool:
             r2 = self._pool[file_path]
+            # Do not send a health probe down a pipe another caller is using.
+            shared = self._in_use.get(file_path, 0) > 1
 
-            if not self._maybe_health_check(file_path, r2):
+            if r2_process_exited(r2) or not (shared or self._maybe_health_check(file_path, r2)):
                 logger.warning(f"Stale connection for {file_path}, reconnecting")
                 self._remove_connection_unsafe(file_path)
+                self._stats["reconnections"] += 1
             else:
                 self._pool.move_to_end(file_path)
                 self._stats["cache_hits"] += 1
                 return r2
 
-        self._stats["cache_misses"] += 1
-
-        # Evict if full
+        # Evict if full; wait (releasing the pool lock) while every entry is in use
+        deadline = time.monotonic() + self.acquisition_timeout
         while len(self._pool) >= self.max_connections:
-            self._evict_oldest_connection()
+            if self._evict_oldest_connection():
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise self._busy_error()
+            self._slot_freed.wait(remaining)
+            if file_path in self._pool:  # opened by another caller while waiting
+                self._pool.move_to_end(file_path)
+                self._stats["cache_hits"] += 1
+                return self._pool[file_path]
+
+        self._stats["cache_misses"] += 1
+        self._last_access[file_path] = time.time()
 
         # Create new connection
         logger.info(f"Opening new r2 connection for {file_path}")
@@ -435,33 +539,42 @@ class R2ConnectionPool:
     async def async_session(self, file_path: str) -> AsyncGenerator[Any, None]:
         """Async context manager for r2 connection with per-file lock and safe cleanup.
 
+        The connection is not evicted while the context is open.
+
         Usage:
             async with r2_pool.async_session(path) as r2:
                 result = r2.cmd('aaa')
         """
-        async with self._get_file_async_lock(file_path):
-            r2 = await asyncio.to_thread(self.get_connection, file_path)
-            try:
-                yield r2
-            except Exception as e:
-                logger.warning(f"Error in async session: {e}")
-                # Safely terminate radare2 process and invalidate connection state
-                with self._lock:
-                    self._remove_connection_unsafe(file_path)
-                raise
+        async with self._get_file_async_lock(file_path), self._async_slot():
+            with self._hold(file_path):
+                r2 = await asyncio.to_thread(self.get_connection, file_path)
+                try:
+                    yield r2
+                    if r2_process_exited(r2):
+                        raise ToolExecutionError(f"radare2 exited during a session on {file_path}")
+                except Exception as e:
+                    logger.warning(f"Error in async session: {e}")
+                    # Safely terminate radare2 process and invalidate connection state
+                    with self._lock:
+                        self._remove_connection_unsafe(file_path)
+                    raise
 
     @contextmanager
     def sync_session(self, file_path: str) -> Generator[Any, None, None]:
         """Sync context manager for r2 connection.
 
+        The connection is not evicted while the context is open.
+
         Usage:
             with r2_pool.sync_session(path) as r2:
                 result = r2.cmd('aaa')
         """
-        with self._lock:
+        with self._lock, self._hold(file_path):
             r2 = self._get_connection_unsafe(file_path)
             try:
                 yield r2
+                if r2_process_exited(r2):
+                    raise ToolExecutionError(f"radare2 exited during a session on {file_path}")
             except Exception as e:
                 logger.warning(f"Error in sync session: {e}")
                 self._remove_connection_unsafe(file_path)

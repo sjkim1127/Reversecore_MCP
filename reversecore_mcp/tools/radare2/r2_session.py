@@ -30,8 +30,9 @@ except ImportError:
     R2PIPE_AVAILABLE = False
 
 from reversecore_mcp.core.config import get_config
-from reversecore_mcp.core.exceptions import ValidationError
+from reversecore_mcp.core.exceptions import ToolExecutionError, ValidationError
 from reversecore_mcp.core.logging_config import get_logger
+from reversecore_mcp.core.r2_pool import r2_process_exited
 
 logger = get_logger(__name__)
 
@@ -52,12 +53,17 @@ _REGEX_FILTER_CAPACITY = threading.BoundedSemaphore(_REGEX_FILTER_MAX_IN_FLIGHT)
 _REGEX_MATCH_TIMEOUT_ERROR_PREFIX = "Error: Regex matching timed out"
 _REGEX_FILTER_CAPACITY_ERROR_PREFIX = "Error: Regex filter capacity exceeded"
 
+
+class _RegexFilterError(str):
+    """A filter result that describes why the filter could not be applied."""
+
+
 # =============================================================================
 # Security Validators
 # =============================================================================
 
 # Pattern for safe identifiers (function names, class names, etc.)
-_SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.]*$")
+_SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_.]*\Z")
 
 # Pattern for safe math expressions (for calculate tool)
 # Allows: hex (0x..), decimal, operators, symbols (sym.xxx), parentheses
@@ -228,6 +234,31 @@ def _sanitize_for_r2_cmd(value: str) -> str:
     return sanitized
 
 
+def _arch_override_cmds(arch: str | None, bits: int | None) -> list[str]:
+    """Return the r2 commands for a caller's architecture override.
+
+    Raises:
+        ValidationError: If the architecture or bit width cannot be honoured.
+    """
+    if arch is None:
+        if bits is None:
+            return []
+        if bits not in (8, 16, 32, 64):
+            raise ValidationError(f"Unsupported bits: {bits}. Use 8, 16, 32 or 64")
+        return [f"e asm.bits={bits}"]
+
+    from reversecore_mcp.core.arch_registry import ARCH_REGISTRY, get_arch_init_cmds
+
+    commands = get_arch_init_cmds(arch, bits)
+    if not commands:
+        raise ValidationError(
+            f"Unsupported architecture: {arch} (bits={bits}). Supported: {', '.join(ARCH_REGISTRY)}"
+        )
+    if bits is not None and f"e asm.bits={bits}" not in commands:
+        raise ValidationError(f"Architecture {arch} does not support {bits}-bit mode")
+    return commands
+
+
 class R2Session:
     """
     Manages a radare2 session with enhanced state tracking and diagnostics.
@@ -240,6 +271,9 @@ class R2Session:
         self.file_path = file_path
         self._r2: Any = None  # r2pipe.open_sync when available
         self._analyzed = False
+        self._analysis_level: int | None = None
+        self._crashed = False
+        self._teardown_lock = threading.Lock()
         self.created_at = datetime.now()
         self.status = "initialized"  # initialized, active, error, closed
         self.last_error: str | None = None
@@ -266,12 +300,8 @@ class R2Session:
             if not self._r2:
                 raise RuntimeError("r2pipe.open returned None")
 
-            if arch is not None:
-                from reversecore_mcp.core.arch_registry import get_arch_init_cmds
-
-                init_cmds = get_arch_init_cmds(arch, bits)
-                for init_cmd in init_cmds:
-                    self._r2.cmd(init_cmd)
+            for init_cmd in _arch_override_cmds(arch, bits):
+                self._r2.cmd(init_cmd)
 
             # Wire R2 extension lifecycle hooks and startup commands (Issue #270)
             try:
@@ -298,6 +328,7 @@ class R2Session:
 
             self.file_path = file_path
             self.status = "active"
+            self._crashed = False
             return True
         except Exception as e:
             self.status = "error"
@@ -305,37 +336,39 @@ class R2Session:
             logger.error(f"Failed to open file {file_path}: {e}")
             return False
 
+    def _detach(self) -> Any:
+        """Take ownership of the r2pipe handle so only one caller tears it down."""
+        with self._teardown_lock:
+            r2, self._r2 = self._r2, None
+        return r2
+
+    def _run_close_hooks(self) -> None:
+        try:
+            from reversecore_mcp.core.extension_registry import get_extension_registry
+
+            if self.file_path:
+                get_extension_registry().run_r2_session_close_hooks_sync(self.file_path)
+        except Exception as exc:
+            logger.debug("Error running extension session close hooks: %s", exc)
+
     def close(self) -> None:
         """Close the current radare2 session."""
-        if self._r2:
+        r2 = self._detach()
+        if r2:
+            self._run_close_hooks()
             try:
-                from reversecore_mcp.core.extension_registry import get_extension_registry
-
-                if self.file_path:
-                    get_extension_registry().run_r2_session_close_hooks_sync(self.file_path)
-            except Exception as exc:
-                logger.debug("Error running extension session close hooks: %s", exc)
-
-            try:
-                self._r2.quit()
+                r2.quit()
             except Exception as e:
                 logger.debug("r2 quit on close: %s", e)
-            self._r2 = None
             self.status = "closed"
             self._analyzed = False
 
     def terminate(self) -> None:
         """Kill a blocked radare2 child process and invalidate this session."""
-        if self._r2:
-            try:
-                from reversecore_mcp.core.extension_registry import get_extension_registry
+        r2 = self._detach()
+        if r2:
+            self._run_close_hooks()
 
-                if self.file_path:
-                    get_extension_registry().run_r2_session_close_hooks_sync(self.file_path)
-            except Exception as exc:
-                logger.debug("Error running extension session close hooks on terminate: %s", exc)
-
-        r2 = self._r2
         process = getattr(r2, "process", None) if r2 is not None else None
         if process is not None:
             try:
@@ -344,32 +377,75 @@ class R2Session:
                     process.wait(timeout=2)
             except Exception as e:
                 logger.debug("Could not fully reap timed-out radare2 process: %s", e)
-        self._r2 = None
         self.status = "closed"
         self._analyzed = False
 
-    def cmd(self, command: str) -> str:
-        """Execute a radare2 command and return the output."""
-        if not self._r2:
-            return ""
+    def _discard_crashed(self) -> None:
+        """Drop a session whose radare2 child exited on its own."""
+        self.terminate()
+        self._crashed = True
+        self.status = "error"
+        self.last_error = "radare2 process exited unexpectedly"
+
+    def _run(self, method: str, command: str, unopened: Any) -> Any:
+        """Call ``r2.cmd`` or ``r2.cmdj``, never passing off a failure as output.
+
+        Raises:
+            ToolExecutionError: If the command failed or radare2 has exited.
+        """
+        r2 = self._r2
+        if not r2:
+            if self._crashed:
+                raise ToolExecutionError("radare2 exited unexpectedly; the session was discarded")
+            return unopened
+
+        exited = f"radare2 exited while running '{command}'; the session was discarded"
+        if r2_process_exited(r2):
+            self._discard_crashed()
+            raise ToolExecutionError(exited)
         try:
-            result = self._r2.cmd(command)
-            return result if result else ""
+            result = getattr(r2, method)(command)
         except Exception as e:
             self.last_error = str(e)
             logger.error(f"R2 command failed: {e}")
-            return f"Error: {e}"
+            if r2_process_exited(r2):
+                self._discard_crashed()
+                raise ToolExecutionError(exited) from e
+            raise ToolExecutionError(f"radare2 command '{command}' failed: {e}") from e
+        # r2pipe returns empty output when the child is already gone.
+        if r2_process_exited(r2):
+            self._discard_crashed()
+            raise ToolExecutionError(exited)
+        return result
+
+    def cmd(self, command: str) -> str:
+        """Execute a radare2 command and return the output."""
+        return self._run("cmd", command, "") or ""
 
     def cmdj(self, command: str) -> Any:
         """Execute a radare2 command and return JSON output."""
-        if not self._r2:
-            return None
-        try:
-            return self._r2.cmdj(command)
-        except Exception as e:
-            self.last_error = str(e)
-            logger.error(f"R2 JSON command failed: {e}")
-            return None
+        return self._run("cmdj", command, None)
+
+    def apply_arch(self, arch: str | None, bits: int | None) -> bool:
+        """Change the architecture of an open session.
+
+        Analysis made under the previous setting is discarded.
+
+        Returns:
+            True if the setting changed.
+        """
+        changed = False
+        for command in _arch_override_cmds(arch, bits):
+            key, value = command.removeprefix("e ").split("=", 1)
+            if self.cmd(f"e {key}").strip() != value:
+                self.cmd(command)
+                changed = True
+        if changed:
+            self.cmd("af-*")
+            self.cmd("ax-*")
+            self._analyzed = False
+            self._analysis_level = None
+        return changed
 
     @property
     def command_lock(self) -> asyncio.Lock:
@@ -415,7 +491,9 @@ class R2Session:
 
     def analyze(self, level: int = 2) -> str:
         """Run analysis with specified depth level."""
-        if self._analyzed and level <= 2:
+        # A session flagged as analyzed without a recorded level counts as level 2.
+        done = 2 if self._analysis_level is None else self._analysis_level
+        if self._analyzed and level <= done:
             return "Already analyzed"
 
         analysis_cmds = {
@@ -428,11 +506,12 @@ class R2Session:
         cmd = analysis_cmds.get(level, "aaa")
         result = self.cmd(cmd)
         self._analyzed = True
+        self._analysis_level = level
         return result
 
     @property
     def is_open(self) -> bool:
-        return self._r2 is not None and self.status == "active"
+        return self._r2 is not None and self.status == "active" and not r2_process_exited(self._r2)
 
 
 # =============================================================================
@@ -451,16 +530,18 @@ def _compile_regex_cached(pattern: str) -> timeout_regex.Pattern | None:
 
 def _filter_lines_by_regex(text: str, pattern: str) -> str:
     """Filter lines matching a regex pattern."""
-    if not pattern or not text:
+    if not pattern:
         return text
 
     # Limit pattern length to prevent ReDoS
     if len(pattern) > 500:
-        return "Error: Regex pattern too long (max 500 chars)"
+        return _RegexFilterError("Error: Regex pattern too long (max 500 chars)")
 
     regex = _compile_regex_cached(pattern)
     if regex is None:
-        return f"Invalid regex pattern: {pattern}"
+        return _RegexFilterError(f"Invalid regex pattern: {pattern}")
+    if not text:
+        return text
 
     timeout_seconds = min(
         _REGEX_MATCH_MAX_TIMEOUT_SECONDS,
@@ -485,16 +566,16 @@ def _filter_lines_by_regex(text: str, pattern: str) -> str:
                 break
             line_start = newline + 1
     except TimeoutError:
-        return f"{_REGEX_MATCH_TIMEOUT_ERROR_PREFIX} (max {timeout_seconds:.1f} seconds)"
+        return _RegexFilterError(
+            f"{_REGEX_MATCH_TIMEOUT_ERROR_PREFIX} (max {timeout_seconds:.1f} seconds)"
+        )
 
     return "\n".join(filtered)
 
 
 def _is_regex_filter_error(result: str) -> bool:
-    """Return whether a filter result reports a timeout or capacity limit."""
-    return result.startswith(
-        (_REGEX_MATCH_TIMEOUT_ERROR_PREFIX, _REGEX_FILTER_CAPACITY_ERROR_PREFIX)
-    )
+    """Return whether a filter result reports that the filter was not applied."""
+    return isinstance(result, _RegexFilterError)
 
 
 async def _filter_lines_by_regex_async(text: str, pattern: str) -> str:
@@ -505,7 +586,9 @@ async def _filter_lines_by_regex_async(text: str, pattern: str) -> str:
     Admission is capped so queued jobs cannot retain unbounded Radare2 output.
     """
     if not _REGEX_FILTER_CAPACITY.acquire(blocking=False):
-        return f"{_REGEX_FILTER_CAPACITY_ERROR_PREFIX} (retry after current filters finish)"
+        return _RegexFilterError(
+            f"{_REGEX_FILTER_CAPACITY_ERROR_PREFIX} (retry after current filters finish)"
+        )
 
     try:
         future = _REGEX_FILTER_EXECUTOR.submit(_filter_lines_by_regex, text, pattern)
@@ -520,20 +603,21 @@ async def _filter_lines_by_regex_async(text: str, pattern: str) -> str:
     return await asyncio.shield(asyncio.wrap_future(future))
 
 
+# radare2 names functions it cannot identify after their address,
+# e.g. "fcn.00401000" or "sym.func.1000016c8".
+_AUTO_NAME_PATTERN = re.compile(r".*\.[0-9][^.]*|(?:fcn|sym\.func)\.[0-9a-fA-F]{8,}")
+
+
 def _filter_named_functions(text: str) -> str:
     """Filter out functions with numeric suffixes (e.g., sym.func.1000016c8)."""
     if not text:
         return text
-    lines = text.split("\n")
     filtered = []
-    for line in lines:
-        # Check if last part after dot is a number (hex)
-        parts = line.split(".")
-        if parts:
-            last_part = parts[-1].split()[0] if parts[-1] else ""
-            # Skip if last part looks like a hex address
-            if last_part and last_part[0].isdigit():
-                continue
+    for line in text.split("\n"):
+        fields = line.split()
+        # afl prints the function name as the last column
+        if fields and _AUTO_NAME_PATTERN.fullmatch(fields[-1]):
+            continue
         filtered.append(line)
     return "\n".join(filtered)
 
@@ -546,6 +630,9 @@ def _paginate_text(text: str, cursor: str | None, page_size: int) -> tuple[str, 
     """
     if not text:
         return "", False, None
+
+    if page_size <= 0:  # would yield an empty page that always has "more"
+        page_size = DEFAULT_PAGE_SIZE
 
     lines = text.split("\n")
     start_index = int(cursor) if cursor and cursor.isdigit() else 0

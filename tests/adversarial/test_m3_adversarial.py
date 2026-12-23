@@ -677,9 +677,14 @@ class TestCrossReferenceBoundingHubFunctions:
         mock_session = MagicMock()
         mock_session.is_open = True
 
+        async def mock_cmd(session, cmd):
+            if cmd.startswith("afij"):  # the address belongs to an analyzed function
+                return '[{"addr": 4214784, "name": "fcn.00405000"}]'
+            return "[]"
+
         with (
             patch.object(plugin, "_get_or_create_session", return_value=mock_session),
-            patch.object(plugin, "_run_session_cmd", new_callable=AsyncMock, return_value="[]"),
+            patch.object(plugin, "_run_session_cmd", new_callable=AsyncMock, side_effect=mock_cmd),
         ):
             xrefs_fn = tools["Radare2_xrefs_to"]
             res = await xrefs_fn("/workspace/test.bin", "0x405000")
