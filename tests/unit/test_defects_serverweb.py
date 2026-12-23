@@ -467,7 +467,7 @@ class TestRateLimiting:
 
     def test_strict_mode_fails_when_limiter_is_unavailable(self, server_env):
         mp, _ = server_env
-        mp.setitem(sys.modules, "reversecore_mcp.web.rate_limit", None)
+        mp.setitem(sys.modules, "limits", None)
 
         with pytest.raises(RuntimeError, match="REVERSECORE_RATE_LIMIT_STRICT"):
             _build_http_app(mp, REVERSECORE_RATE_LIMIT_STRICT="true")

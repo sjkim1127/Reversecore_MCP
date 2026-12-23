@@ -370,6 +370,7 @@ from reversecore_mcp.web.auth import APIKeyAuthMiddleware  # noqa: E402
 from reversecore_mcp.web.middleware import (  # noqa: E402
     HostOriginGuardMiddleware,
     LoopbackOnlyMiddleware,
+    RateLimitMiddleware,
     SecurityHeadersMiddleware,
 )
 
@@ -483,7 +484,8 @@ def main():
         # Rate limiting sits outside authentication so that key guessing is
         # throttled too. It needs the 'limits' package (installed with slowapi).
         try:
-            from reversecore_mcp.web.rate_limit import RateLimitMiddleware
+            # Checked now: the middleware is only built when the first request arrives
+            import limits  # noqa: F401
 
             app.add_middleware(
                 RateLimitMiddleware,
