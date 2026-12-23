@@ -775,6 +775,7 @@ def _served_paths(monkeypatch: pytest.MonkeyPatch, transport: str) -> set[str]:
         port=8000,
         rate_limit=60,
         mcp_rate_limit=600,
+        allowed_hosts=[],
         validate_paths=lambda strict=False: None,
     )
     monkeypatch.setattr(server, "get_config", lambda: settings)
