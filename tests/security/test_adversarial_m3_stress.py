@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from reversecore_mcp.core import json_utils as json
+from reversecore_mcp.core.r2_helpers import SEEK_MARKER
 from reversecore_mcp.core.result import (
     PaginationMeta,
     ToolError,
@@ -211,6 +212,11 @@ class TestDisassemblyAdversarialStress:
 # ============================================================================
 
 
+def _resolved(output: str) -> str:
+    """radare2 output for a symbolic target: the address it resolved to, then ``output``."""
+    return f"{SEEK_MARKER}\n0x401000\n{SEEK_MARKER}\n{output}"
+
+
 class TestDecompilationAdversarialStress:
     """Stress-test decompilation tools on windowing boundary anomalies."""
 
@@ -228,7 +234,7 @@ class TestDecompilationAdversarialStress:
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools._execute_r2_command",
-                return_value=(pseudo_c, len(pseudo_c)),
+                return_value=(_resolved(pseudo_c), len(pseudo_c)),
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools.get_cached_decompile",
@@ -264,7 +270,7 @@ class TestDecompilationAdversarialStress:
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools._execute_r2_command",
-                return_value=(pseudo_c, len(pseudo_c)),
+                return_value=(_resolved(pseudo_c), len(pseudo_c)),
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools.get_cached_decompile",

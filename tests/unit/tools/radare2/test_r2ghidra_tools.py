@@ -9,6 +9,14 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from reversecore_mcp.core.r2_helpers import SEEK_MARKER
+
+
+def _resolved(output: str) -> str:
+    """radare2 output for a symbolic target: the address it resolved to, then ``output``."""
+    return f"{SEEK_MARKER}\n0x401000\n{SEEK_MARKER}\n{output}"
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -61,7 +69,7 @@ class TestR2Decompile:
         from reversecore_mcp.tools.radare2.r2ghidra_tools import r2_decompile
 
         mock_r2_run.return_value = (
-            "int main(int argc, char **argv) {\n    return 0;\n}\n",
+            _resolved("int main(int argc, char **argv) {\n    return 0;\n}\n"),
             100,
         )
 
@@ -126,7 +134,7 @@ class TestR2Decompile:
         mock_validate_file_path.return_value = test_file
 
         mock_r2_run.return_value = (
-            "int main() { return 0; }",
+            _resolved("int main() { return 0; }"),
             100,
         )
 
@@ -158,7 +166,7 @@ class TestR2Decompile:
         mock_validate_file_path.return_value = test_file
 
         full_code = "line 1\nline 2\nline 3\nline 4\nline 5\n"
-        mock_r2_run.return_value = (full_code, len(full_code))
+        mock_r2_run.return_value = (_resolved(full_code), len(full_code))
 
         with patch("reversecore_mcp.core.analysis_cache.get_redis_client", return_value=None):
             # 1. First invocation: page 1 (lines 0-2)
@@ -201,7 +209,7 @@ class TestR2RecoverStructures:
         from reversecore_mcp.tools.radare2.r2ghidra_tools import r2_recover_structures
 
         mock_r2_run.return_value = (
-            '[{"name":"local_10h","type":"int","delta":-16,"size":4}]\n[]\n[]\n',
+            _resolved('[{"name":"local_10h","type":"int","delta":-16,"size":4}]\n[]\n[]\n'),
             200,
         )
 
@@ -242,7 +250,7 @@ class TestR2RecoverStructures:
         mock_validate_file_path.return_value = test_file
 
         mock_r2_run.return_value = (
-            '[{"name":"local_10h","type":"int","delta":-16,"size":4}]\n',
+            _resolved('[{"name":"local_10h","type":"int","delta":-16,"size":4}]\n'),
             100,
         )
 
@@ -279,7 +287,7 @@ class TestR2AnalyzeFunction:
             '"edges":10,"nbbs":4,"nlocals":3,"nargs":2,'
             '"signature":"int main(int argc, char **argv)","calltype":"cdecl"}]\n'
         )
-        mock_r2_run.return_value = (fn_json, 300)
+        mock_r2_run.return_value = (_resolved(fn_json), 300)
 
         result = await r2_analyze_function("/workspace/test.elf", "main")
 
@@ -313,12 +321,19 @@ class TestR2GetCallGraph:
 
     @pytest.mark.asyncio
     async def test_returns_nodes_and_edges(self, mock_r2_run, mock_validate_file_path):
-        """r2_get_call_graph returns nodes and edges lists."""
-        from reversecore_mcp.tools.radare2.r2ghidra_tools import r2_get_call_graph
+        """r2_get_call_graph builds nodes and edges from the agCj records."""
+        from reversecore_mcp.tools.radare2.r2ghidra_tools import (
+            _GRAPH_MARKER,
+            r2_get_call_graph,
+        )
 
         mock_r2_run.return_value = (
-            '[{"from":{"name":"main","offset":4198400},"to":{"name":"printf","offset":4202000}}]\n'
-            '[{"from":{"name":"caller","offset":4200000},"to":{"name":"main","offset":4198400}}]\n',
+            _resolved(
+                '[{"name":"main","addr":4198400}]\n'
+                f"{_GRAPH_MARKER}\n"
+                '[{"name":"caller","size":8,"imports":["main"]},'
+                '{"name":"main","size":8,"imports":["printf"]}]\n'
+            ),
             400,
         )
 
@@ -326,8 +341,11 @@ class TestR2GetCallGraph:
 
         assert result.status == "success"
         data = result.data
-        assert isinstance(data["nodes"], list)
-        assert isinstance(data["edges"], list)
+        assert data["nodes"] == ["caller", "main", "printf"]
+        assert data["edges"] == [
+            {"from": "main", "to": "printf"},
+            {"from": "caller", "to": "main"},
+        ]
 
     @pytest.mark.asyncio
     async def test_invalid_depth_returns_error(self, mock_validate_file_path):
@@ -466,7 +484,7 @@ class TestGhidraExtensionIntegration:
 
         reset_registry.register_ghidra(TransformDecompileExt())
         mock_r2_run.return_value = (
-            "void original_function() {\n    return;\n}\n",
+            _resolved("void original_function() {\n    return;\n}\n"),
             60,
         )
 
@@ -493,7 +511,7 @@ class TestGhidraExtensionIntegration:
 
         reset_registry.register_ghidra(EnrichFunctionExt())
         mock_r2_run.return_value = (
-            '{"name": "sym.crypto", "offset": 4096, "size": 64, "cc": 3}\n',
+            _resolved('{"name": "sym.crypto", "offset": 4096, "size": 64, "cc": 3}\n'),
             50,
         )
 
@@ -528,7 +546,7 @@ c_path.write_text(str(count))
                 return [str(script_file)]
 
         reset_registry.register_ghidra(HeadlessScriptExt())
-        mock_r2_run.return_value = ("int main() { return 0; }\n", 40)
+        mock_r2_run.return_value = (_resolved("int main() { return 0; }\n"), 40)
 
         # First call triggers script execution
         res1 = await r2_decompile("/workspace/test.elf", "main")
@@ -561,14 +579,14 @@ c_path.write_text(str(count))
                 raise RuntimeError("Function analysis hook crashed!")
 
         reset_registry.register_ghidra(FailingExt())
-        mock_r2_run.return_value = ("int target() { return 1; }\n", 30)
+        mock_r2_run.return_value = (_resolved("int target() { return 1; }\n"), 30)
 
         decompile_res = await r2_decompile("/workspace/test.elf", "target")
         assert decompile_res.status == "success"
         assert "target" in decompile_res.data["pseudo_c"]
 
         mock_r2_run.return_value = (
-            '{"name": "target", "offset": 100, "size": 10}\n',
+            _resolved('{"name": "target", "offset": 100, "size": 10}\n'),
             40,
         )
         analysis_res = await r2_analyze_function("/workspace/test.elf", "target")

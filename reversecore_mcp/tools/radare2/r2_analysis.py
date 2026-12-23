@@ -1,10 +1,10 @@
 """Radare2-based analysis tools for binary analysis, cross-references, and execution tracing."""
 
 import os
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from async_lru import alru_cache
 from fastmcp import Context
 from fastmcp.utilities.types import Image
 
@@ -14,6 +14,7 @@ from reversecore_mcp.core.command_spec import ValidatedR2Command, validate_r2_co
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
+from reversecore_mcp.core.exceptions import ToolExecutionError, ValidationError
 from reversecore_mcp.core.execution import (
     execute_subprocess_async,
 )  # For test compatibility
@@ -22,14 +23,21 @@ from reversecore_mcp.core.execution import (
 from reversecore_mcp.core.extension import R2CommandResult
 from reversecore_mcp.core.extension_registry import get_extension_registry
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.r2_helpers import (
-    build_r2_cmd as _build_r2_cmd,
-)
 
 # Import shared R2 helper functions from core (avoids circular dependencies)
 from reversecore_mcp.core.r2_helpers import (
+    analysis_is_skipped,
+    analysis_skipped_failure,
     calculate_dynamic_timeout,
+    is_literal_address,
+    r2_address,
     remove_analysis_commands,
+    seek_commands,
+    split_seek_output,
+    symbol_not_found,
+)
+from reversecore_mcp.core.r2_helpers import (
+    build_r2_cmd as _build_r2_cmd,
 )
 from reversecore_mcp.core.r2_helpers import (
     escape_mermaid_chars as _escape_mermaid_chars,
@@ -44,7 +52,13 @@ from reversecore_mcp.core.r2_helpers import (
     strip_address_prefixes as _strip_address_prefixes,
 )
 from reversecore_mcp.core.resilience import circuit_breaker
-from reversecore_mcp.core.result import PaginationMeta, ToolResult, failure, success
+from reversecore_mcp.core.result import (
+    PaginationMeta,
+    ToolResult,
+    ToolSuccess,
+    failure,
+    success,
+)
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import (
     _ADDRESS_PATTERN,  # OPTIMIZATION: Import pre-compiled pattern instead of duplicating
@@ -54,6 +68,10 @@ from reversecore_mcp.core.validators import (
 # Load default timeout from configuration
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
 _XREF_SECTION_MARKER = "RCMCP_XREF_SECTION"
+# Commands whose output is empty when radare2 analysis was skipped
+_ANALYSIS_DEPENDENT_PREFIXES = ("afl", "afi", "afv", "agf", "pdc", "pdf", "pdr")
+# axtj reference types that transfer control; "CODE" is a jump, "ICOD" an indirect one
+_CONTROL_FLOW_REF_TYPES = frozenset({"CALL", "CODE", "ICOD", "JMP", "JUMP"})
 
 
 async def _apply_validated_r2_pre_hooks(file_path: str, command: str) -> tuple[str, str]:
@@ -65,8 +83,9 @@ async def _apply_validated_r2_pre_hooks(file_path: str, command: str) -> tuple[s
 
 @log_execution(tool_name="run_radare2")
 @track_metrics("run_radare2")
-@circuit_breaker("run_radare2", failure_threshold=5, recovery_timeout=60)
 @handle_tool_errors
+# Inside handle_tool_errors: the breaker only counts exceptions that reach it.
+@circuit_breaker("run_radare2", failure_threshold=5, recovery_timeout=60)
 async def run_radare2(
     file_path: str,
     r2_command: str,
@@ -122,13 +141,10 @@ async def run_radare2(
         validated_path = Path(hooked_path)
         validated_command = ValidatedR2Command(hooked_command)
 
-        # If user explicitly requested analysis, handle it via caching
-        if "aaa" in validated_command or "aa" in validated_command:
+        # An explicit analysis command is handled by _build_r2_cmd, not run twice
+        cleaned_command = remove_analysis_commands(validated_command)
+        if cleaned_command != validated_command.strip(" ;"):
             analysis_level = "aaa"
-            # Remove explicit analysis commands as they are handled by _build_r2_cmd
-            cleaned_command = remove_analysis_commands(validated_command)
-        else:
-            cleaned_command = validated_command
 
         r2_cmds = [cleaned_command] if cleaned_command else []
 
@@ -139,6 +155,13 @@ async def run_radare2(
             max_output_size=max_output_size,
             base_timeout=timeout,
         )
+
+        if (
+            output.strip() in ("", "[]")
+            and (not cleaned_command or cleaned_command.startswith(_ANALYSIS_DEPENDENT_PREFIXES))
+            and analysis_is_skipped(validated_path)
+        ):
+            return analysis_skipped_failure()
 
         # ── Extension post-hooks (may enrich result with metadata) ───────────
         result_obj = R2CommandResult(
@@ -459,6 +482,9 @@ async def trace_execution_path(
 
     validate_address_format(target_function, "target_function")
 
+    if analysis_is_skipped(validated_path):
+        return analysis_skipped_failure()
+
     # Calculate dynamic timeout based on file size
     effective_timeout = (
         timeout if timeout else calculate_dynamic_timeout(str(validated_path), base_timeout=30)
@@ -486,16 +512,13 @@ async def trace_execution_path(
         nonlocal match_info
 
         # If already an address, return as-is
-        if func_name.startswith("0x"):
-            try:
-                match_info = {
-                    "score": 1.0,
-                    "method": "direct_address",
-                    "resolved_name": func_name,
-                }
-                return int(func_name, 16)
-            except ValueError:
-                return None
+        if is_literal_address(func_name):
+            match_info = {
+                "score": 1.0,
+                "method": "direct_address",
+                "resolved_name": func_name,
+            }
+            return split_seek_output("", func_name)[0]
 
         # Multi-source lookup: symbols, functions, imports
         cmd = _build_r2_cmd(str(validated_path), ["isj", "aflj", "iij"], "aaa")
@@ -529,17 +552,20 @@ async def trace_execution_path(
                 "resolved_name": best_match.get("name") or best_match.get("realname"),
             }
             # Get address from match (different fields for symbols vs functions)
-            addr = best_match.get("vaddr") or best_match.get("offset") or best_match.get("plt")
-            return addr
+            return best_match.get("vaddr") or r2_address(best_match) or best_match.get("plt")
 
         return None
 
     # Resolve target address
-    target_addr = target_function
     resolved_addr = await resolve_symbol_address(target_function)
-    if resolved_addr:
-        target_addr = hex(resolved_addr)
-    # If we can't resolve it, use the original name (might work as r2 symbol)
+    if not resolved_addr and not is_literal_address(target_function):
+        # Not in the symbol lists; it may still be a radare2 flag (or nothing at all)
+        cmd = _build_r2_cmd(str(validated_path), seek_commands(target_function), "aaa")
+        out, _ = await execute_subprocess_async(cmd, timeout=effective_timeout)
+        resolved_addr, _ = split_seek_output(out, target_function)
+        if resolved_addr is None:
+            return symbol_not_found(target_function)
+    target_addr = target_function if resolved_addr is None else hex(resolved_addr)
 
     paths: list[list[dict[str, Any]]] = []
 
@@ -560,9 +586,21 @@ async def trace_execution_path(
         try:
             xrefs = _parse_json_output(out)
         except (json.JSONDecodeError, TypeError):
-            xrefs = []
+            xrefs = None
+        if not isinstance(xrefs, list):
+            # radare2 prints "[]" when there are no references, so this is a failure
+            raise ToolExecutionError(f"radare2 returned no cross-reference data for {current_addr}")
 
-        if not xrefs:
+        # Only references made by code inside a function lead to a caller
+        callers = [
+            (xref, str(xref.get("type", "")).upper(), hex(xref["fcn_addr"]))
+            for xref in xrefs
+            if isinstance(xref, dict)
+            and str(xref.get("type", "")).upper() in _CONTROL_FLOW_REF_TYPES
+            and isinstance(xref.get("fcn_addr"), int)
+        ]
+
+        if not callers:
             # End of chain (root caller found or no xrefs)
             if len(current_path) > 1:
                 paths.append(current_path)
@@ -570,35 +608,28 @@ async def trace_execution_path(
 
         # OPTIMIZATION v3.0: Prioritize xrefs through dangerous sink APIs
         # This implements "Sink-aware pruning" - explore high-value paths first
-        if prioritize_sinks and len(xrefs) > 1:
-            xrefs = sorted(
-                xrefs,
-                key=lambda x: (
+        if prioritize_sinks and len(callers) > 1:
+            callers.sort(
+                key=lambda caller: (
                     # Priority 1: main/entry functions (complete paths)
                     -2
-                    if any(k in x.get("fcn_name", "").lower() for k in ["main", "entry"])
+                    if any(k in caller[0].get("fcn_name", "").lower() for k in ["main", "entry"])
                     # Priority 2: Dangerous sink APIs
                     else (
                         -1
-                        if is_dangerous_sink(x.get("fcn_name", ""))
+                        if is_dangerous_sink(caller[0].get("fcn_name", ""))
                         # Priority 3: Everything else
                         else 0
                     )
                 ),
             )
 
-        for xref in xrefs:
+        for xref, ref_type, caller_addr in callers:
             if len(paths) >= max_paths:
                 break
 
-            caller_addr = hex(xref.get("fcn_addr", 0))
             caller_name = xref.get("fcn_name", "unknown")
-            type_ref = xref.get("type", "call")
-
-            if type_ref not in ["call", "jump"]:
-                continue
-
-            new_node = {"addr": caller_addr, "name": caller_name, "type": type_ref}
+            new_node = {"addr": caller_addr, "name": caller_name, "type": ref_type.lower()}
 
             # If we reached main or entry, this is a complete path
             if "main" in caller_name or "entry" in caller_name:
@@ -664,8 +695,8 @@ def _radare2_json_to_mermaid(json_str: str) -> str:
         mermaid_lines = ["graph TD"]
 
         for block in blocks:
-            # 1. Generate node ID from offset
-            node_id = f"N_{hex(block.get('offset', 0))}"
+            # 1. Generate node ID from the block address
+            node_id = f"N_{hex(r2_address(block) or 0)}"
 
             # 2. Generate node label from assembly opcodes
             ops = block.get("ops", [])
@@ -706,18 +737,53 @@ def _radare2_json_to_mermaid(json_str: str) -> str:
         return f"graph TD;\n    Error[Parse Error: {str(e)}]"
 
 
-@alru_cache(maxsize=32)
+# Successful graphs, keyed on file identity so that a replaced file is re-analysed
+_GRAPH_CACHE_SIZE = 32
+_graph_cache: "OrderedDict[tuple[str, int, int, str, str], ToolSuccess]" = OrderedDict()
+
+
+def _graph_cache_key(
+    file_path: str, function_address: str, format: str
+) -> tuple[str, int, int, str, str] | None:
+    """Return the cache key, or None when the file cannot be read."""
+    try:
+        path = Path(validate_file_path(file_path))
+        stat = path.stat()
+    except (ValidationError, OSError):
+        return None
+    return (str(path), stat.st_mtime_ns, stat.st_size, function_address, format.lower())
+
+
+def _has_cfg_blocks(output: str) -> bool:
+    """Whether ``agfj`` output describes at least one basic block."""
+    try:
+        graph = json.loads(output.strip())
+    except (json.JSONDecodeError, ValueError):
+        return False
+    if isinstance(graph, list):
+        graph = graph[0] if graph else None
+    return isinstance(graph, dict) and bool(graph.get("blocks"))
+
+
+def _no_graph_failure(function_address: str) -> ToolResult:
+    return failure(
+        "CFG_ERROR",
+        f"radare2 produced no control flow graph for '{function_address}'.",
+        hint="Pass a function name or address listed by run_radare2 'afl'.",
+    )
+
+
 @log_execution(tool_name="generate_function_graph")
 @track_metrics("generate_function_graph")
 @handle_tool_errors
-async def _generate_function_graph_impl(
+async def _build_function_graph(
     file_path: str,
     function_address: str,
     format: str = "mermaid",
     timeout: int = DEFAULT_TIMEOUT,
 ) -> ToolResult:
     """
-    Internal implementation of generate_function_graph with caching.
+    Run radare2 and convert its control flow graph into the requested format.
     """
     # 1. Parameter validation
     validate_tool_parameters(
@@ -727,7 +793,6 @@ async def _generate_function_graph_impl(
     validated_path = validate_file_path(file_path)
 
     # 2. Security check for function address (prevent shell injection)
-    from reversecore_mcp.core.exceptions import ValidationError
     from reversecore_mcp.core.validators import validate_address_format
 
     try:
@@ -735,8 +800,12 @@ async def _generate_function_graph_impl(
     except ValidationError as e:
         return failure("VALIDATION_ERROR", str(e))
 
-    # 3. Build radare2 command
-    r2_cmd_str = f"agfj @ {function_address}"
+    if analysis_is_skipped(validated_path):
+        return analysis_skipped_failure()
+
+    # 3. Build radare2 command (agfd for DOT output, agfj otherwise)
+    output_format = format.lower()
+    r2_cmd_str = f"{'agfd' if output_format == 'dot' else 'agfj'} @ {function_address}"
 
     # 4. Execute subprocess asynchronously using helper
     # Large graphs need higher output limit
@@ -754,37 +823,52 @@ async def _generate_function_graph_impl(
     timestamp = time.time()
 
     # 5. Format conversion and return
-    if format.lower() == "json":
+    if output_format == "dot":
+        # Without a function, radare2 still draws one bare node and no edges
+        if "->" not in output and "label=" not in output:
+            return _no_graph_failure(function_address)
+        return success(output, bytes_read=bytes_read, format="dot")
+
+    if not _has_cfg_blocks(output):
+        return _no_graph_failure(function_address)
+
+    if output_format == "json":
         return success(output, bytes_read=bytes_read, format="json", timestamp=timestamp)
 
-    elif format.lower() == "mermaid":
-        mermaid_code = _radare2_json_to_mermaid(output)
-        return success(
-            mermaid_code,
-            bytes_read=bytes_read,
-            format="mermaid",
-            description="Render this using Mermaid to see the control flow.",
-            timestamp=timestamp,
-        )
+    return success(
+        _radare2_json_to_mermaid(output),
+        bytes_read=bytes_read,
+        format="mermaid",
+        description="Render this using Mermaid to see the control flow.",
+        timestamp=timestamp,
+    )
 
-    elif format.lower() == "dot":
-        # For DOT format, call radare2 with agfd command
-        # NOTE: This is a separate call from agfj above, but this is optimal because:
-        # - DOT format requires a different command (agfd vs agfj)
-        # - Batching both would waste resources since we only need one format
-        # - DOT format is rarely used (mermaid and json are preferred)
-        dot_cmd_str = f"agfd @ {function_address}"
 
-        dot_output, dot_bytes = await _execute_r2_command(
-            validated_path,
-            [dot_cmd_str],
-            analysis_level="aaa",
-            max_output_size=50_000_000,
-            base_timeout=timeout,
-        )
-        return success(dot_output, bytes_read=dot_bytes, format="dot")
+async def _generate_function_graph_impl(
+    file_path: str,
+    function_address: str,
+    format: str = "mermaid",
+    timeout: int = DEFAULT_TIMEOUT,
+) -> ToolResult:
+    """
+    Internal implementation of generate_function_graph with caching.
 
-    return failure("INVALID_FORMAT", f"Unsupported format: {format}")
+    Failures are never cached.
+    """
+    key = _graph_cache_key(file_path, function_address, format)
+    if key is not None and key in _graph_cache:
+        _graph_cache.move_to_end(key)
+        cached = _graph_cache[key].model_copy(deep=True)
+        cached.metadata = {**(cached.metadata or {}), "cache_hit": True}
+        return cached
+
+    result: ToolResult = await _build_function_graph(file_path, function_address, format, timeout)
+
+    if key is not None and isinstance(result, ToolSuccess):
+        _graph_cache[key] = result.model_copy(deep=True)
+        while len(_graph_cache) > _GRAPH_CACHE_SIZE:
+            _graph_cache.popitem(last=False)
+    return result
 
 
 async def generate_function_graph(
@@ -809,8 +893,6 @@ async def generate_function_graph(
     Returns:
         ToolResult with CFG visualization, JSON data, or PNG image
     """
-    import time
-
     # If PNG format requested, generate DOT first then convert
     if format.lower() == "png":
         # Get DOT format first
@@ -868,19 +950,7 @@ async def generate_function_graph(
             )
 
     # For other formats, use existing implementation
-    other_result: ToolResult = await _generate_function_graph_impl(
-        file_path, function_address, format, timeout
-    )
-
-    # Check for cache hit
-    if other_result.status == "success" and other_result.metadata:
-        ts = other_result.metadata.get("timestamp")
-        if ts and (time.time() - ts > 1.0):
-            other_result.metadata["cache_hit"] = True
-            # Update description to indicate cached result
-            # Note: ToolSuccess has 'data' field, not 'content'
-
-    return other_result
+    return await _generate_function_graph_impl(file_path, function_address, format, timeout)
 
 
 @log_execution(tool_name="analyze_xrefs")
@@ -1049,6 +1119,17 @@ async def analyze_xrefs(
                 parsed_sections[target] = lists[0]
         xrefs_to = parsed_sections["to"]
         xrefs_from = parsed_sections["from"]
+
+        if not xrefs_to and not xrefs_from:
+            if analysis_is_skipped(validated_path):
+                return analysis_skipped_failure()
+            # radare2 prints "[]" for "no references" and nothing for an unknown address
+            if not _lists_in(output):
+                return failure(
+                    "XREF_ANALYSIS_ERROR",
+                    f"radare2 returned no cross-reference data for '{address}'.",
+                    hint="The name or address may not exist. List functions with run_radare2 'afl'.",
+                )
 
         # Group callers by function
         callers_by_function: dict[str, list[str]] = {}

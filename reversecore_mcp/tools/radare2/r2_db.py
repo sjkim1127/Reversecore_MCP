@@ -2,8 +2,8 @@
 SQLite-based persistence layer for r2 annotations.
 
 Replaces Ghidra's project database (structures, bookmarks, data types) with a
-lightweight SQLite file stored at ``R2GHIDRA_DB_PATH`` (default:
-``/app/workspace/.r2db``).
+lightweight SQLite file stored at ``R2GHIDRA_DB_PATH`` (default: ``.r2db`` in
+the configured workspace).
 
 The database is keyed on the SHA-256 hash of the binary file, so annotations
 survive binary renames and workspace reorganisation.
@@ -30,11 +30,18 @@ from pathlib import Path
 from typing import Any, cast
 
 from reversecore_mcp.core import json_utils as json
+from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_command
+from reversecore_mcp.core.r2_helpers import (
+    is_literal_address,
+    seek_commands,
+    split_seek_output,
+    symbol_not_found,
+)
 from reversecore_mcp.core.result import (
     PaginationMeta,
     ToolError,
@@ -51,7 +58,16 @@ logger = get_logger(__name__)
 # DB helpers
 # ---------------------------------------------------------------------------
 
-_DB_PATH = Path(os.environ.get("R2GHIDRA_DB_PATH", "/app/workspace/.r2db"))
+
+class _DefaultDbPath(os.PathLike[str]):
+    """Annotation DB location, resolved each time it is used as a path."""
+
+    def __fspath__(self) -> str:
+        return os.environ.get("R2GHIDRA_DB_PATH") or str(get_config().workspace / ".r2db")
+
+
+# Used when R2GHIDRA_DB_PATH is unset; any path may be assigned instead.
+_DB_PATH: os.PathLike[str] = _DefaultDbPath()
 MAX_ANNOTATION_PAGE_SIZE = 500
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
 
@@ -180,7 +196,7 @@ def _current_db_path() -> Path:
     env_path = os.environ.get("R2GHIDRA_DB_PATH")
     if env_path:
         return Path(env_path)
-    return _DB_PATH
+    return Path(_DB_PATH)
 
 
 def _get_db_sync() -> sqlite3.Connection:
@@ -612,35 +628,39 @@ async def r2_read_memory(
 
     validated = validate_file_path(file_path)
 
-    cmds = [
-        f"s {address}",
+    cmds = seek_commands(address) + [
         f"pxj {size}",  # hex dump as JSON byte array
         f"px {size}",  # human-readable hex dump
     ]
+    # Names such as fcn.* exist only after the full analysis other tools run
     output, _ = await _execute_r2_command(
-        validated, cmds, analysis_level="aa", max_output_size=100_000
+        validated,
+        cmds,
+        analysis_level="aa" if is_literal_address(address) else "aaa",
+        max_output_size=100_000,
     )
+    resolved, output = split_seek_output(output, address)
+    if resolved is None:
+        return symbol_not_found(address)
 
-    lines = [ln.strip() for ln in output.strip().split("\n") if ln.strip()]
     json_bytes: list[int] = []
-    hex_dump = ""
-
-    for line in lines:
+    for line in output.splitlines():
+        line = line.strip()
         if line.startswith("["):
             try:
                 json_bytes = json.loads(line)
-                hex_dump = " ".join(f"{b:02x}" for b in json_bytes)
                 break
             except (json.JSONDecodeError, ValueError):
                 pass
-        elif line.startswith("- offset -"):
-            hex_dump = line  # fallback: include raw hex dump text
+
+    if not json_bytes:
+        return failure("READ_ERROR", f"radare2 returned no bytes for '{address}'.")
 
     return success(
         {
             "address": address,
             "size": size,
-            "bytes": hex_dump,
+            "bytes": " ".join(f"{b:02x}" for b in json_bytes),
             "json_bytes": json_bytes,
         }
     )
