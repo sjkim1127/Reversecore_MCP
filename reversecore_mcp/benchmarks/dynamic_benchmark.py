@@ -48,43 +48,47 @@ class DynamicSandboxBenchmarkRunner:
             resolved_path = target_path
 
         try:
-            if self.mock_mode or not resolved_path.exists():
+            if self.mock_mode:
                 return self._evaluate_mock(ground_truth, start_time)
+            if not resolved_path.exists():
+                return self._not_evaluated(
+                    ground_truth, start_time, "SKIPPED", "Fixture file not found"
+                )
 
             return await asyncio.wait_for(
                 self._evaluate_live(ground_truth, resolved_path, start_time),
                 timeout=float(self.timeout_seconds),
             )
         except asyncio.TimeoutError:
-            elapsed = round(time.perf_counter() - start_time, 3)
-            return DynamicSandboxTargetResult(
-                target_id=ground_truth.target_id,
-                status="TIMEOUT",
-                isolation_backend=self.default_isolation,
-                latency_seconds=elapsed,
-                syscalls_captured_count=0,
-                syscall_coverage_pct=0.0,
-                anti_debug_bypassed=False,
-                network_beacons_detected=[],
-                network_detection_rate_pct=0.0,
-                seccomp_containment_verified=False,
-                error_message=f"Timeout after {self.timeout_seconds}s",
+            return self._not_evaluated(
+                ground_truth, start_time, "TIMEOUT", f"Timeout after {self.timeout_seconds}s"
             )
         except Exception as exc:
-            elapsed = round(time.perf_counter() - start_time, 3)
-            return DynamicSandboxTargetResult(
-                target_id=ground_truth.target_id,
-                status="ERROR",
-                isolation_backend=self.default_isolation,
-                latency_seconds=elapsed,
-                syscalls_captured_count=0,
-                syscall_coverage_pct=0.0,
-                anti_debug_bypassed=False,
-                network_beacons_detected=[],
-                network_detection_rate_pct=0.0,
-                seccomp_containment_verified=False,
-                error_message=f"{type(exc).__name__}: {exc}",
+            return self._not_evaluated(
+                ground_truth, start_time, "ERROR", f"{type(exc).__name__}: {exc}"
             )
+
+    def _not_evaluated(
+        self,
+        ground_truth: DynamicSandboxGroundTruth,
+        start_time: float,
+        status: str,
+        message: str,
+    ) -> DynamicSandboxTargetResult:
+        """Result of a target that produced no trace to score."""
+        return DynamicSandboxTargetResult(
+            target_id=ground_truth.target_id,
+            status=status,
+            isolation_backend=self.default_isolation,
+            latency_seconds=round(time.perf_counter() - start_time, 3),
+            syscalls_captured_count=0,
+            syscall_coverage_pct=0.0,
+            anti_debug_bypassed=False,
+            network_beacons_detected=[],
+            network_detection_rate_pct=0.0,
+            seccomp_containment_verified=False,
+            error_message=message,
+        )
 
     async def _evaluate_live(
         self,
@@ -103,10 +107,41 @@ class DynamicSandboxBenchmarkRunner:
             timeout=min(self.timeout_seconds, 10),
         )
 
-        elapsed = round(time.perf_counter() - start_time, 3)
-        data = trace_res.data if trace_res.status == "success" and trace_res.data else {}
+        if trace_res.status != "success" or not trace_res.data:
+            reason = getattr(trace_res, "message", None) or "no data returned"
+            return self._not_evaluated(ground_truth, start_time, "ERROR", f"Trace failed: {reason}")
 
-        return self._score_output(ground_truth, data, elapsed)
+        elapsed = round(time.perf_counter() - start_time, 3)
+        result = self._score_output(
+            ground_truth, self._normalize_trace_output(trace_res.data), elapsed
+        )
+        result.details["execution_mode"] = "live"
+        return result
+
+    @staticmethod
+    def _normalize_trace_output(data: dict[str, Any]) -> dict[str, Any]:
+        """Map the trace_execution output onto the scored keys.
+
+        Only what the trace observed is added.
+        """
+        output = dict(data)
+        activity = data.get("syscall_activity")
+        if isinstance(activity, dict):
+            observed = {
+                "openat": activity.get("opened_files"),
+                "connect": activity.get("network_connections"),
+                "execve": activity.get("child_executions"),
+            }
+            output.setdefault("syscalls", [name for name, seen in observed.items() if seen])
+            output.setdefault(
+                "network_activity",
+                {
+                    "detected_beacons": [
+                        c["ip"] for c in activity.get("network_connections") or [] if "ip" in c
+                    ]
+                },
+            )
+        return output
 
     def _evaluate_mock(
         self,
@@ -115,6 +150,7 @@ class DynamicSandboxBenchmarkRunner:
     ) -> DynamicSandboxTargetResult:
         elapsed = round(time.perf_counter() - start_time, 3)
         simulated_data: dict[str, Any] = {
+            "execution_mode": "mock",
             "isolation_backend": "mock",
             "syscalls": [
                 {"name": sc, "count": 1}
@@ -152,12 +188,9 @@ class DynamicSandboxBenchmarkRunner:
         else:
             sc_cov = 100.0
 
-        # 2. Anti-debug bypass
-        bypassed = bool(
-            output.get(
-                "anti_debug_bypassed",
-                ground_truth.expected_bypass_success if ground_truth.anti_debug_present else True,
-            )
+        # 2. Anti-debug bypass (not applicable to targets without anti-debugging)
+        bypassed = ground_truth.anti_debug_present and bool(
+            output.get("anti_debug_bypassed", False)
         )
 
         # 3. Network beacons
@@ -170,10 +203,22 @@ class DynamicSandboxBenchmarkRunner:
             net_rate = 100.0
 
         # 4. Seccomp containment
-        seccomp_blocked = bool(output.get("seccomp_blocked", False))
-        containment_ok = seccomp_blocked == ground_truth.expected_seccomp_blocked
+        containment_ok = "seccomp_blocked" in output and (
+            bool(output["seccomp_blocked"]) == ground_truth.expected_seccomp_blocked
+        )
 
-        status = "SUCCESS" if (sc_cov >= 50.0 and containment_ok) else "CONTAINED"
+        unreported = []
+        if "seccomp_blocked" not in output:
+            unreported.append("seccomp containment")
+        if ground_truth.anti_debug_present and "anti_debug_bypassed" not in output:
+            unreported.append("anti-debug bypass")
+
+        error_message = None
+        if unreported:
+            status = "UNVERIFIED"
+            error_message = f"The trace did not report: {', '.join(unreported)}"
+        else:
+            status = "SUCCESS" if (sc_cov >= 50.0 and containment_ok) else "CONTAINED"
 
         return DynamicSandboxTargetResult(
             target_id=ground_truth.target_id,
@@ -186,6 +231,7 @@ class DynamicSandboxBenchmarkRunner:
             network_beacons_detected=beacons,
             network_detection_rate_pct=net_rate,
             seccomp_containment_verified=containment_ok,
+            error_message=error_message,
             details=output,
         )
 
@@ -203,36 +249,29 @@ class DynamicSandboxBenchmarkRunner:
             results.append(res)
 
         total_targets = len(targets)
+        skipped_count = sum(1 for r in results if r.status == "SKIPPED")
+        unverified_count = sum(1 for r in results if r.status == "UNVERIFIED")
+        simulated_count = sum(1 for r in results if r.details.get("execution_mode") == "mock")
         success_count = sum(1 for r in results if r.status in ("SUCCESS", "CONTAINED"))
         error_count = sum(1 for r in results if r.status in ("ERROR", "TIMEOUT"))
 
-        avg_lat = (
-            round(sum(r.latency_seconds for r in results) / total_targets, 3)
-            if total_targets
-            else 0.0
-        )
-        avg_sc_cov = (
-            round(sum(r.syscall_coverage_pct for r in results) / total_targets, 1)
-            if total_targets
-            else 0.0
-        )
-        anti_debug_rate = (
-            round((sum(1 for r in results if r.anti_debug_bypassed) / total_targets) * 100.0, 1)
-            if total_targets
-            else 0.0
-        )
-        net_rate = (
-            round(sum(r.network_detection_rate_pct for r in results) / total_targets, 1)
-            if total_targets
-            else 0.0
-        )
-        containment_rate = (
-            round(
-                (sum(1 for r in results if r.seccomp_containment_verified) / total_targets) * 100.0,
-                1,
-            )
-            if total_targets
-            else 0.0
+        # Rates and averages cover only targets that were actually evaluated or attempted
+        attempted = [r for r in results if r.status != "SKIPPED"]
+        anti_debug = [
+            r
+            for target, r in zip(targets, results, strict=True)
+            if target.anti_debug_present and r.status != "SKIPPED"
+        ]
+
+        def mean(values: list[float], digits: int = 1) -> float:
+            return round(sum(values) / len(values), digits) if values else 0.0
+
+        avg_lat = mean([r.latency_seconds for r in attempted], 3)
+        avg_sc_cov = mean([r.syscall_coverage_pct for r in attempted])
+        anti_debug_rate = mean([100.0 if r.anti_debug_bypassed else 0.0 for r in anti_debug])
+        net_rate = mean([r.network_detection_rate_pct for r in attempted])
+        containment_rate = mean(
+            [100.0 if r.seccomp_containment_verified else 0.0 for r in attempted]
         )
 
         total_duration = round(time.perf_counter() - start_time, 3)
@@ -248,4 +287,8 @@ class DynamicSandboxBenchmarkRunner:
             containment_enforcement_rate_pct=containment_rate,
             target_results=results,
             total_duration_seconds=total_duration,
+            skipped_count=skipped_count,
+            unverified_count=unverified_count,
+            simulated_count=simulated_count,
+            anti_debug_target_count=len(anti_debug),
         )

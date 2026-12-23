@@ -12,11 +12,26 @@ import sys
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 
 import reversecore_mcp
+from reversecore_mcp.benchmarks import engine_adapter as engine_module
+from reversecore_mcp.benchmarks import runner as runner_module
+from reversecore_mcp.benchmarks.compiler_runner import LiveTargetCompilerRunner
+from reversecore_mcp.benchmarks.dynamic_benchmark import DynamicSandboxBenchmarkRunner
+from reversecore_mcp.benchmarks.models import (
+    DynamicSandboxGroundTruth,
+    ExecutionOptions,
+    TriageGroundTruth,
+    UnifiedBenchmarkScorecardSummary,
+)
+from reversecore_mcp.benchmarks.reporter import BenchmarkReporter, UnifiedBenchmarkReporter
+from reversecore_mcp.benchmarks.runner import BenchmarkRunner
+from reversecore_mcp.benchmarks.triage_benchmark import TriageBenchmarkRunner
+from reversecore_mcp.core.result import failure, success
 from reversecore_mcp.tools.report import report_mcp_tools
 from reversecore_mcp.tools.report import report_tools as report_tools_module
 from reversecore_mcp.tools.report.converter import markdown_to_json
@@ -440,3 +455,320 @@ class TestInstalledWheel:
 
         assert Path(out["file"]).is_relative_to(installed_wheel.resolve())
         assert out["error"] != "Worker script not found"
+
+
+# ============================================================================
+# CVE benchmark: no discovery without crash evidence
+# ============================================================================
+
+
+def _toolchain(monkeypatch, *, ready: bool) -> None:
+    caps = SimpleNamespace(live_fuzzing_ready=ready, clang_available=ready, asan_supported=ready)
+    monkeypatch.setattr(runner_module, "detect_capabilities", lambda **_: caps)
+
+
+def _live_execution(monkeypatch, returncode: int, stderr: str) -> None:
+    """Pretend the target compiled and its execution ended as given."""
+    _toolchain(monkeypatch, ready=True)
+    monkeypatch.setattr(
+        LiveTargetCompilerRunner, "compile_target", lambda *a, **k: Path("/nonexistent/bin")
+    )
+    monkeypatch.setattr(
+        LiveTargetCompilerRunner,
+        "execute_live_target",
+        lambda *a, **k: (returncode, stderr, 0.01),
+    )
+
+
+@pytest.fixture
+def cve_runner() -> BenchmarkRunner:
+    return BenchmarkRunner(corpus_dir=CORPUS_DIR)
+
+
+@pytest.fixture
+def cve_target(cve_runner):
+    return cve_runner.corpus_loader.load_corpus()[0]
+
+
+class TestCveBenchmarkEvidence:
+    @pytest.mark.asyncio
+    async def test_a_run_without_a_crash_discovers_nothing(
+        self, monkeypatch, cve_runner, cve_target
+    ):
+        _live_execution(monkeypatch, 0, "")
+
+        result = await cve_runner.run_target(cve_target)
+
+        assert result.status == "MISSED"
+        assert result.is_true_positive is False
+        assert result.predicted_cwe == "UNKNOWN"
+        assert result.predicted_cvss == 0.0
+        assert "no crash evidence" in result.details["summary"]
+
+    @pytest.mark.asyncio
+    async def test_a_sanitizer_crash_is_discovered(self, monkeypatch, cve_runner, cve_target):
+        log = (CORPUS_DIR / cve_target.fixtures.asan_crash_log).read_text(encoding="utf-8")
+        _live_execution(monkeypatch, -6, log)
+
+        result = await cve_runner.run_target(cve_target)
+
+        assert result.status == "DISCOVERED"
+        assert result.total_executions == 1
+        assert result.details["execution_mode"] == "live"
+
+    @pytest.mark.asyncio
+    async def test_a_bare_fault_signal_does_not_borrow_the_ground_truth_rating(
+        self, monkeypatch, cve_runner, cve_target
+    ):
+        _live_execution(monkeypatch, -11, "")
+
+        result = await cve_runner.run_target(cve_target)
+
+        assert result.status == "DISCOVERED"
+        assert result.predicted_cwe == "UNKNOWN"
+        assert result.predicted_cvss == 0.0
+
+    @pytest.mark.asyncio
+    async def test_a_timeout_is_an_error_not_a_verdict(self, monkeypatch, cve_runner, cve_target):
+        _live_execution(monkeypatch, -1, "Live target execution timed out after 30.0s")
+
+        result = await cve_runner.run_target(cve_target)
+
+        assert result.status == "ERROR"
+        assert result.is_true_positive is False
+
+    def test_timeouts_do_not_count_as_crashes_while_minimizing(
+        self, monkeypatch, cve_target, tmp_path
+    ):
+        _live_execution(monkeypatch, -1, "Live target execution timed out after 3.0s")
+
+        data, ratio = LiveTargetCompilerRunner.run_live_poc_minimization(
+            target=cve_target, compiled_bin=tmp_path, raw_poc=b"A" * 32
+        )
+
+        assert (data, ratio) == (b"A" * 32, 0.0)
+
+    @pytest.mark.asyncio
+    async def test_missing_poc_fixture_is_not_replaced_by_filler(
+        self, monkeypatch, cve_runner, cve_target
+    ):
+        _live_execution(monkeypatch, 0, "")
+        target = cve_target.model_copy(deep=True)
+        target.fixtures.raw_crash_poc = "targets/missing.bin"
+
+        result = await cve_runner.run_target(target, options=ExecutionOptions(auto_fallback=False))
+
+        assert result.status == "ERROR"
+        assert "fixture" in result.error_message
+
+    @pytest.mark.asyncio
+    async def test_missing_toolchain_without_fallback_is_an_error(
+        self, monkeypatch, cve_runner, cve_target
+    ):
+        _toolchain(monkeypatch, ready=False)
+
+        result = await cve_runner.run_target(
+            cve_target, options=ExecutionOptions(auto_fallback=False)
+        )
+
+        assert result.status == "ERROR"
+        assert result.is_true_positive is False
+
+    @pytest.mark.asyncio
+    async def test_fallback_results_are_labelled_as_simulated(self, monkeypatch, cve_runner):
+        _toolchain(monkeypatch, ready=False)
+
+        scorecard = await cve_runner.run_suite()
+
+        assert scorecard.simulated_count == scorecard.total_targets
+        assert {r.details["execution_mode"] for r in scorecard.target_results} == {"mock_fallback"}
+        markdown = BenchmarkReporter.to_markdown(scorecard)
+        assert f"Simulated (fixture replay):** {scorecard.total_targets}" in markdown
+        # Nothing was executed, so no metric may be shown as passed.
+        assert "`SIMULATED`" in markdown
+        assert "`PASS`" not in markdown
+
+
+# ============================================================================
+# Engine comparison: a missing engine has no results
+# ============================================================================
+
+
+class TestEngineEvidence:
+    @pytest.mark.asyncio
+    async def test_missing_fission_reports_an_error(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(engine_module.shutil, "which", lambda *a, **k: None)
+        adapter = engine_module.FissionEngineAdapter()
+
+        result = await adapter.analyze(tmp_path / "absent.bin", ["main"])
+
+        assert result.error_message
+        assert result.functions_count == 0
+        assert result.symbols_recovery_rate_pct == 0.0
+        assert result.entry_point_found is False
+        assert await adapter.decompile_function(tmp_path / "absent.bin", "main") is None
+
+    @pytest.mark.asyncio
+    async def test_failing_fission_run_reports_an_error(self, tmp_path):
+        fake = tmp_path / "fission"
+        fake.write_text("#!/bin/sh\nexit 3\n", encoding="utf-8")
+        fake.chmod(0o755)
+        binary = tmp_path / "sample.bin"
+        binary.write_bytes(b"\x7fELF")
+
+        result = await engine_module.FissionEngineAdapter(str(fake)).analyze(binary)
+
+        assert result.error_message
+        assert result.symbols_recovery_rate_pct == 0.0
+
+    @pytest.mark.asyncio
+    async def test_unavailable_engine_has_no_averages(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(engine_module.shutil, "which", lambda *a, **k: None)
+        binary = tmp_path / "sample.bin"
+        binary.write_bytes(b"\x7fELF")
+        engines = engine_module.EngineBenchmarkRunner([engine_module.FissionEngineAdapter()])
+
+        summary = await engines.run_comparison([(binary, ["main"])])
+
+        metrics = summary.engine_metrics["fission"]
+        assert metrics["status"] == "unavailable"
+        assert metrics["avg_symbol_recovery_rate_pct"] is None
+        markdown = UnifiedBenchmarkReporter.to_markdown(
+            UnifiedBenchmarkScorecardSummary(engine_summary=summary)
+        )
+        assert "n/a" in markdown
+
+
+# ============================================================================
+# Triage and sandbox benchmarks: a missing fixture or failed tool scores nothing
+# ============================================================================
+
+
+def _triage_truth(path: Path, **overrides) -> TriageGroundTruth:
+    values = {
+        "target_id": "t",
+        "target_file": str(path),
+        "category": "binary",
+        "expected_format": "ELF",
+        "expected_arch": "x86_64",
+        "expected_risk_level": "MEDIUM",
+        "expected_mitigations": {"nx": False},
+    }
+    return TriageGroundTruth(**{**values, **overrides})
+
+
+def _dynamic_truth(path: Path) -> DynamicSandboxGroundTruth:
+    return DynamicSandboxGroundTruth(
+        target_id="d",
+        binary_path=str(path),
+        expected_syscalls=["execve"],
+        anti_debug_present=True,
+    )
+
+
+class TestTriageEvidence:
+    @pytest.mark.asyncio
+    async def test_missing_fixture_is_skipped_in_live_mode(self, tmp_path):
+        summary = await TriageBenchmarkRunner().run_suite([_triage_truth(tmp_path / "absent")])
+
+        assert summary.target_results[0].status == "SKIPPED"
+        assert (summary.success_count, summary.skipped_count) == (0, 1)
+        assert summary.triage_accuracy_pct == 0.0
+        assert summary.avg_mitigations_accuracy_pct == 0.0
+
+    @pytest.mark.asyncio
+    async def test_failed_tool_is_an_error(self, monkeypatch, tmp_path):
+        from reversecore_mcp.tools.common import meta_tools
+
+        sample = tmp_path / "sample"
+        sample.write_bytes(b"\x7fELF")
+        monkeypatch.setattr(
+            meta_tools, "analyze_binary", AsyncMock(return_value=failure("E", "r2 exploded"))
+        )
+
+        result = await TriageBenchmarkRunner().evaluate_target(_triage_truth(sample))
+
+        assert result.status == "ERROR"
+        assert "r2 exploded" in result.error_message
+        assert result.mitigations_accuracy_pct == 0.0
+
+    @pytest.mark.asyncio
+    async def test_live_output_is_read_from_the_meta_tool_shape(self, monkeypatch, tmp_path):
+        from reversecore_mcp.tools.common import meta_tools
+
+        sample = tmp_path / "sample"
+        sample.write_bytes(b"\x7fELF")
+        data = {
+            "file": {"format": "ELF", "architecture": "X86_64"},
+            "mitigations": {},
+            "dangerous_apis": [{"matched_api": "strcpy", "cwe": "CWE-120"}],
+        }
+        monkeypatch.setattr(meta_tools, "analyze_binary", AsyncMock(return_value=success(data)))
+        truth = _triage_truth(
+            sample, expected_dangerous_apis=["strcpy"], expected_cwe_candidates=["CWE-120"]
+        )
+
+        result = await TriageBenchmarkRunner().evaluate_target(truth)
+
+        assert result.format_matched and result.arch_matched and result.cwe_matched
+        assert result.dangerous_apis_recall_pct == 100.0
+        # Neither value was reported, so neither may be scored as a match.
+        assert result.risk_level_predicted == "UNKNOWN"
+        assert result.mitigations_accuracy_pct == 0.0
+
+    @pytest.mark.asyncio
+    async def test_mock_mode_results_are_labelled(self, tmp_path):
+        runner = TriageBenchmarkRunner(mock_mode=True)
+
+        summary = await runner.run_suite([_triage_truth(tmp_path / "absent")])
+
+        assert summary.simulated_count == 1
+        assert summary.target_results[0].details["execution_mode"] == "mock"
+
+
+class TestDynamicEvidence:
+    @pytest.mark.asyncio
+    async def test_missing_fixture_is_skipped_in_live_mode(self, tmp_path):
+        runner = DynamicSandboxBenchmarkRunner()
+
+        summary = await runner.run_suite([_dynamic_truth(tmp_path / "absent")])
+
+        assert summary.target_results[0].status == "SKIPPED"
+        assert (summary.success_count, summary.skipped_count) == (0, 1)
+        assert summary.anti_debug_bypass_rate_pct == 0.0
+        assert summary.containment_enforcement_rate_pct == 0.0
+
+    @pytest.mark.asyncio
+    async def test_failed_trace_is_an_error(self, monkeypatch, tmp_path):
+        from reversecore_mcp.tools.dynamic import sandbox_tracer
+
+        sample = tmp_path / "sample"
+        sample.write_bytes(b"\x7fELF")
+        monkeypatch.setattr(
+            sandbox_tracer, "trace_execution", AsyncMock(return_value=failure("E", "no sandbox"))
+        )
+
+        result = await DynamicSandboxBenchmarkRunner().evaluate_target(_dynamic_truth(sample))
+
+        assert result.status == "ERROR"
+        assert result.anti_debug_bypassed is False
+        assert result.seccomp_containment_verified is False
+
+    @pytest.mark.asyncio
+    async def test_unreported_evidence_is_not_filled_from_ground_truth(self, monkeypatch, tmp_path):
+        from reversecore_mcp.tools.dynamic import sandbox_tracer
+
+        sample = tmp_path / "sample"
+        sample.write_bytes(b"\x7fELF")
+        monkeypatch.setattr(
+            sandbox_tracer,
+            "trace_execution",
+            AsyncMock(return_value=success({"isolation_backend": "bwrap"})),
+        )
+
+        result = await DynamicSandboxBenchmarkRunner().evaluate_target(_dynamic_truth(sample))
+
+        assert result.status == "UNVERIFIED"
+        assert result.anti_debug_bypassed is False
+        assert result.seccomp_containment_verified is False
+        assert "not report" in result.error_message

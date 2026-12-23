@@ -256,6 +256,9 @@ class ScoringEngine:
         tp_count = len(tp_results)
         missed_count = sum(1 for r in results if r.status == "MISSED")
         error_count = sum(1 for r in results if r.status in ("ERROR", "TIMEOUT"))
+        simulated_count = sum(
+            1 for r in results if str(r.details.get("execution_mode", "")).startswith("mock")
+        )
 
         tpr_pct = round((tp_count / total) * 100.0, 1)
 
@@ -361,6 +364,7 @@ class ScoringEngine:
             discovered_count=tp_count,
             missed_count=missed_count,
             error_count=error_count,
+            simulated_count=simulated_count,
             discovery_rate_tpr_pct=tpr_pct,
             mean_time_to_crash_seconds=mean_ttc,
             avg_throughput_exec_per_sec=avg_throughput,

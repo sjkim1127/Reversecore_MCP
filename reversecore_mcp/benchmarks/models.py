@@ -235,6 +235,8 @@ class BenchmarkScorecardSummary:
     target_results: list[TargetEvaluationResult] = field(default_factory=list)
     execution_timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     total_duration_seconds: float = 0.0
+    # Results replayed from fixtures instead of observed by running a target
+    simulated_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize scorecard summary to a dictionary."""
@@ -374,7 +376,7 @@ class TriageTargetResult:
 
     target_id: str
     target_file: str
-    status: str  # "SUCCESS", "MISMATCH", "ERROR", "TIMEOUT"
+    status: str  # "SUCCESS", "MISMATCH", "ERROR", "TIMEOUT", "SKIPPED"
     latency_seconds: float
     format_matched: bool
     arch_matched: bool
@@ -410,6 +412,10 @@ class TriageScorecardSummary:
     target_results: list[TriageTargetResult] = field(default_factory=list)
     execution_timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     total_duration_seconds: float = 0.0
+    # Targets whose fixture is missing; left out of every rate and average
+    skipped_count: int = 0
+    # Results produced from the ground truth itself (mock mode)
+    simulated_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize scorecard summary to a dictionary."""
@@ -456,7 +462,7 @@ class DynamicSandboxTargetResult:
     """Evaluation result for dynamic sandboxing of a single target."""
 
     target_id: str
-    status: str  # "SUCCESS", "CONTAINED", "ERROR", "TIMEOUT"
+    status: str  # "SUCCESS", "CONTAINED", "ERROR", "TIMEOUT", "SKIPPED", "UNVERIFIED"
     isolation_backend: str  # "bwrap", "host", "mock"
     latency_seconds: float
     syscalls_captured_count: int
@@ -488,6 +494,13 @@ class DynamicSandboxScorecardSummary:
     target_results: list[DynamicSandboxTargetResult] = field(default_factory=list)
     execution_timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     total_duration_seconds: float = 0.0
+    # Targets whose fixture is missing; left out of every rate and average
+    skipped_count: int = 0
+    # Traced targets for which the tool did not report the evidence to check
+    unverified_count: int = 0
+    # Results produced from the ground truth itself (mock mode)
+    simulated_count: int = 0
+    anti_debug_target_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize scorecard summary to a dictionary."""
