@@ -42,9 +42,9 @@ def vol_pslist_json():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_memory_list_symbols_success(tmp_dump):
-    """Happy path: vol --info returns symbol table information."""
+    """Happy path: isfinfo returns symbol table information."""
     mock_result = MagicMock()
-    mock_result.stdout = "Available symbols:\n  windows.ntkrnlmp\n  linux.vmlinux\n"
+    mock_result.stdout = '[{"URI": "file:///symbols/linux/vmlinux.json.xz", "__children": []}]'
     mock_result.stderr = ""
     mock_result.returncode = 0
 
@@ -140,7 +140,10 @@ async def test_memory_analyze_preserves_explicit_os_namespace(tmp_dump, plugin):
 
     assert result.status == "success"
     assert result.data["plugin"] == plugin
-    mock_run.assert_awaited_once_with(str(Path(tmp_dump)), plugin, None, global_args=None)
+    output_dir = mock_run.await_args.kwargs["global_args"][1]
+    mock_run.assert_awaited_once_with(
+        str(Path(tmp_dump)), plugin, None, global_args=["-o", output_dir]
+    )
 
 
 @pytest.mark.unit

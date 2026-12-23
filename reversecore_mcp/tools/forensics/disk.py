@@ -36,6 +36,17 @@ _MAX_OUTPUT_LINE_BYTES = 65_536
 # Sleuth Kit as another image segment or as an option.
 _INODE_PATTERN = re.compile(r"^[0-9]+(?:-[0-9]+){0,2}\Z")
 
+# One `fls` entry: "[++ ]name_type/meta_type [* ]inode[(realloc)]:<TAB>name", where
+# "+" marks the depth in a recursive listing and "*" marks a deleted entry.
+_FLS_LINE_PATTERN = re.compile(
+    r"^(?:(?P<depth>\++)\s+)?"
+    r"(?P<name_type>[A-Za-z-])/(?P<meta_type>[A-Za-z-])\s+"
+    r"(?P<deleted>\*\s+)?"
+    r"(?P<inode>[0-9]+(?:-[0-9]+){0,2})"
+    r"(?P<realloc>\(realloc\))?"
+    r":(?:\t| *)(?P<name>.*)$"
+)
+
 
 # Sleuth Kit CLI binary names
 def _check_tsk_available() -> bool:
@@ -154,7 +165,8 @@ async def disk_list_files(
     Args:
         image_path: Path to the disk or filesystem image file.
         directory: Directory path within the image to list (default: root '/').
-        include_deleted: If True, also show deleted/unallocated files (marked with '*').
+        include_deleted: If True, also show deleted/unallocated files. If False, list
+            allocated files only.
         offset: Partition start offset in sectors (from disk_list_partition output).
             Leave None if image_path is a filesystem image (not a full disk image).
         recursive: If True, recursively list all subdirectories.
@@ -162,6 +174,10 @@ async def disk_list_files(
 
     Returns:
         ToolResult with file listing including allocation status and inode numbers.
+        Each entry has name, inode, is_directory, deleted, type, depth (nesting level
+        in a recursive listing) and realloc. A realloc entry is a deleted name whose
+        metadata now belongs to another file, so recovering its inode returns that
+        file's content. unparsed_count counts fls lines that could not be read.
 
     Example:
         >>> result = await disk_list_files("/app/workspace/disk.img", offset=2048)
@@ -183,8 +199,8 @@ async def disk_list_files(
         )
 
     cmd = ["fls"]
-    if include_deleted:
-        cmd.append("-a")  # show all (including deleted)
+    if not include_deleted:
+        cmd.append("-u")  # allocated (undeleted) entries only
     if recursive:
         cmd.append("-r")  # recursive
     if offset is not None:
@@ -198,31 +214,33 @@ async def disk_list_files(
     files: list[dict[str, Any]] = []
     total_count = 0
     deleted_count = 0
+    unparsed_count = 0
     entry_limit = min(max(limit, 0), _MAX_RETURNED_ENTRIES)
 
     def add_file(line: str, line_truncated: bool) -> None:
-        nonlocal total_count, deleted_count
-        if line_truncated:
+        nonlocal total_count, deleted_count, unparsed_count
+        line = line.rstrip("\r")
+        if line_truncated or not line.strip():
             return
-        deleted = line.startswith("*")
-        clean_line = line.lstrip("* ").strip()
-        parts = clean_line.split(None, 2)
-        if len(parts) < 3:
+        match = _FLS_LINE_PATTERN.match(line)
+        if match is None:
+            unparsed_count += 1
             return
-        type_part = parts[0]
-        inode_part = parts[1].rstrip(":")
-        name = parts[2]
-        is_dir = type_part.startswith("d")
+        deleted = match["deleted"] is not None
+        name_type, meta_type = match["name_type"], match["meta_type"]
+        kind = meta_type if name_type == "-" else name_type
         total_count += 1
         deleted_count += int(deleted)
         if len(files) < entry_limit:
             files.append(
                 {
-                    "name": name,
-                    "inode": inode_part,
-                    "is_directory": is_dir,
+                    "name": match["name"],
+                    "inode": match["inode"],
+                    "is_directory": kind in ("d", "V"),  # "V" is a virtual directory
                     "deleted": deleted,
-                    "type": type_part,
+                    "type": f"{name_type}/{meta_type}",
+                    "depth": len(match["depth"] or ""),
+                    "realloc": match["realloc"] is not None,
                 }
             )
 
@@ -241,6 +259,12 @@ async def disk_list_files(
             f"fls failed (exit {rc}): {stderr.strip()}",
             hint="Check offset with disk_list_partition or verify image integrity.",
         )
+    if unparsed_count and not total_count:
+        return failure(
+            "TSK_PARSE_ERROR",
+            f"Could not read any of the {unparsed_count} lines printed by fls",
+            hint="Check that the installed Sleuth Kit prints the standard fls listing format.",
+        )
 
     return success(
         {
@@ -249,10 +273,13 @@ async def disk_list_files(
             "files": files,
             "total_count": total_count,
             "deleted_count": deleted_count,
+            "unparsed_count": unparsed_count,
             "truncated": (
                 output_limit_reached or line_truncated or rc != 0 or total_count > len(files)
             ),
-            "count_complete": not output_limit_reached and not line_truncated and rc == 0,
+            "count_complete": (
+                not output_limit_reached and not line_truncated and rc == 0 and not unparsed_count
+            ),
         }
     )
 
@@ -560,14 +587,15 @@ async def disk_hash_verify(
             hint="Use 'sha256', 'sha1', or 'md5'.",
         )
 
-    hash_obj = hashlib.new(algorithm)
-    chunk_size = 1024 * 1024  # 1 MB chunks
+    def compute_digest() -> str:
+        hash_obj = hashlib.new(algorithm)
+        with validated.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                hash_obj.update(chunk)
+        return hash_obj.hexdigest()
 
-    with validated.open("rb") as f:
-        while chunk := f.read(chunk_size):
-            hash_obj.update(chunk)
-
-    computed = hash_obj.hexdigest()
+    # Disk images can be many gigabytes: hash off the event loop.
+    computed = await asyncio.to_thread(compute_digest)
     verified = expected_hash is None or computed.lower() == expected_hash.lower()
 
     return success(

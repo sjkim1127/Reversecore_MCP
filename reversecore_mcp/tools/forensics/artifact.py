@@ -6,9 +6,12 @@ Generates comprehensive forensics reports in the standard MCP report format.
 """
 
 import datetime
+import ipaddress
 import math
 import re
+from collections.abc import Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
@@ -16,7 +19,7 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import get_workspace_config
-from reversecore_mcp.tools.malware.ioc_tools import extract_iocs
+from reversecore_mcp.tools.malware.ioc_tools import MAX_IOC_RESULTS_PER_CATEGORY, extract_iocs
 
 logger = get_logger(__name__)
 
@@ -38,6 +41,54 @@ ARTIFACT_TYPES = {
 }
 _EVENT_TIMESTAMP_FIELDS = ("timestamp", "mtime", "ctime", "atime", "crtime", "time")
 _YARA_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+
+# extract_iocs drops lines from inputs over 100 KiB, so it is fed smaller chunks.
+_IOC_CHUNK_CHARS = 100_000
+# Artifact types whose value may be a bare domain name.
+_DOMAIN_ARTIFACT_TYPES = frozenset({"url", "dns_query", "dga_domain"})
+_DOMAIN_PATTERN = re.compile(
+    r"(?=.{4,253}\Z)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]*[a-z0-9]\Z"
+)
+_IP_WITH_PORT_PATTERN = re.compile(r"(?:\[(?P<v6>[^\]]+)\]|(?P<v4>[0-9.]+)):[0-9]{1,5}\Z")
+
+
+def _iter_chunks(lines: list[str]) -> Iterator[str]:
+    """Join lines into chunks that extract_iocs scans in full."""
+    chunk: list[str] = []
+    size = 0
+    for line in lines:
+        if chunk and size + len(line) > _IOC_CHUNK_CHARS:
+            yield "\n".join(chunk)
+            chunk, size = [], 0
+        chunk.append(line)
+        size += len(line) + 1
+    if chunk:
+        yield "\n".join(chunk)
+
+
+def _ip_indicator(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an artifact value that is an IP address, optionally followed by a port."""
+    match = _IP_WITH_PORT_PATTERN.match(value)
+    if match:
+        value = match["v6"] or match["v4"]
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _normalize_domain(value: str) -> str:
+    """Compare domain names case-insensitively and without the root dot."""
+    return value.strip().rstrip(".").lower()
+
+
+def _url_host(url: str) -> str | None:
+    """Return the normalized host of a URL, or None if it has none."""
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return None
+    return _normalize_domain(host) if host else None
 
 
 def _escape_yara_string(value: str) -> str:
@@ -245,17 +296,23 @@ async def artifact_correlate_ioc(
     """Correlate collected forensic artifacts against IoC patterns.
 
     Runs IoC extraction patterns (IP, URL, hash, CVE, registry) against all
-    artifact values to automatically enrich them with threat intelligence signals.
-    Uses the existing ``extract_iocs`` infrastructure from the malware module.
+    artifacts and tags those whose value is itself an indicator. This is offline
+    pattern matching: no threat-intelligence lookup is performed, so a tag means
+    "this is an indicator to check", not "this is known to be malicious".
+    Domains and URL hosts are compared exactly.
 
     Args:
         artifacts: List of normalized artifacts (from ``artifact_collect`` output).
         check_ips: Extract and flag suspicious IP addresses.
-        check_domains: Extract and flag suspicious domains.
+        check_domains: Extract and flag URLs and domains. A bare domain is flagged
+            when the artifact type is url, dns_query or dga_domain, or when a URL
+            in the artifacts has that host.
         check_hashes: Extract and flag file hashes (MD5/SHA1/SHA256).
 
     Returns:
         ToolResult with enriched artifacts, matched IoC indicators, and risk summary.
+        partial_analysis is True when some input was too large to scan in full;
+        risk_level is then UNKNOWN unless something was flagged.
 
     Example:
         >>> result = await artifact_correlate_ioc(artifacts)
@@ -264,52 +321,83 @@ async def artifact_correlate_ioc(
     if not artifacts:
         return failure("EMPTY_INPUT", "No artifacts to correlate")
 
-    # Collect all artifact values into one text blob for IoC extraction
-    combined_text = "\n".join(
-        str(a.get("value", "")) + " " + str(a.get("metadata", "")) for a in artifacts
-    )
+    lines = [str(a.get("value", "")) + " " + str(a.get("metadata", "")) for a in artifacts]
 
-    ioc_result = extract_iocs(
-        text=combined_text,
-        extract_ips=check_ips,
-        extract_urls=check_domains,
-        extract_hashes=check_hashes,
-        extract_emails=False,
-        extract_bitcoin=False,
-        extract_others=True,
-        limit=500,
-    )
+    ioc_ips: set[str] = set()
+    ioc_urls: set[str] = set()
+    ioc_hashes: set[str] = set()
+    partial_analysis = False
 
-    if ioc_result.status == "error":
-        return failure("IOC_EXTRACTION_FAILED", str(ioc_result))
+    for chunk in _iter_chunks(lines):
+        ioc_result = extract_iocs(
+            text=chunk,
+            extract_ips=check_ips,
+            extract_urls=check_domains,
+            extract_hashes=check_hashes,
+            extract_emails=False,
+            extract_bitcoin=False,
+            extract_others=True,
+            limit=MAX_IOC_RESULTS_PER_CATEGORY,
+        )
+        if ioc_result.status == "error":
+            return failure("IOC_EXTRACTION_FAILED", str(ioc_result))
 
-    ioc_data = ioc_result.data if isinstance(ioc_result.data, dict) else {}
+        ioc_data = ioc_result.data if isinstance(ioc_result.data, dict) else {}
+        ioc_ips.update(ioc_data.get("ipv4", []))
+        ioc_urls.update(ioc_data.get("urls", []))
+        for key in ("md5", "sha1", "sha256"):
+            ioc_hashes.update(ioc_data.get(key, []))
 
-    # Enrich each artifact
-    all_ioc_ips: set[str] = set(ioc_data.get("ips", []))
-    all_ioc_urls: set[str] = set(ioc_data.get("urls", []))
-    all_ioc_hashes: set[str] = set(
-        ioc_data.get("md5_hashes", [])
-        + ioc_data.get("sha1_hashes", [])
-        + ioc_data.get("sha256_hashes", [])
-    )
+        metadata = getattr(ioc_result, "metadata", None)
+        if (isinstance(metadata, dict) and metadata.get("partial_analysis")) or any(
+            len(found) >= MAX_IOC_RESULTS_PER_CATEGORY for found in ioc_data.values()
+        ):
+            partial_analysis = True
+
+    url_domains = {
+        host for url in ioc_urls if (host := _url_host(url)) and _ip_indicator(host) is None
+    }
+    declared_domains: set[str] = set()
+    if check_domains:
+        for artifact in artifacts:
+            domain = _normalize_domain(str(artifact.get("value", "")))
+            if artifact.get("type") in _DOMAIN_ARTIFACT_TYPES and _DOMAIN_PATTERN.match(domain):
+                declared_domains.add(domain)
+    ioc_domains = url_domains | declared_domains
+    known_hashes = {h.lower() for h in ioc_hashes}
 
     enriched = []
     for artifact in artifacts:
-        val = str(artifact.get("value", ""))
+        val = str(artifact.get("value", "")).strip()
         ioc_tags: list[str] = []
 
-        if check_ips and val in all_ioc_ips:
-            ioc_tags.append("IP_IOC")
-        if check_domains and any(val in url for url in all_ioc_urls):
+        address = _ip_indicator(val) if check_ips else None
+        if address is not None:
+            if address.version == 6:  # extract_iocs only finds IPv4
+                ioc_ips.add(str(address))
+            if str(address) in ioc_ips:
+                ioc_tags.append("IP_IOC")
+        if check_domains and (
+            val in ioc_urls
+            or _normalize_domain(val) in ioc_domains
+            or ("://" in val and _url_host(val) in ioc_domains)
+        ):
             ioc_tags.append("URL_IOC")
-        if check_hashes and val.lower() in {h.lower() for h in all_ioc_hashes}:
+        if check_hashes and val.lower() in known_hashes:
             ioc_tags.append("HASH_IOC")
 
         enriched.append({**artifact, "ioc_tags": ioc_tags, "flagged": bool(ioc_tags)})
 
     flagged = [a for a in enriched if a["flagged"]]
-    total_iocs = len(all_ioc_ips) + len(all_ioc_urls) + len(all_ioc_hashes)
+    total_iocs = (
+        len(ioc_ips) + len(ioc_urls) + len(ioc_hashes) + len(declared_domains - url_domains)
+    )
+    if len(flagged) > 10:
+        risk_level = "CRITICAL"
+    elif flagged:
+        risk_level = "HIGH"
+    else:
+        risk_level = "UNKNOWN" if partial_analysis else "LOW"
 
     return success(
         {
@@ -318,12 +406,18 @@ async def artifact_correlate_ioc(
             "flagged_artifacts": flagged,
             "flagged_count": len(flagged),
             "extracted_iocs": {
-                "ips": sorted(all_ioc_ips)[:100],
-                "urls": sorted(all_ioc_urls)[:100],
-                "hashes": sorted(all_ioc_hashes)[:50],
+                "ips": sorted(ioc_ips)[:100],
+                "urls": sorted(ioc_urls)[:100],
+                "hashes": sorted(ioc_hashes)[:50],
+                "domains": sorted(ioc_domains)[:100],
             },
             "total_ioc_count": total_iocs,
-            "risk_level": ("CRITICAL" if len(flagged) > 10 else "HIGH" if flagged else "LOW"),
+            "risk_level": risk_level,
+            "partial_analysis": partial_analysis,
+            "assessment_basis": (
+                "Pattern matching only: flagged values are IP, URL, domain or hash "
+                "indicators; no threat-intelligence lookup was performed."
+            ),
         }
     )
 
