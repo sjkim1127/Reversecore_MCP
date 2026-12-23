@@ -25,6 +25,7 @@ async-lru>=2.0.0
 aiosqlite>=0.19.0
 aiosmtplib>=5.1.2
 python-dotenv>=1.2.2
+tomli>=2.0.0; python_version < "3.11"
 arq>=0.25.0
 redis>=5.0.0
 pillow>=12.3.0; python_version < "3.11"
@@ -51,7 +52,7 @@ r2pipe>=1.9.8
 gitpython>=3.2.1
 pyasn1>=0.6.5
 angr>=9.3.4; python_version >= "3.12"
-flare-capa>=7.0.0
+flare-capa>=9.0.0
 
 # Visualization and CLI
 graphviz>=0.20.0
@@ -66,6 +67,7 @@ rich>=13.0.0
 python-magic>=0.4.27
 python-magic-bin; sys_platform == "win32"
 slowapi>=0.1.9
+limits>=3.2.0
 
 # Emulation harness generation and forensics
 python-afl>=0.7.3

@@ -56,6 +56,14 @@ reversecore-mcp
 }
 ```
 
+## Configuration notes
+
+- `run_capa` needs a [capa-rules](https://github.com/mandiant/capa-rules) checkout matching the installed capa version; no rules are shipped with the package or the image. Point `REVERSECORE_CAPA_RULES_PATH` at it (`REVERSECORE_CAPA_SIGNATURES_PATH` optionally adds FLIRT signatures).
+- `MCP_TRANSPORT` is `stdio` (default), `http`/`streamable-http` or `sse` (legacy).
+- In HTTP mode, set `MCP_API_KEY`. Without one, only loopback host names are accepted unless listed in `MCP_ALLOWED_HOSTS`.
+- Rate limiting needs the `http` extra and is tuned with `REVERSECORE_RATE_LIMIT` and `REVERSECORE_MCP_RATE_LIMIT`.
+- HTTP mode serves `/openapi.json`, but no `/docs` page.
+
 ## Capabilities
 
 - Static analysis, disassembly, decompilation, cross-references, and CFG recovery

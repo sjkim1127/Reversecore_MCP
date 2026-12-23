@@ -139,13 +139,13 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         "--fail-under-tpr",
         type=float,
         default=None,
-        help="Minimum required True Positive Rate percentage (e.g. 80.0).",
+        help="Minimum required True Positive Rate percentage (e.g. 80.0); modes 'cve' and 'all'.",
     )
     parser.add_argument(
         "--fail-under-cwe",
         type=float,
         default=None,
-        help="Minimum required CWE Exact Match Rate percentage.",
+        help="Minimum required CWE Exact Match Rate percentage; modes 'cve' and 'all'.",
     )
     parser.add_argument(
         "--verbose",
@@ -157,6 +157,15 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
 
 async def async_main(args: argparse.Namespace) -> int:
     """Main async benchmark execution routine."""
+    thresholds = (args.fail_under_tpr, args.fail_under_cwe)
+    if args.mode not in ("cve", "all") and any(value is not None for value in thresholds):
+        print(
+            "[-] --fail-under-tpr and --fail-under-cwe apply to CVE results; "
+            f"mode '{args.mode}' produces none.",
+            file=sys.stderr,
+        )
+        return 1
+
     corpus_path = Path(args.corpus_dir)
     if not corpus_path.exists():
         print(f"[-] Corpus error: directory not found at {corpus_path}", file=sys.stderr)
@@ -278,26 +287,6 @@ async def async_main(args: argparse.Namespace) -> int:
             )
             for fmt, path in saved.items():
                 print(f"[+] Saved {fmt.capitalize()} Report: {path}")
-
-        # Threshold checks
-        if (
-            args.fail_under_tpr is not None
-            and scorecard.discovery_rate_tpr_pct < args.fail_under_tpr
-        ):
-            print(
-                f"[-] Threshold failure: TPR {scorecard.discovery_rate_tpr_pct:.1f}% < {args.fail_under_tpr:.1f}%",
-                file=sys.stderr,
-            )
-            return 2
-        if (
-            args.fail_under_cwe is not None
-            and scorecard.cwe_exact_match_rate_pct < args.fail_under_cwe
-        ):
-            print(
-                f"[-] Threshold failure: CWE {scorecard.cwe_exact_match_rate_pct:.1f}% < {args.fail_under_cwe:.1f}%",
-                file=sys.stderr,
-            )
-            return 2
     else:
         # Unified Report
         md_report = UnifiedBenchmarkReporter.to_markdown(unified)
@@ -332,6 +321,22 @@ async def async_main(args: argparse.Namespace) -> int:
             )
             for fmt, path in saved.items():
                 print(f"[+] Saved Unified {fmt.capitalize()} Report: {path}")
+
+    # 6. Threshold checks, for every mode that produced CVE results
+    cve = unified.cve_summary
+    if cve:
+        if args.fail_under_tpr is not None and cve.discovery_rate_tpr_pct < args.fail_under_tpr:
+            print(
+                f"[-] Threshold failure: TPR {cve.discovery_rate_tpr_pct:.1f}% < {args.fail_under_tpr:.1f}%",
+                file=sys.stderr,
+            )
+            return 2
+        if args.fail_under_cwe is not None and cve.cwe_exact_match_rate_pct < args.fail_under_cwe:
+            print(
+                f"[-] Threshold failure: CWE {cve.cwe_exact_match_rate_pct:.1f}% < {args.fail_under_cwe:.1f}%",
+                file=sys.stderr,
+            )
+            return 2
 
     print("PASS: Benchmark evaluation completed successfully.")
     return 0

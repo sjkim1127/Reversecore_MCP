@@ -2,6 +2,8 @@
 
 Reversecore MCP is configured using environment variables. When the server boots, it uses Pydantic Settings to load, validate, and type-convert these variables. You can also place them in a `.env` file in the directory where you start the server.
 
+> **`.env` does not cover every variable.** The file is read by the settings loader (`reversecore_mcp/core/config.py`) and is not exported to the process environment. `ALLOWED_ORIGINS`, `REVERSECORE_RATE_LIMIT_STRICT`, `REVERSECORE_CAPA_RULES_PATH`, `REVERSECORE_CAPA_SIGNATURES_PATH` and the `REPORT_*` variables are read from the process environment only: export them, or set them in your MCP client's `env` block or with `docker run -e`.
+
 ---
 
 ## Environment Variables
@@ -23,11 +25,17 @@ Reversecore MCP is configured using environment variables. When the server boots
 
 | Environment Variable | Default | Description |
 |----------------------|---------|-------------|
-| `MCP_TRANSPORT` | `stdio` | Transport protocol to use: `stdio` (standard input/output, for Cursor/Claude Desktop) or `http` (Streamable HTTP server, endpoint `/mcp/`). |
+| `MCP_TRANSPORT` | `stdio` | `stdio` (standard input/output, for Cursor/Claude Desktop), `http` or its synonym `streamable-http` (Streamable HTTP server, endpoint `/mcp/`), or `sse` (legacy SSE server, endpoints `/mcp/sse` and `/mcp/messages`). Values are lower case; anything else stops the server at startup. |
 | `MCP_HOST` | `0.0.0.0` | Bind IP interface for the HTTP server. |
 | `MCP_PORT` | `8000` | Port on which the HTTP server listens. |
 | `MCP_API_KEY` | *(unset)* | An API key used to protect HTTP endpoints. If set, clients must include `X-API-Key: <key>` or `Authorization: Bearer <key>`. |
-| `REVERSECORE_RATE_LIMIT` | `60` | Maximum requests allowed per minute per client in HTTP transport mode. |
+| `MCP_ALLOWED_HOSTS` | Empty | Comma-separated host names, besides loopback and the bind address, accepted in the `Host` header when **no** `MCP_API_KEY` is set. Other names get `403` (protection against DNS rebinding). `*` disables the check. |
+| `ALLOWED_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated browser origins allowed by CORS. |
+| `REVERSECORE_RATE_LIMIT` | `60` | Maximum requests per minute per client address in HTTP transport mode, outside `/mcp`. |
+| `REVERSECORE_MCP_RATE_LIMIT` | 10 x `REVERSECORE_RATE_LIMIT` | The separate budget for `/mcp`, because one analysis takes many calls. |
+| `REVERSECORE_RATE_LIMIT_STRICT` | `false` | Rate limiting needs the `limits` package from the `http` extra (`pip install "reversecore-mcp[http]"`). Without it the server logs a warning and runs unlimited; set `true` to refuse to start instead. |
+
+HTTP mode serves no Swagger (`/docs`) or ReDoc (`/redoc`) pages. The API schema is at `/openapi.json`, behind the same access rules as the other endpoints; only the health probes are public.
 
 ### 🔍 Logging & Error Handling
 
@@ -48,6 +56,34 @@ Reversecore MCP is configured using environment variables. When the server boots
 | `REVERSECORE_LIEF_MAX_FILE_SIZE` | `1000000000` (1GB) | Safety limit in bytes for files parsed by the LIEF parser. |
 | `MAX_EMULATION_INSTRUCTIONS` | `1000` | Safety limit on instructions to execute during Radare2 ESIL emulation. |
 | `REVERSECORE_GHIDRA_MAX_PROJECTS` | `3` | Maximum number of Ghidra projects to cache for multi-malware analysis. |
+
+### CAPA Rules (`run_capa`, `run_capa_quick`)
+
+The CAPA tools need a [capa-rules](https://github.com/mandiant/capa-rules) directory. Neither the `flare-capa` package nor the Docker image ships one, so until it is configured the tools fail with `CAPA_RULES_NOT_FOUND`.
+
+| Environment Variable | Default | Description |
+|----------------------|---------|-------------|
+| `REVERSECORE_CAPA_RULES_PATH` | Unset | Directory of capa rules. Required in practice. |
+| `REVERSECORE_CAPA_SIGNATURES_PATH` | Unset | Optional FLIRT signature file or directory (`.sig`, `.pat`) used to recognise statically linked library code, for example the `sigs/` directory of the capa repository. |
+
+Check out the rules release that matches your installed capa version (`pip show flare-capa`):
+
+```bash
+git clone --depth 1 --branch v9.4.0 https://github.com/mandiant/capa-rules /opt/capa-rules
+export REVERSECORE_CAPA_RULES_PATH=/opt/capa-rules
+```
+
+With Docker, mount the checkout and pass the variable:
+
+```bash
+docker run -i --rm \
+  -v /path/to/your/samples:/app/workspace \
+  -v /opt/capa-rules:/app/capa-rules:ro \
+  -e REVERSECORE_WORKSPACE=/app/workspace \
+  -e REVERSECORE_CAPA_RULES_PATH=/app/capa-rules \
+  -e MCP_TRANSPORT=stdio \
+  ghcr.io/sjkim1127/reversecore_mcp:latest
+```
 
 ### 💾 Memory & Queue Infrastructure
 

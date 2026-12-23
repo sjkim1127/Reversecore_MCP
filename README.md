@@ -854,13 +854,13 @@ Runs a fresh, isolated container for every session:
 
 ## Configuration
 
-All settings can be provided via environment variables or a `.env` file (see [`.env.example`](.env.example)). Settings are managed via Pydantic BaseSettings with the `REVERSECORE_` prefix.
+Settings are provided as environment variables (see [`.env.example`](.env.example)). Most are managed by Pydantic BaseSettings and can also be put in a `.env` file; `ALLOWED_ORIGINS`, `REVERSECORE_RATE_LIMIT_STRICT`, `REVERSECORE_CAPA_*` and `REPORT_*` are read from the process environment only. See the [configuration guide](docs/getting-started/configuration.md).
 
 ### Core Settings
 
 | Variable | Default | Description |
 |---|---|---|
-| `MCP_TRANSPORT` | `stdio` | Transport mode: `stdio` or `http` |
+| `MCP_TRANSPORT` | `stdio` | Transport mode: `stdio`, `http` (same as `streamable-http`) or `sse` (legacy), in lower case |
 | `REVERSECORE_WORKSPACE` | `./` (cwd) | Analysis workspace directory |
 | `REVERSECORE_READ_DIRS` | `""` | Comma-separated list of additional read-only directories |
 | `REVERSECORE_STRICT_PATHS` | `false` | Raise errors for missing paths instead of warnings |
@@ -876,9 +876,23 @@ All settings can be provided via environment variables or a `.env` file (see [`.
 | `MCP_HOST` | `0.0.0.0` | Host interface to bind (auto-overrides to `127.0.0.1` if no API key) |
 | `MCP_PORT` | `8000` | Port for HTTP server |
 | `MCP_API_KEY` | *(unset)* | API key for HTTP authentication (`X-API-Key` or `Authorization: Bearer`) |
-| `REVERSECORE_RATE_LIMIT` | `60` | Max requests per minute (HTTP mode only, via slowapi) |
+| `MCP_ALLOWED_HOSTS` | `""` | Extra `Host` header names accepted when no API key is set (`*` disables the check) |
+| `REVERSECORE_RATE_LIMIT` | `60` | Max requests per minute per client outside `/mcp` (needs the `http` extra) |
+| `REVERSECORE_MCP_RATE_LIMIT` | 10 x rate limit | Max requests per minute per client for `/mcp` |
+| `REVERSECORE_RATE_LIMIT_STRICT` | `false` | Refuse to start if rate limiting is unavailable |
 | `MAX_UPLOAD_SIZE` | `100000000` | Maximum upload size (100 MB default) |
 | `FILE_RETENTION_MINUTES` | `1440` | Retention period for uploaded files (24h default) |
+
+HTTP mode has no `/docs` or `/redoc` page; the API schema is served at `/openapi.json`.
+
+### CAPA Settings
+
+`run_capa` needs a [capa-rules](https://github.com/mandiant/capa-rules) checkout matching the installed capa version. Neither the Python package nor the Docker image ships rules ([setup](docs/getting-started/configuration.md#capa-rules-run_capa-run_capa_quick)).
+
+| Variable | Default | Description |
+|---|---|---|
+| `REVERSECORE_CAPA_RULES_PATH` | *(unset)* | Directory of capa rules |
+| `REVERSECORE_CAPA_SIGNATURES_PATH` | *(unset)* | Optional FLIRT signature file or directory |
 
 ### Radare2 Settings
 
@@ -949,7 +963,7 @@ Security is implemented as defense-in-depth, with protections at multiple layers
 | **Timing-attack-safe auth** | `secrets.compare_digest()` for API key comparison (`web/auth.py`) |
 | **Restricted auth vectors** | Only `X-API-Key` and `Authorization: Bearer` headers accepted; no query params or cookies |
 | **Loopback-only fallback** | Without `MCP_API_KEY`, HTTP access restricted to `127.0.0.1` (`web/middleware.py`) |
-| **Rate limiting** | Configurable per-minute limits via slowapi |
+| **Rate limiting** | Configurable per-minute, per-client limits (`web/middleware.py`, `http` extra) |
 | **Security headers** | HSTS, X-Content-Type-Options, X-Frame-Options, CSP on all HTTP responses (`web/middleware.py`) |
 | **Minimized `/health`** | Public endpoint returns only `{"status": "alive"}`; details behind authentication (`web/endpoints.py`) |
 

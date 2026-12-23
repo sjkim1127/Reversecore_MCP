@@ -2557,6 +2557,7 @@ tomli==2.4.1 ; python_full_version < '3.11' \
     --hash=sha256:ff2983983d34813c1aeb0fa89091e76c3a22889ee83ab27c5eeb45100560c049
     # via
     #   -c requirements.txt
+    #   reversecore-mcp (pyproject.toml)
     #   cyclopts
 typer==0.26.8 \
     --hash=sha256:3512ca79ac5c11113414b36e80281b872884477722440691c89d1112e321a49c \
