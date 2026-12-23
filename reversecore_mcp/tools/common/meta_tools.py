@@ -96,6 +96,13 @@ _API_ALIASES: dict[str, str] = {
     "wsprintfW": "sprintf",
     "wvsprintfA": "vsprintf",
     "wvsprintfW": "vsprintf",
+    # MSVC's C runtime compiles the printf and scanf families into these
+    "stdio_common_vsprintf": "vsprintf",
+    "stdio_common_vswprintf": "vsprintf",
+    "stdio_common_vsscanf": "scanf",
+    "stdio_common_vfscanf": "scanf",
+    "stdio_common_vswscanf": "scanf",
+    "stdio_common_vfwscanf": "scanf",
     # glibc keeps these two even when the destination size is unknown
     "sprintf_chk": "sprintf",
     "vsprintf_chk": "vsprintf",
@@ -1023,8 +1030,13 @@ _CRASH_SIGNATURES = (
 # messages, Windows exceptions and backtrace frames
 _CRASH_MARKER_PATTERN = re.compile(
     r"sig(?:segv|abrt|bus|ill|fpe|trap)|\bsegv\b|segmentation fault|sanitizer|runtime error:"
+    r"|\bk[am]san\b|exc_bad_access|exc_crash|bus error|illegal instruction"
+    r"|floating point exception|^aborted(?:\s*\(|\s*$)|panicked at"
     r"|stack smashing|stack overflow|double free|free\(\): |malloc\(\): |core dumped"
-    r"|access violation|0xc0000005|^\s*#\d+\s+(?:0x[0-9a-f]+|\S+ \()",
+    r"|invalid pointer|invalid size|corrupted (?:size|double-linked|top size)"
+    r"|access violation|(?:0x|\b)c0000(?:005|374|409|0fd)\b"
+    r"|exception_(?:stack_overflow|access_violation|illegal_instruction)"
+    r"|^\s*#\d+\s+(?:0x[0-9a-f]+|\S+ \()",
     re.IGNORECASE | re.MULTILINE,
 )
 

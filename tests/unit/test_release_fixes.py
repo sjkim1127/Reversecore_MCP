@@ -265,3 +265,129 @@ async def test_harness_accepts_a_qualified_cpp_name(workspace_dir, patched_works
     result = await synthesize_fuzz_harness_impl(str(path), target_function="codec::Reader::parse")
 
     assert result.status == "success", result.message
+
+
+# ---------------------------------------------------------------------------
+# C++ functions by qualified name
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("target", "symbol"),
+    [
+        ("app::Widget::run", "app::Widget::run(char const*)"),
+        ("app::parse", "dbg.app::parse(char const*)"),
+        ("app::Widget::size", "app::Widget::size() const"),
+    ],
+)
+def test_qualified_cpp_name_matches_a_symbol_with_parameters(target, symbol):
+    assert r2_analysis._same_function_match(target, symbol) is not None
+
+
+def test_suggested_names_can_be_passed_back():
+    from reversecore_mcp.core.validators import validate_address_format
+
+    symbols = [
+        {
+            "name": "app::Widget::run(char const*)",
+            "flagname": "sym.app::Widget::run_char_const_",
+        }
+    ]
+
+    suggestions = r2_analysis._similar_symbol_names("Widget::run", symbols)
+
+    assert suggestions == ["sym.app::Widget::run_char_const_"]
+    for name in suggestions:
+        validate_address_format(name, "target_function")
+
+
+# ---------------------------------------------------------------------------
+# Reports: ended sessions survive a rollback and either spelling of a path
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def report_tools(tmp_path):
+    from reversecore_mcp.tools.report.report_tools import ReportTools, default_template_dir
+
+    return ReportTools(template_dir=default_template_dir(), output_dir=tmp_path / "reports")
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_which_session_ended_last(report_tools):
+    from reversecore_mcp.core import transaction
+
+    first = (await report_tools.start_session())["session_id"]
+    await report_tools.end_session()
+    with patch.object(transaction, "_get_report_tools", return_value=report_tools):
+        state = transaction._capture_report_state()
+        await report_tools.start_session()
+        await report_tools.end_session()
+        transaction._restore_report_state(state)
+
+    report = await report_tools.create_report()
+
+    assert report["session_id"] == first
+
+
+@pytest.mark.asyncio
+async def test_ended_session_is_found_by_either_spelling_of_the_sample(
+    report_tools, workspace_dir, patched_workspace_config
+):
+    sample = workspace_dir / "sample.bin"
+    sample.write_bytes(b"\x7fELF")
+    session = (await report_tools.start_session(sample_path="sample.bin"))["session_id"]
+    await report_tools.end_session()
+
+    report = await report_tools.create_report(sample_path=str(sample))
+
+    assert report["session_id"] == session
+
+
+# ---------------------------------------------------------------------------
+# Triage: UCRT imports and everyday crash messages
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("symbol", "api"),
+    [
+        ("imp.api-ms-win-crt-stdio-l1-1-0.dll___stdio_common_vsprintf", "vsprintf"),
+        ("imp.api-ms-win-crt-stdio-l1-1-0.dll___stdio_common_vsscanf", "scanf"),
+        ("__stdio_common_vfscanf", "scanf"),
+    ],
+)
+def test_ucrt_stdio_imports_are_dangerous_calls(symbol, api):
+    from reversecore_mcp.tools.common import meta_tools
+
+    assert api in meta_tools._match_apis([symbol], meta_tools._DANGEROUS_CALLS)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Thread 1, stop reason = EXC_BAD_ACCESS (code=1, address=0x0)",
+        "Bus error",
+        "Illegal instruction: 4",
+        "Floating point exception",
+        "Aborted",
+        "BUG: KASAN: use-after-free in kmem_cache_free",
+        "munmap_chunk(): invalid pointer",
+        "corrupted size vs. prev_size",
+        "Exception code: 0xC0000374",
+        "Exception code: c0000409",
+        "EXCEPTION_STACK_OVERFLOW",
+        "thread 'main' panicked at src/main.rs:4:5",
+    ],
+)
+def test_everyday_crash_messages_are_recognised(message):
+    from reversecore_mcp.tools.common import meta_tools
+
+    assert meta_tools._parse_crash_trace(message) is not None
+
+
+@pytest.mark.parametrize("text", ["sample.bin", "the upload was aborted by the user", "hello"])
+def test_ordinary_text_is_not_a_crash(text):
+    from reversecore_mcp.tools.common import meta_tools
+
+    assert meta_tools._parse_crash_trace(text) is None

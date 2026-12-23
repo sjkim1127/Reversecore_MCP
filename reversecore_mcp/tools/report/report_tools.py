@@ -28,7 +28,7 @@ import aiofiles
 import aiosmtplib
 
 from reversecore_mcp.core import json_utils
-from reversecore_mcp.core.exceptions import ValidationError
+from reversecore_mcp.core.exceptions import ReversecoreError, ValidationError
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.tools.report.email import (
     EmailConfig,
@@ -110,12 +110,20 @@ def default_template_dir() -> Path:
     return _PACKAGED_TEMPLATE_DIR
 
 
+def _resolve_sample(path: str) -> Path:
+    """Resolve a sample path as the tools that read it do: against the workspace."""
+    try:
+        return validate_file_path(path)
+    except ReversecoreError:
+        return Path(path).resolve()
+
+
 def _is_same_file(path: str, other: str | None) -> bool:
     """Whether two sample paths name the same file."""
     if other is None:
         return False
     try:
-        return Path(path).resolve() == Path(other).resolve()
+        return _resolve_sample(path) == _resolve_sample(other)
     except (OSError, RuntimeError, ValueError):
         return False
 

@@ -63,6 +63,7 @@ from reversecore_mcp.core.result import (
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import (
     _ADDRESS_PATTERN,  # OPTIMIZATION: Import pre-compiled pattern instead of duplicating
+    validate_address_format,
     validate_tool_parameters,
 )
 
@@ -413,6 +414,18 @@ def _fuzzy_match_symbol(target: str, symbol: str) -> tuple[float, str]:
     return (0.0, "none")
 
 
+_CPP_PARAMETERS = re.compile(r"\((?:[^()]|\([^()]*\))*\)(?:\s*const)?$")
+
+
+def _is_passable_name(name: str) -> bool:
+    """Whether a symbol name is accepted as ``target_function``."""
+    try:
+        validate_address_format(name, "target_function")
+    except ValidationError:
+        return False
+    return True
+
+
 def _same_function_match(target: str, symbol: str) -> tuple[float, str] | None:
     """Score ``symbol`` if it names the function ``target``, otherwise None.
 
@@ -423,7 +436,8 @@ def _same_function_match(target: str, symbol: str) -> tuple[float, str] | None:
         Tuple of (score, match_method), or None
     """
     wanted = _clean_symbol_name(target)
-    found = _clean_symbol_name(symbol)
+    # radare2 names C++ functions with their parameters: "ns::run(char const*)"
+    found = _clean_symbol_name(_CPP_PARAMETERS.sub("", symbol))
     if not wanted or not found:
         return None
     if found == wanted:
@@ -492,7 +506,9 @@ def _similar_symbol_names(target: str, symbols: list[Any], limit: int = 5) -> li
         names = _symbol_names(sym)
         if any(_same_function_match(target, name) for name in names):
             continue
-        for name in names:
+        for name in [*names, str(sym.get("flagname") or "")]:
+            if not name or not _is_passable_name(name):
+                continue
             score, _ = _fuzzy_match_symbol(target, name)
             if score >= 0.5:
                 scores[name] = score
@@ -548,8 +564,6 @@ async def trace_execution_path(
         function, reported as ``resolved_name``.
     """
     validated_path = validate_file_path(file_path)
-    from reversecore_mcp.core.validators import validate_address_format
-
     validate_address_format(target_function, "target_function")
 
     if analysis_is_skipped(validated_path):
@@ -909,8 +923,6 @@ async def _build_function_graph(
     validated_path = validate_file_path(file_path)
 
     # 2. Security check for function address (prevent shell injection)
-    from reversecore_mcp.core.validators import validate_address_format
-
     try:
         validate_address_format(function_address, "function_address")
     except ValidationError as e:

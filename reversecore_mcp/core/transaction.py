@@ -91,6 +91,8 @@ class ReportState:
     current_session_id: str | None
     session_owners: dict[str, str]
     current_sessions_by_owner: dict[str, str]
+    last_ended_session_id: str | None
+    last_ended_by_owner: dict[str, str]
 
 
 @dataclass
@@ -197,6 +199,8 @@ def _capture_report_state() -> ReportState | None:
         current_session_id=tools.current_session_id,
         session_owners=dict(tools.session_owners),
         current_sessions_by_owner=dict(tools.current_sessions_by_owner),
+        last_ended_session_id=tools.last_ended_session_id,
+        last_ended_by_owner=dict(tools.last_ended_by_owner),
     )
 
 
@@ -212,6 +216,9 @@ def _restore_report_state(state: ReportState) -> None:
     tools.session_owners.update(state.session_owners)
     tools.current_sessions_by_owner.clear()
     tools.current_sessions_by_owner.update(state.current_sessions_by_owner)
+    tools.last_ended_session_id = state.last_ended_session_id
+    tools.last_ended_by_owner.clear()
+    tools.last_ended_by_owner.update(state.last_ended_by_owner)
 
 
 def _copy_database(source: Path, target: Path) -> None:
