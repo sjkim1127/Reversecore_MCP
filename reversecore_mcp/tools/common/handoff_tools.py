@@ -8,6 +8,7 @@ anything to the receiving workspace.
 
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 from typing import Annotated
 
@@ -22,6 +23,7 @@ from reversecore_mcp.core.handoff_bundle import (
     SampleHashMismatchInBundle,
     build_bundle,
     import_bundle,
+    is_bundle_file,
 )
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
@@ -31,6 +33,18 @@ from reversecore_mcp.core.security import validate_file_path
 logger = get_logger(__name__)
 
 MAX_BUNDLE_BYTES = 50 * 1024 * 1024
+BUNDLE_SUFFIX = ".rchandoff.json"
+
+
+def _is_export_input(out: Path, inputs: list[str]) -> bool:
+    """Tell whether ``out`` is one of the files the export reads."""
+    for raw in inputs:
+        try:
+            if out.samefile(validate_file_path(str(raw))):
+                return True
+        except Exception:  # not a readable file, so there is nothing to protect
+            continue
+    return False
 
 
 @log_execution(tool_name="export_handoff_bundle")
@@ -62,8 +76,9 @@ async def export_handoff_bundle(
     output_name: Annotated[
         str | None,
         Field(
-            description="Output filename only (default '<sample>_<hash8>.rchandoff.json'). "
-            "Written inside the workspace."
+            description="Output filename only, ending in '.rchandoff.json' (default "
+            "'<sample>_<hash8>.rchandoff.json'). Written inside the workspace. An existing "
+            "file is replaced only if it is a previous handoff bundle."
         ),
     ] = None,
 ) -> ToolResult:
@@ -79,7 +94,9 @@ async def export_handoff_bundle(
         session_id: Optional memory session ID to include.
         artifact_paths: Optional workspace artifacts to reference by hash.
         include_annotations: Whether to include annotation DB entries.
-        output_name: Optional output filename (workspace only).
+        output_name: Optional output filename (workspace only). Must end in
+            ``.rchandoff.json``. The sample, the referenced artifacts and files
+            that are not handoff bundles are never overwritten.
 
     Returns:
         ToolResult with the bundle path, digest and per-section counts.
@@ -103,15 +120,15 @@ async def export_handoff_bundle(
     sample_hash = bundle["manifest"]["sample"]["sha256"]
     if output_name:
         name = Path(output_name).name
-        if not name or name in (".", ".."):
+        if not name.lower().endswith(BUNDLE_SUFFIX):
             return failure(
                 "INVALID_PARAMETER",
-                "output_name must be a plain filename",
+                f"output_name must be a filename ending in '{BUNDLE_SUFFIX}'",
                 recovery_hint="Use e.g. 'case1.rchandoff.json'.",
                 retryable=False,
             )
     else:
-        name = f"{Path(sample_path).name}_{sample_hash[:8]}.rchandoff.json"
+        name = f"{Path(sample_path).name}_{sample_hash[:8]}{BUNDLE_SUFFIX}"
 
     workspace = get_config().workspace.resolve()
     out = (workspace / name).resolve()
@@ -124,9 +141,25 @@ async def export_handoff_bundle(
             recovery_hint="Use a plain filename.",
             retryable=False,
         )
+    if out.exists() and (
+        not out.name.lower().endswith(BUNDLE_SUFFIX)  # reached through a symlink
+        or _is_export_input(out, [sample_path, *(artifact_paths or [])])
+        or not is_bundle_file(out, MAX_BUNDLE_BYTES)
+    ):
+        return failure(
+            "OUTPUT_EXISTS",
+            f"Refusing to overwrite '{name}': it is the sample, a referenced artifact or "
+            "not a handoff bundle",
+            recovery_hint="Choose an output_name that is not in use.",
+            retryable=False,
+        )
+
+    temporary = out.with_name(f".rchandoff-{uuid.uuid4().hex}.tmp")
     try:
-        out.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        temporary.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+        temporary.replace(out)
     except OSError as exc:
+        temporary.unlink(missing_ok=True)
         return failure(
             "HANDOFF_EXPORT_ERROR",
             f"Failed to write bundle: {exc}",

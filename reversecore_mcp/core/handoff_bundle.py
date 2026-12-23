@@ -309,6 +309,26 @@ def verify_bundle(bundle: Any) -> dict[str, Any]:
     return {"valid": not problems, "problems": problems}
 
 
+def is_bundle_file(path: Path, max_bytes: int) -> bool:
+    """Tell whether an existing file is a handoff bundle.
+
+    Export uses this to decide whether the file may be replaced. Integrity is
+    not checked: a previous export that was edited by hand is still a bundle.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size > max_bytes:
+            return False
+        data = _stdjson.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("format") == BUNDLE_FORMAT
+        and isinstance(data.get("manifest"), dict)
+        and isinstance(data.get("sections"), dict)
+    )
+
+
 def _verify_artifacts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     """Check each referenced artifact against the receiving workspace."""
     workspace = get_config().workspace.resolve()

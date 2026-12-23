@@ -5,9 +5,16 @@ Tests analyze_binary, triage_incident, and investigate_vulnerability.
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, patch
+
 import pytest
 
-from reversecore_mcp.core.result import ToolResult
+# scapy is imported at collection time on purpose: the pcap tools import it
+# lazily, and once another test has imported pwnlib, its ``sys.meta_path`` hook
+# turns a first-time import into an ImportWarning (an error under pytest.ini).
+import scapy.all  # noqa: F401
+
+from reversecore_mcp.core.result import ToolResult, success
 from reversecore_mcp.tools.common.meta_tools import (
     analyze_binary,
     investigate_vulnerability,
@@ -118,7 +125,15 @@ async def test_triage_incident_pcap(mock_pcap_file, patched_workspace_config):
 @pytest.mark.asyncio
 async def test_triage_incident_memory(mock_memory_file, patched_workspace_config):
     """Test triage_incident with memory dump file."""
-    res = await triage_incident(str(mock_memory_file), artifact_type="memory")
+    memory = "reversecore_mcp.tools.forensics.memory"
+    with (
+        patch(f"{memory}.memory_analyze", AsyncMock(return_value=success({"rows": []}))),
+        patch(
+            f"{memory}.memory_detect_injections",
+            AsyncMock(return_value=success({"injections": []})),
+        ),
+    ):
+        res = await triage_incident(str(mock_memory_file), artifact_type="memory")
     assert res.status == "success"
     data = res.data
     assert data["artifact_type"] == "memory"
@@ -132,9 +147,10 @@ async def test_investigate_vulnerability_basic(mock_elf_binary, patched_workspac
     res = await investigate_vulnerability(str(mock_elf_binary))
     assert res.status == "success"
     data = res.data
-    assert "exploitability_score" in data
-    assert 0.0 <= data["exploitability_score"] <= 10.0
-    assert data["exploitability_rating"] in ("CRITICAL", "HIGH", "MEDIUM", "LOW")
+    # The mock has no program headers, so no mitigation can be read from it
+    assert data["exploitability_score"] is None
+    assert data["exploitability_rating"] == "UNKNOWN"
+    assert data["assessment_complete"] is False
     assert "mitigations" in data
     assert "remediation_recommendations" in data
     assert len(data["recommended_tools"]) > 0

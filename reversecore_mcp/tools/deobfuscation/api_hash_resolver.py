@@ -19,6 +19,7 @@ from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import (
     calculate_dynamic_timeout,
     parse_json_output,
+    r2_address,
     safe_parse_json_output,
 )
 from reversecore_mcp.core.result import ToolResult, failure, success
@@ -96,6 +97,9 @@ async def resolve_api_hashes_impl(
 
     Returns:
         ToolResult containing detected PEB walking patterns and resolved API symbols.
+        ``analysis_complete`` is False when a function could not be disassembled;
+        an error is returned when no function could be scanned and the raw file
+        data held no known hash.
     """
     safe_path = validate_file_path(file_path)
     if not safe_path.exists() or not safe_path.is_file():
@@ -142,10 +146,12 @@ async def resolve_api_hashes_impl(
 
     # Step 2: Iterate over functions (or entrypoint) to extract instructions & immediate values
     func_limit = min(len(functions), 150) if functions else 0
+    functions_scanned = 0
+    disassembly_failed: list[str] = []
 
     for i in range(func_limit):
         f = functions[i]
-        offset = f.get("offset")
+        offset = r2_address(f)
         if offset is None:
             continue
 
@@ -153,13 +159,15 @@ async def resolve_api_hashes_impl(
             safe_path, f"af @ {offset}; pdfj @ {offset}", timeout=min(calc_timeout, 10)
         )
         pdf_data = safe_parse_json_output(pdf_output)
-        if not pdf_data or not isinstance(pdf_data, dict):
+        ops = pdf_data.get("ops", []) if isinstance(pdf_data, dict) else []
+        if not ops:
+            disassembly_failed.append(f.get("name", "unknown"))
             continue
+        functions_scanned += 1
 
-        ops = pdf_data.get("ops", [])
         for op in ops:
             disasm = op.get("disasm", "")
-            op_addr = hex(op.get("offset", 0))
+            op_addr = hex(r2_address(op, 0) or 0)
 
             # Check for PEB / TEB traversal patterns
             for pat, desc in _PEB_PATTERNS:
@@ -255,14 +263,36 @@ async def resolve_api_hashes_impl(
     # Sort resolved APIs by occurrences descending
     resolved_apis.sort(key=lambda x: x["occurrences"], reverse=True)
 
+    if functions_scanned == 0 and not resolved_apis:
+        return failure(
+            "NO_FUNCTIONS_ANALYZED",
+            "No function could be disassembled and the raw file data held no known API hash, "
+            "so API hashing cannot be ruled out.",
+            hint="Check that radare2 can load the file.",
+        )
+
+    summary = (
+        f"Scanned {len(scanned_constants)} constants; resolved {len(resolved_apis)} API hashes "
+        f"with {len(peb_walking_indicators)} PEB traversal indicators."
+    )
+    if functions_scanned == 0:
+        summary += " Incomplete: no function could be disassembled; only raw data was searched."
+    elif disassembly_failed:
+        summary += f" Incomplete: {len(disassembly_failed)} function(s) could not be disassembled."
+
     result_payload = {
         "file_path": str(safe_path),
-        "peb_walking_detected": len(peb_walking_indicators) > 0,
+        # None: no instruction was inspected, so PEB walking is unknown.
+        "peb_walking_detected": len(peb_walking_indicators) > 0 if functions_scanned else None,
         "peb_walking_indicators": peb_walking_indicators[:20],
         "total_constants_scanned": len(scanned_constants),
         "total_resolved_apis": len(resolved_apis),
         "resolved_apis": resolved_apis,
-        "summary": f"Scanned {len(scanned_constants)} constants; resolved {len(resolved_apis)} API hashes with {len(peb_walking_indicators)} PEB traversal indicators.",
+        "functions_total": len(functions),
+        "functions_scanned": functions_scanned,
+        "analysis_complete": functions_scanned > 0 and not disassembly_failed,
+        "disassembly_failed_functions": disassembly_failed,
+        "summary": summary,
     }
 
     metadata_kwargs: dict[str, Any] = {}

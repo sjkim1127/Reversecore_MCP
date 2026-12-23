@@ -17,6 +17,7 @@ from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import (
     calculate_dynamic_timeout,
     parse_json_output,
+    r2_address,
     safe_parse_json_output,
 )
 from reversecore_mcp.core.result import ToolResult, failure, success
@@ -93,11 +94,15 @@ def _extract_printable_strings(raw_bytes: bytes, min_len: int = 4) -> list[dict[
 
 
 def _stack_pointer_register(ops: list[dict[str, Any]]) -> str:
-    """Select the x86 stack-pointer register used by the function's disassembly."""
-    for op in ops:
-        disasm = str(op.get("disasm", ""))
-        if re.search(r"\b(?:rsp|rbp)\b", disasm, re.IGNORECASE):
-            return "rsp"
+    """Select the stack-pointer register used by the function's disassembly."""
+    text = "\n".join(str(op.get("disasm", "")) for op in ops)
+    for pattern, register in (
+        (r"\b(?:rsp|rbp)\b", "rsp"),
+        (r"\b(?:esp|ebp)\b", "esp"),
+        (r"\b(?:sp|[wx]\d{1,2})\b", "sp"),  # ARM and AArch64
+    ):
+        if re.search(pattern, text, re.IGNORECASE):
+            return register
     return "esp"
 
 
@@ -116,6 +121,8 @@ async def deobfuscate_strings_impl(
 
     Returns:
         ToolResult containing recovered stack strings and emulated loop strings.
+        ``analysis_complete`` is False when a function could not be disassembled
+        or emulated; an error is returned when no function could be scanned.
     """
     safe_path = validate_file_path(file_path)
     if function_address:
@@ -136,10 +143,13 @@ async def deobfuscate_strings_impl(
         functions = safe_parse_json_output(afl_output) or []
 
     func_limit = min(len(functions), 100) if functions else 0
+    functions_scanned = 0
+    disassembly_failed: list[str] = []
+    emulation_failed: list[str] = []
 
     for i in range(func_limit):
         f = functions[i]
-        f_offset: Any = f.get("offset")
+        f_offset: Any = r2_address(f)
         f_name = f.get("name", "func")
         if f_offset is None:
             continue
@@ -147,12 +157,11 @@ async def deobfuscate_strings_impl(
         pdf_cmd = f"af @ {f_offset}; pdfj @ {f_offset}"
         pdf_output = await _run_r2_command(safe_path, pdf_cmd, timeout=min(calc_timeout, 10))
         pdf_data = safe_parse_json_output(pdf_output)
-        if not pdf_data or not isinstance(pdf_data, dict):
-            continue
-
-        ops = pdf_data.get("ops", [])
+        ops = pdf_data.get("ops", []) if isinstance(pdf_data, dict) else []
         if not ops:
+            disassembly_failed.append(f_name)
             continue
+        functions_scanned += 1
 
         # --- Sub-Engine A: Stack String Scanner ---
         # Map stack offset -> byte value
@@ -163,7 +172,14 @@ async def deobfuscate_strings_impl(
             disasm = op.get("disasm", "")
             op_type = op.get("type", "")
 
-            if op_type in ("cjmp", "jmp") and op.get("jump", 0) <= op.get("offset", 0):
+            jump_target = op.get("jump")
+            op_address = r2_address(op)
+            if (
+                op_type in ("cjmp", "jmp")
+                and jump_target is not None
+                and op_address is not None
+                and jump_target <= op_address
+            ):
                 has_loop = True
 
             # Check byte stores
@@ -248,10 +264,14 @@ async def deobfuscate_strings_impl(
                 # Emulate and inspect memory in the same Radare2 process so the
                 # read observes the ESIL register and memory state.
                 stack_register = _stack_pointer_register(ops)
-                esil_cmd = f"aei; aeim; aeip; aes 500 @ {f_offset}; pxj 128 @ {stack_register}"
+                # ``aeip @`` puts the emulated PC on this function; without
+                # it emulation would start at the entry point.
+                esil_cmd = f"aei; aeim; aeip @ {f_offset}; aes 500; pxj 128 @ {stack_register}"
                 px_output = await _run_r2_command(safe_path, esil_cmd, timeout=min(calc_timeout, 5))
                 px_bytes = parse_json_output(px_output)
-                if px_bytes and isinstance(px_bytes, list):
+                if not px_bytes or not isinstance(px_bytes, list):
+                    emulation_failed.append(f_name)
+                else:
                     raw_stack = bytes(px_bytes)
                     emul_strings = _extract_printable_strings(raw_stack)
                     for item in emul_strings:
@@ -274,12 +294,35 @@ async def deobfuscate_strings_impl(
                             )
             except Exception as e:
                 logger.debug(f"ESIL emulation loop scan: {e}")
+                emulation_failed.append(f_name)
+
+    if functions_scanned == 0:
+        return failure(
+            "NO_FUNCTIONS_ANALYZED",
+            "No function could be disassembled, so no strings were searched for.",
+            hint="Check that radare2 can load the file, or pass a valid function_address.",
+        )
+
+    summary = (
+        f"Recovered {len(recovered_strings)} deobfuscated strings (stack strings and emulated "
+        f"loops) from {functions_scanned} of {len(functions)} functions."
+    )
+    if disassembly_failed or emulation_failed:
+        summary += (
+            f" Incomplete: {len(disassembly_failed)} function(s) could not be disassembled and "
+            f"{len(emulation_failed)} loop(s) could not be emulated."
+        )
 
     result_payload = {
         "file_path": str(safe_path),
         "total_strings_recovered": len(recovered_strings),
         "recovered_strings": recovered_strings,
-        "summary": f"Recovered {len(recovered_strings)} deobfuscated strings (stack strings and emulated loops).",
+        "functions_total": len(functions),
+        "functions_scanned": functions_scanned,
+        "analysis_complete": not (disassembly_failed or emulation_failed),
+        "disassembly_failed_functions": disassembly_failed,
+        "emulation_failed_functions": emulation_failed,
+        "summary": summary,
     }
 
     return success(result_payload)
