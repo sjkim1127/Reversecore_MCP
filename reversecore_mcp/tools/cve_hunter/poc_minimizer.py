@@ -18,6 +18,7 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
+from reversecore_mcp.tools.cve_hunter.asan_crash_triager import triage_asan_log
 
 logger = get_logger(__name__)
 MAX_C_POC_PAYLOAD_SIZE = 65536  # 64 KiB: maximum payload embedded in C source array
@@ -71,7 +72,7 @@ _STACK_FRAME_PATTERN = re.compile(
 class CrashClassification:
     """Represents a classified program crash signature."""
 
-    kind: str  # "signal", "sanitizer", "fatal_code"
+    kind: str  # "signal", "sanitizer", "libfuzzer", "fatal_code"
     detail: str  # e.g., "SIGSEGV", "heap-buffer-overflow", "STATUS_ACCESS_VIOLATION"
     returncode: int | None = None
     crash_site: str | None = None
@@ -283,7 +284,25 @@ def _classify_execution_outcome(
             returncode=returncode,
         )
 
-    # 2. Fatal signals (negative returncode on POSIX)
+    # 2. UBSan diagnostics (no "Sanitizer:" line, and exit code 0 when recoverable) and
+    # libFuzzer's own findings (deadly signal, timeout, out-of-memory)
+    triage = triage_asan_log(combined)
+    signalled = returncode < 0 or returncode in FATAL_SIGNAL_EXIT_CODES
+    if triage["is_sanitizer_report"] and not signalled:
+        return CrashClassification(
+            kind="sanitizer",
+            detail=triage["bug_type"],
+            returncode=returncode,
+            crash_site=triage["faulting_source_location"],
+        )
+    if triage["is_libfuzzer_report"]:
+        return CrashClassification(
+            kind="libfuzzer",
+            detail=triage["bug_type"],
+            returncode=returncode,
+        )
+
+    # 3. Fatal signals (negative returncode on POSIX)
     if returncode < 0:
         sig_num = -returncode
         detail = FATAL_SIGNALS.get(sig_num, f"SIG_{sig_num}")
@@ -293,7 +312,7 @@ def _classify_execution_outcome(
             returncode=returncode,
         )
 
-    # 3. Shell / wrapper fatal exit codes (128 + signum)
+    # 4. Shell / wrapper fatal exit codes (128 + signum)
     if returncode in FATAL_SIGNAL_EXIT_CODES:
         return CrashClassification(
             kind="signal",
@@ -301,7 +320,7 @@ def _classify_execution_outcome(
             returncode=returncode,
         )
 
-    # 4. Windows fatal NTSTATUS crash codes
+    # 5. Windows fatal NTSTATUS crash codes
     if returncode in WINDOWS_CRASH_CODES:
         return CrashClassification(
             kind="fatal_code",
@@ -309,7 +328,7 @@ def _classify_execution_outcome(
             returncode=returncode,
         )
 
-    # 5. Core dump / fatal crash strings in output or stderr
+    # 6. Core dump / fatal crash strings in output or stderr
     lower = combined.lower()
     if "segmentation fault" in lower or "segfault" in lower:
         return CrashClassification(kind="signal", detail="SIGSEGV", returncode=returncode)
@@ -323,9 +342,13 @@ def _classify_execution_outcome(
 
 
 async def _classify_input_crash(
-    binary_path: Path, data: bytes, timeout: int = 5
+    binary_path: Path, data: bytes, timeout: int = 5, *, strict: bool = False
 ) -> CrashClassification | None:
-    """Execute binary with input testcase and classify crash signature if any."""
+    """Execute binary with input testcase and classify crash signature if any.
+
+    A run that times out or cannot start counts as "no crash", unless ``strict`` is set,
+    in which case the error is raised so the caller can report it.
+    """
     cache_dir = _ensure_minimizer_scratch_dir()
     tmp_name: str | None = None
     try:
@@ -351,6 +374,7 @@ async def _classify_input_crash(
                 [str(binary_path), str(candidate_path)],
                 max_output_size=1_000_000,
                 timeout=timeout,
+                capture_stderr=True,  # recoverable UBSan reports on stderr and exits 0
             )
             return _classify_execution_outcome(0, output, "")
         except subprocess.CalledProcessError as err:
@@ -358,6 +382,8 @@ async def _classify_input_crash(
             output_str = err.output or ""
             return _classify_execution_outcome(err.returncode, output_str, stderr_str)
         except (ExecutionTimeoutError, ToolNotFoundError, OSError):
+            if strict:
+                raise
             return None
     finally:
         if tmp_name is not None:
@@ -468,7 +494,8 @@ async def minimize_poc_impl(
         timeout: Maximum execution timeout in seconds.
 
     Returns:
-        ToolResult with minimized payload, size reduction percentage, and PoC scripts.
+        ToolResult with minimized payload, size reduction percentage, and PoC scripts, or
+        CRASH_NOT_REPRODUCED when the input does not crash the target.
     """
     try:
         bin_path = validate_file_path(binary_path)
@@ -489,14 +516,28 @@ async def minimize_poc_impl(
     original_payload = input_path.read_bytes()
     original_size = len(original_payload)
 
-    # Determine baseline crash condition
+    # The input must crash before there is anything to minimize or reproduce
     baseline_crash: CrashClassification | None = None
+    reason = "it ran without a sanitizer report, libFuzzer finding or fatal signal"
     try:
         baseline_crash = await _classify_input_crash(
-            bin_path, original_payload, timeout=calc_timeout
+            bin_path, original_payload, timeout=calc_timeout, strict=True
         )
+    except _WorkspaceScratchError as e:
+        return failure("INVALID_SCRATCH_DIR", str(e))
+    except ExecutionTimeoutError:
+        reason = f"it did not finish within {calc_timeout}s"
     except Exception as e:
-        logger.debug(f"Baseline crash classification probe error: {e}")
+        reason = f"the target could not be executed ({type(e).__name__}: {e})"
+    if baseline_crash is None:
+        return failure(
+            "CRASH_NOT_REPRODUCED",
+            f"The input does not reproduce a crash: {reason}. No PoC was generated.",
+            hint=(
+                "The target is run as '<binary> <input file>'. Check that this input, build "
+                "and invocation are the ones that crashed."
+            ),
+        )
 
     # Perform minimization
     try:
@@ -562,8 +603,8 @@ async def minimize_poc_impl(
         "c_poc_payload_size_bytes": emitted_c_size,
         "c_poc_status": c_poc_status,
         "c_poc_truncated": c_poc_truncated,
-        "crash_type": baseline_crash.kind if baseline_crash else None,
-        "crash_detail": baseline_crash.detail if baseline_crash else None,
+        "crash_type": baseline_crash.kind,
+        "crash_detail": baseline_crash.detail,
         "gdb_reproduction_command": gdb_cmd,
         "summary": summary,
     }
@@ -575,8 +616,8 @@ async def minimize_poc_impl(
         "emitted_python_poc_payload_size": minimized_size,
         "c_poc_truncated": c_poc_truncated,
         "c_poc_status": c_poc_status,
-        "crash_type": baseline_crash.kind if baseline_crash else None,
-        "crash_detail": baseline_crash.detail if baseline_crash else None,
+        "crash_type": baseline_crash.kind,
+        "crash_detail": baseline_crash.detail,
     }
 
     return success(result_data, meta=metadata_kwargs)

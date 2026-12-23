@@ -70,6 +70,30 @@ _BUFFER_POINTEE_TYPES = {
     "void",
 }
 _TYPE_QUALIFIERS = {"const", "volatile", "restrict", "__restrict", "__restrict__"}
+_INTEGER_TYPES = {
+    "short",
+    "int",
+    "long",
+    "unsigned",
+    "signed",
+    "size_t",
+    "ssize_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+}
+_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
+_ARRAY_PARAMETER = re.compile(r"\s*\b([A-Za-z_]\w*)\s*\[[^\]]*\]$")
+_LENGTH_NAME = re.compile(r"len|size|sz|bytes", re.IGNORECASE)
+_OPTION_NAME = re.compile(r"flag|mode|opt|type|level|version", re.IGNORECASE)
+# What may follow a declaration's parameter list before ";" or "{"
+_DECLARATION_TAIL = re.compile(
+    r"(?:\s*(?:const|noexcept|override|final|__attribute__\s*\(\([^;{]*?\)\)))*\s*[;{]"
+)
+_NOT_A_RETURN_TYPE = {"return", "else", "case", "goto", "throw", "sizeof", "new", "delete"}
 
 
 def _parse_input_buffer_pointer(parameter: str) -> tuple[str, bool] | None:
@@ -84,6 +108,111 @@ def _parse_input_buffer_pointer(parameter: str) -> tuple[str, bool] | None:
     if pointee_type not in _BUFFER_POINTEE_TYPES:
         return None
     return pointee_type, is_const
+
+
+def _closing_parenthesis(text: str, opening: int) -> int | None:
+    """Index of the parenthesis that closes the one at ``opening``."""
+    depth = 0
+    for index in range(opening, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def find_function_parameters(source: str, function_name: str) -> str | None:
+    """Return the parameter list a C/C++ source declares for ``function_name``.
+
+    Args:
+        source: Header or source file content.
+        function_name: Plain or ``::`` qualified function name.
+
+    Returns:
+        The text between the parentheses of its declaration or definition, or ``None``
+        when there is none (calls of the function do not count).
+    """
+    code = _COMMENTS.sub(" ", source)
+    for name in dict.fromkeys((function_name, function_name.rsplit("::", 1)[-1])):
+        for match in re.finditer(rf"(?<![\w.>]){re.escape(name)}\s*\(", code):
+            preceding = code[max(0, match.start() - 200) : match.start()].rstrip()
+            return_type = re.search(r"([A-Za-z_]\w*|[*&>])(?:\s*[*&]+)?$", preceding)
+            if not return_type or return_type.group(1) in _NOT_A_RETURN_TYPE:
+                continue
+            closing = _closing_parenthesis(code, match.end() - 1)
+            if closing is not None and _DECLARATION_TAIL.match(code, closing + 1):
+                return " ".join(code[match.end() : closing].split())
+    return None
+
+
+def _split_parameters(parameters: str) -> list[str]:
+    """Split a parameter list at its top-level commas."""
+    parts: list[str] = []
+    depth = 0
+    current = ""
+    for char in parameters:
+        depth += {"(": 1, "<": 1, "[": 1, ")": -1, ">": -1, "]": -1}.get(char, 0)
+        if char == "," and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += char
+    return [*parts, current]
+
+
+def _harness_arguments(parameters: str) -> tuple[list[str], bool]:
+    """Choose an argument for every parameter of the target.
+
+    Returns:
+        ``(arguments, uses_mutable_copy)``.
+    """
+    call_args: list[str] = []
+    uses_mutable_buffer = False
+    follows_buffer = False
+
+    for raw in _split_parameters(parameters):
+        parameter = raw.split("=", 1)[0].strip()  # drop a C++ default argument
+        if not parameter or parameter == "void":
+            continue
+        parameter = _ARRAY_PARAMETER.sub(r" *\1", parameter)  # "T name[]" is a pointer
+        after_buffer, follows_buffer = follows_buffer, False
+
+        buffer_pointer = _parse_input_buffer_pointer(parameter)
+        if buffer_pointer:
+            follows_buffer = True
+            pointee_type, is_const = buffer_pointer
+            if is_const:
+                if pointee_type == "void":
+                    call_args.append("static_cast<const void *>(Data)")
+                else:
+                    call_args.append(f"reinterpret_cast<const {pointee_type} *>(Data)")
+            else:
+                uses_mutable_buffer = True
+                if pointee_type == "void":
+                    call_args.append("static_cast<void *>(mutable_data.data())")
+                elif pointee_type == "uint8_t":
+                    call_args.append("mutable_data.data()")
+                else:
+                    call_args.append(f"reinterpret_cast<{pointee_type} *>(mutable_data.data())")
+            continue
+        if "*" in parameter or "(" in parameter:
+            call_args.append("NULL")
+            continue
+
+        words = [w for w in re.findall(r"[A-Za-z_]\w*", parameter) if w not in _TYPE_QUALIFIERS]
+        if not words or not _INTEGER_TYPES.intersection(words):
+            call_args.append("NULL")
+            continue
+        name = words[-1] if len(words) > 1 and words[-1] not in _INTEGER_TYPES else ""
+        is_length = bool(_LENGTH_NAME.search(name)) or "size_t" in words
+        # "const uint8_t *data, unsigned n": an integer right after a buffer is its length
+        if after_buffer and not _OPTION_NAME.search(name):
+            is_length = True
+        call_args.append("Size" if is_length else "0")
+
+    return call_args, uses_mutable_buffer
 
 
 def extract_format_tokens_from_sample(sample_bytes: bytes, max_tokens: int = 50) -> list[str]:
@@ -240,53 +369,7 @@ def generate_libfuzzer_harness(
         " ".join(extra_cflags) if extra_cflags else "-fsanitize=fuzzer,address,undefined -g -O1"
     )
 
-    # Analyze parameters to construct suitable invocation
-    call_args: list[str] = []
-    uses_mutable_buffer = False
-
-    for raw_p in parameters.split(","):
-        p = raw_p.strip()
-        if not p or p == "void":
-            continue
-        p_lower = p.lower()
-        buffer_pointer = _parse_input_buffer_pointer(p)
-        if buffer_pointer:
-            pointee_type, is_const = buffer_pointer
-            if is_const:
-                if pointee_type == "void":
-                    call_args.append("static_cast<const void *>(Data)")
-                else:
-                    call_args.append(f"reinterpret_cast<const {pointee_type} *>(Data)")
-            else:
-                uses_mutable_buffer = True
-                if pointee_type == "void":
-                    call_args.append("static_cast<void *>(mutable_data.data())")
-                elif pointee_type == "uint8_t":
-                    call_args.append("mutable_data.data()")
-                else:
-                    call_args.append(f"reinterpret_cast<{pointee_type} *>(mutable_data.data())")
-        elif any(
-            t in p_lower
-            for t in [
-                "size_t",
-                "int size",
-                "int len",
-                "unsigned int",
-                "uint32_t",
-                "length",
-                "size",
-            ]
-        ):
-            call_args.append("Size")
-        elif "int *" in p_lower or "size_t *" in p_lower:
-            call_args.append("NULL")
-        elif any(t in p_lower for t in ["int", "long", "flags"]):
-            call_args.append("0")
-        else:
-            call_args.append("NULL")
-
-    if not call_args:
-        call_args = ["reinterpret_cast<const uint8_t *>(Data)", "Size"]
+    call_args, uses_mutable_buffer = _harness_arguments(parameters)
 
     args_str = ", ".join(call_args)
     vector_include = "#include <vector>" if uses_mutable_buffer else ""
@@ -365,16 +448,39 @@ async def synthesize_fuzz_harness_impl(
         except Exception as e:
             logger.warning(f"Failed to read header file: {e}")
 
-    selected_func_name = target_function
+    warnings: list[str] = []
+    selected_func_name: str
     selected_params = "const uint8_t *data, size_t size"
+    signature_source = "assumed_default"
 
-    if not selected_func_name:
-        if candidate_funcs:
-            top = candidate_funcs[0]
-            selected_func_name = top["function_name"]
-            selected_params = top["parameters"]
+    if target_function:
+        selected_func_name = target_function
+        declared = find_function_parameters(header_content, target_function)
+        if declared is not None:
+            selected_params, signature_source = declared, "declaration"
         else:
-            selected_func_name = "target_parse_function"
+            warnings.append(
+                f"No declaration of '{target_function}' was found in '{target_path.name}'; "
+                f"the harness assumes ({selected_params}). Verify the call before compiling."
+            )
+    elif candidate_funcs:
+        top = candidate_funcs[0]
+        selected_func_name = top["function_name"]
+        selected_params = top["parameters"]
+        signature_source = "declaration"
+    else:
+        selected_func_name = "target_parse_function"
+        warnings.append(
+            f"No parser function was found in '{target_path.name}'; "
+            "'target_parse_function' is a placeholder that must be replaced."
+        )
+
+    arguments, _ = _harness_arguments(selected_params)
+    if not any("Data" in arg or "mutable_data" in arg for arg in arguments):
+        warnings.append(
+            f"'{selected_func_name}' takes no byte buffer, so the harness never passes the fuzz "
+            f"input to '{selected_func_name}'. Edit the harness before fuzzing."
+        )
 
     # Step 2: Extract dictionary tokens from sample file if provided
     tokens: list[str] = []
@@ -400,6 +506,8 @@ async def synthesize_fuzz_harness_impl(
     result_data = {
         "target_file": str(target_path),
         "selected_target_function": selected_func_name,
+        "selected_parameters": selected_params,
+        "signature_source": signature_source,
         "candidate_functions": candidate_funcs,
         "harness_source_code": harness_code,
         "dictionary_content": dict_content,
@@ -407,4 +515,4 @@ async def synthesize_fuzz_harness_impl(
         "summary": f"Synthesized LibFuzzer harness for function '{selected_func_name}' with {len(tokens)} dictionary tokens.",
     }
 
-    return success(result_data)
+    return success(result_data, warnings=warnings)

@@ -387,10 +387,14 @@ def assess_risk(
     syscall_activity: dict[str, Any],
     api_calls: list[dict[str, Any]],
     pcap_summary: dict[str, Any] | None,
+    missing_telemetry: list[str] | None = None,
 ) -> dict[str, Any]:
     """Derive an explainable 0-100 risk score from collected telemetry.
 
     Every contribution is listed under ``indicators`` so the score can be audited.
+    When ``missing_telemetry`` names sources that could not be collected, the result
+    is marked incomplete and a score too low to matter reads as ``unknown``, not
+    ``low``: nothing observed is not the same as nothing done.
     """
     indicators: list[dict[str, Any]] = []
 
@@ -455,9 +459,15 @@ def assess_risk(
     else:
         level = "low"
 
+    missing = list(missing_telemetry or [])
+    if missing and level == "low":
+        level = "unknown"
+
     return {
         "score": score,
         "level": level,
         "tags": [i["tag"] for i in indicators],
         "indicators": indicators,
+        "complete": not missing,
+        "missing_telemetry": missing,
     }

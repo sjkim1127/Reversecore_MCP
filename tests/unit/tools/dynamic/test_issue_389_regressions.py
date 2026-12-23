@@ -409,7 +409,14 @@ async def test_dump_process_memory_does_not_chmod_sample(tmp_path, monkeypatch):
     sample = root / "sample.sh"
     sample.write_text("#!/bin/sh\nsleep 5\n")
     sample.chmod(0o644)
-    result = await memory_dumper.dump_process_memory(str(sample), wait_ms=50, timeout=5)
+    if not memory_dumper._proc_maps_supported():  # stand in for /proc off Linux
+        maps = "00400000-00401000 r-xp 00000000 08:01 11 /bin/sh\n"
+        monkeypatch.setattr(memory_dumper, "_proc_maps_supported", lambda: True)
+        monkeypatch.setattr(memory_dumper, "_read_proc_maps", lambda pid: maps)
+        monkeypatch.setattr(memory_dumper, "_dump_linux_segment", lambda *a: b"\x90")
+    result = await memory_dumper.dump_process_memory(
+        str(sample), filter_permissions="rx", wait_ms=50, timeout=5
+    )
     assert result.status == "success"
     assert stat.S_IMODE(sample.stat().st_mode) == 0o644
     assert not [p for p in (root / "tmp").iterdir() if p.name.startswith("sample_")]

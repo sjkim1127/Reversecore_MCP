@@ -16,7 +16,7 @@ import platform
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
@@ -104,6 +104,15 @@ static void log_string_event(const char *api, const char *key, const char *value
     fclose(f);
 }
 
+/* Announce that the library is really loaded into the process. Without this,
+ * "no calls intercepted" cannot be told apart from "never loaded". */
+__attribute__((constructor)) static void announce_loaded(void) {
+    FILE *f = get_hook_log();
+    if (!f) return;
+    fprintf(f, "{\"api\":\"__hook_loaded\",\"pid\":%d}\n", (int)getpid());
+    fclose(f);
+}
+
 /* Intercept fopen */
 FILE* HOOK_FN(fopen)(const char *pathname, const char *mode) {
     FILE* (*orig_fopen)(const char *, const char *) = real_fopen();
@@ -169,6 +178,9 @@ RC_INTERPOSE(ptrace);
 
 SUPPORTED_APIS = ["fopen", "system", "execve", "connect", "ptrace"]
 
+# Written by the library's constructor; not an intercepted call
+HOOK_LOADED_EVENT = "__hook_loaded"
+
 
 def compile_api_hook(
     workspace: Path, output_name: str | None = None
@@ -222,6 +234,36 @@ def compile_api_hook(
         return None, f"Compilation failed: {exc}"
     finally:
         tmp_lib.unlink(missing_ok=True)
+
+
+def is_statically_linked(path: Path) -> bool:
+    """Whether ``path`` is an ELF executable without a dynamic loader (PT_INTERP).
+
+    Such a program never loads a preload library.
+    """
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(64)
+            if len(header) < 52 or header[:4] != b"\x7fELF":
+                return False
+            is_64 = header[4] == 2
+            order: Literal["little", "big"] = "big" if header[5] == 2 else "little"
+
+            def field(offset: int, size: int) -> int:
+                return int.from_bytes(header[offset : offset + size], order)
+
+            table = field(0x20, 8) if is_64 else field(0x1C, 4)
+            entry_size = field(0x36, 2) if is_64 else field(0x2A, 2)
+            count = field(0x38, 2) if is_64 else field(0x2C, 2)
+            if not count or entry_size < 4:
+                return False
+            for index in range(count):
+                handle.seek(table + index * entry_size)
+                if int.from_bytes(handle.read(4), order) == 3:  # PT_INTERP
+                    return False
+            return True
+    except OSError:
+        return False
 
 
 def parse_hook_log(log_path: Path) -> list[dict[str, Any]]:

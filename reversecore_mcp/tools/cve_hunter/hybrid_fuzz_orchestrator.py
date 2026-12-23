@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import re
 import shutil
 import subprocess  # nosec B404
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -16,9 +19,28 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
-from reversecore_mcp.tools.cve_hunter.asan_crash_triager import triage_asan_log
+from reversecore_mcp.tools.cve_hunter.asan_crash_triager import (
+    find_ubsan_diagnostics,
+    triage_asan_log,
+)
 
 logger = get_logger(__name__)
+
+_ANGR_WORKER = Path(__file__).with_name("angr_seed_worker.py")
+_MAX_ANGR_SECONDS = 30
+# Everything libFuzzer can leave behind as a reproducer
+_ARTIFACT_PATTERNS = ("crash-*", "leak-*", "oom-*", "timeout-*")
+
+
+class _SeedSolutions(list[bytes]):
+    """Solved seeds, plus why there may be none."""
+
+    status: str = "completed"
+    reason: str | None = None
+
+
+def _collect_artifacts(crashes_dir: Path) -> list[Path]:
+    return [path for pattern in _ARTIFACT_PATTERNS for path in sorted(crashes_dir.glob(pattern))]
 
 
 def _hash_file(path: Path) -> str:
@@ -48,42 +70,54 @@ def solve_branch_constraints_angr(
     binary_path: str,
     target_address: int | None = None,
     find_magic_bytes: bool = True,
+    timeout: int = _MAX_ANGR_SECONDS,
 ) -> list[bytes]:
     """Use angr symbolic execution to solve complex magic bytes or branch constraints.
+
+    angr runs in a child process that is killed after ``timeout`` seconds.
 
     Args:
         binary_path: Target binary executable.
         target_address: Address of target basic block to reach.
         find_magic_bytes: Whether to search for header magic constants.
+        timeout: Wall clock budget in seconds.
 
     Returns:
-        List of concrete byte solutions to inject as new fuzzer seed inputs.
+        List of concrete byte solutions to inject as new fuzzer seed inputs. Its
+        ``status`` ("completed", "timeout", "unavailable", "failed") and ``reason``
+        attributes tell an empty result apart from exploration that never ran.
     """
-    solutions: list[bytes] = []
+    solutions = _SeedSolutions()
+    command = [sys.executable, str(_ANGR_WORKER), binary_path]
+    if target_address:
+        command.append(str(target_address))
     try:
-        import angr
-        import claripy
+        completed = subprocess.run(  # nosec B603
+            command,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        solutions.status = "timeout"
+        solutions.reason = f"symbolic execution exceeded {timeout}s and was stopped"
+        return solutions
+    except OSError as e:
+        solutions.status, solutions.reason = "failed", f"could not start the angr worker: {e}"
+        return solutions
 
-        proj = angr.Project(binary_path, auto_load_libs=False)
-        sym_len = 64
-        sym_input = claripy.BVS("fuzz_seed", sym_len * 8)
-        state = proj.factory.entry_state(args=[binary_path], stdin=sym_input)
-
-        simgr = proj.factory.simulation_manager(state)
-        if target_address:
-            simgr.explore(find=target_address, num_find=3)
-            for found_state in simgr.found:
-                sol = found_state.solver.eval(sym_input, cast_to=bytes)
-                solutions.append(sol)
-        else:
-            # Step up to 20 basic blocks and gather frontier states
-            simgr.step(until=lambda sm: len(sm.active) > 3 or sm.deadended)
-            for active_state in simgr.active[:3]:
-                sol = active_state.solver.eval(sym_input, cast_to=bytes)
-                solutions.append(sol)
-    except Exception as e:
-        logger.debug(f"Angr concolic solving fallback: {e}")
-
+    try:
+        report = json.loads(completed.stdout.strip().splitlines()[-1])
+        solutions.status, solutions.reason = report["status"], report["reason"]
+        solutions.extend(bytes.fromhex(seed) for seed in report["solutions"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        solutions.status = "failed"
+        solutions.reason = (
+            f"the angr worker exited with code {completed.returncode} without a result"
+        )
     return solutions
 
 
@@ -199,9 +233,21 @@ async def run_hybrid_fuzz_impl(
 
     # Step 1: Check if angr concolic solving should inject seeds first
     solved_seeds_count = 0
+    concolic: dict[str, Any] = {
+        "enabled": enable_angr_concolic,
+        "status": "disabled",
+        "reason": None,
+    }
     if enable_angr_concolic:
         try:
-            solutions = solve_branch_constraints_angr(str(target_bin))
+            # Off the event loop, and bounded: exploration can run practically for ever
+            solutions = await asyncio.to_thread(
+                solve_branch_constraints_angr,
+                str(target_bin),
+                timeout=max(1, min(_MAX_ANGR_SECONDS, int(calc_timeout) // 2)),
+            )
+            concolic["status"] = getattr(solutions, "status", "completed")
+            concolic["reason"] = getattr(solutions, "reason", None)
             for idx, sol in enumerate(solutions):
                 if sol and len(sol) >= 4:
                     seed_path = seeds_dir / f"angr_seed_{run_workspace.name}_{idx}.bin"
@@ -209,6 +255,7 @@ async def run_hybrid_fuzz_impl(
                     solved_seeds_count += 1
         except Exception as e:
             logger.debug(f"Angr seed injection skipped: {e}")
+            concolic["status"], concolic["reason"] = "failed", f"{type(e).__name__}: {e}"
 
     # Step 2: Build fuzzer invocation command (LibFuzzer or standalone execution)
     fuzz_cmd: list[str] = [str(target_bin)]
@@ -245,25 +292,50 @@ async def run_hybrid_fuzz_impl(
             if value and (value is output or str(value) not in str(output))
         )
         triage = triage_asan_log(fuzzer_output)
-        if not isinstance(e, subprocess.CalledProcessError) or not triage["is_sanitizer_report"]:
-            remove_run_workspace()
+        exited = isinstance(e, subprocess.CalledProcessError)
+        recognized = triage["is_sanitizer_report"] or triage["is_libfuzzer_report"]
+        if not exited or not recognized:
             logger.warning("Fuzzing subprocess failed: %s", e)
+            artifacts = _collect_artifacts(crashes_dir)
+            if not artifacts:
+                remove_run_workspace()
+                return failure(
+                    "FUZZING_FAILED",
+                    f"Fuzzing could not complete: {type(e).__name__}",
+                    hint="Check the fuzzer binary, its sanitizer runtime, and the configured timeout.",
+                )
+            # A reproducer is evidence even when the run cannot be classified
             return failure(
-                "FUZZING_FAILED",
-                f"Fuzzing could not complete: {type(e).__name__}",
-                hint="Check the fuzzer binary, its sanitizer runtime, and the configured timeout.",
+                "CRASH_TRIAGE_INCOMPLETE" if exited else "FUZZING_FAILED",
+                f"Fuzzing could not complete ({type(e).__name__}), but it saved "
+                f"{len(artifacts)} crash artifact(s).",
+                hint="Reproduce with the preserved artifacts before discarding them.",
+                crash_artifacts=[str(p) for p in artifacts[:10]],
+                run_directory=str(run_workspace),
             )
         fuzz_execution_status = "crash_detected"
-        logger.info("Fuzzer exited after reporting a sanitizer crash")
+        logger.info("Fuzzer exited after reporting a crash")
 
-    # Step 3: Scan crashes directory for artifacts (crash-*, leak-*, oom-*)
-    artifact_files = (
-        list(crashes_dir.glob("crash-*"))
-        + list(crashes_dir.glob("leak-*"))
-        + list(crashes_dir.glob("oom-*"))
+    # Step 3: Scan crashes directory for artifacts
+    artifact_files = _collect_artifacts(crashes_dir)
+    artifact_details: dict[str, Any] = (
+        {
+            "crash_artifacts": [str(p) for p in artifact_files[:10]],
+            "run_directory": str(run_workspace),
+        }
+        if artifact_files
+        else {}
     )
     triage = triage_asan_log(fuzzer_output)
-    if triage["is_sanitizer_report"]:
+    is_crash = triage["is_sanitizer_report"] or triage["is_libfuzzer_report"]
+    if (
+        fuzz_execution_status == "completed"
+        and not artifact_files
+        and triage["bug_type"] == "undefined-behavior"
+    ):
+        # Recoverable UBSan: execution carried on, so there is no crashing input to link
+        is_crash = False
+    if is_crash:
         fuzz_execution_status = "crash_detected"
         crash_input = _find_crash_input(fuzzer_output, crashes_dir, artifact_files)
         if crash_input is None:
@@ -273,6 +345,7 @@ async def run_hybrid_fuzz_impl(
                 "CRASH_EVIDENCE_INCOMPLETE",
                 "Sanitizer output was recognized, but its crash input could not be linked to this fuzz run.",
                 hint="Preserve the LibFuzzer crash artifact and its 'Test unit written to' path.",
+                **artifact_details,
             )
         try:
             crash_input_sha256 = _hash_file(crash_input)
@@ -280,6 +353,7 @@ async def run_hybrid_fuzz_impl(
             return failure(
                 "CRASH_EVIDENCE_INCOMPLETE",
                 f"Could not read the crash input artifact: {type(e).__name__}",
+                **artifact_details,
             )
         cvss = triage.get("cvss") or {}
         triage.update(
@@ -302,13 +376,24 @@ async def run_hybrid_fuzz_impl(
             "CRASH_TRIAGE_INCOMPLETE",
             "Fuzzer produced crash artifacts without a recognized sanitizer report.",
             hint="Inspect the crash artifacts and sanitizer configuration before reporting findings.",
+            **artifact_details,
         )
 
     if fuzz_execution_status == "crash_detected" and not crashes_found:
-        return failure("CRASH_TRIAGE_INCOMPLETE", "Sanitizer output could not be triaged.")
+        return failure(
+            "CRASH_TRIAGE_INCOMPLETE",
+            "Sanitizer output could not be triaged.",
+            **artifact_details,
+        )
 
     if not crashes_found and not artifact_files:
         remove_run_workspace()
+
+    # UBSan diagnostics that no crash input accounts for
+    linked_message = crashes_found[0].get("error_message") if crashes_found else None
+    unlinked_diagnostics = [
+        d for d in find_ubsan_diagnostics(fuzzer_output) if d["message"] != linked_message
+    ][:10]
 
     # Extract execs/sec metric from log
     m_execs = re.search(r"stat::number_of_executed_units:\s+(\d+)", fuzzer_output)
@@ -321,17 +406,19 @@ async def run_hybrid_fuzz_impl(
             hint="Confirm the target is a LibFuzzer-compatible binary, provide a non-empty corpus, and rerun the campaign.",
         )
 
-    result_data = {
+    result_data: dict[str, Any] = {
         "target_binary": str(target_bin),
         "fuzzing_duration_seconds": max_total_time_seconds,
         "concolic_seeds_injected": solved_seeds_count,
+        "concolic_solving": concolic,
         "total_executions": exec_units,
         "crashes_detected": len(crashes_found),
         "execution_status": fuzz_execution_status,
         "crash_artifacts": [str(p) for p in artifact_files[:10]],
         "triaged_crashes": crashes_found,
+        "unlinked_diagnostics": unlinked_diagnostics,
         "summary": (
-            f"Fuzzing stopped after a sanitizer crash with {exec_units} executed units reported. "
+            f"Fuzzing stopped after a crash with {exec_units} executed units reported. "
             f"Detected {len(crashes_found)} unique crash signatures ({len(artifact_files)} crash files saved)."
             if fuzz_execution_status == "crash_detected"
             else f"Fuzzing completed with {exec_units} executions. "
@@ -339,4 +426,16 @@ async def run_hybrid_fuzz_impl(
         ),
     }
 
-    return success(result_data)
+    warnings: list[str] = []
+    if concolic["status"] not in ("completed", "disabled"):
+        warnings.append(f"Concolic seed solving did not complete: {concolic['reason']}")
+    if unlinked_diagnostics:
+        result_data["summary"] += (
+            f" {len(unlinked_diagnostics)} UBSan diagnostic(s) were reported without a crash "
+            "input; see unlinked_diagnostics."
+        )
+        warnings.append(
+            "UBSan reported undefined behavior that no crash input accounts for; this run "
+            "is not clean."
+        )
+    return success(result_data, warnings=warnings)

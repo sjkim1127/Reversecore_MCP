@@ -13,6 +13,7 @@ import asyncio
 import collections
 import hashlib
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,10 +22,13 @@ from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.result import ToolResult, success
+from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import get_workspace_config, validate_file_path
 
 logger = get_logger(__name__)
+
+# How long the sniffer thread may take to open its sockets
+_START_TIMEOUT_SECONDS = 3.0
 
 
 def _get_scapy() -> Any:
@@ -134,10 +138,45 @@ class LivePcapRecorder:
         self.permission_warning: str | None = None
         self.is_active = False
         self._summary: dict[str, Any] | None = None
+        self._ready = threading.Event()
+        self._stop_requested = threading.Event()
+
+    def _on_sniffer_started(self) -> None:
+        """Runs in the sniffer thread once its sockets are open."""
+        if self._stop_requested.is_set():
+            # Nobody is waiting any more; raising ends the thread instead of leaking it
+            raise RuntimeError("capture was abandoned before it started")
+        self._ready.set()
+
+    def _wait_until_sniffing(self) -> None:
+        """Block until the sniffer thread is really capturing.
+
+        Scapy opens its sockets inside the thread: a missing privilege shows up there,
+        not in ``start()``, and a ``stop()`` issued before then stops nothing.
+
+        Raises:
+            RuntimeError: When the thread ends or stalls before it starts capturing.
+        """
+        thread = getattr(self.sniffer, "thread", None)
+        if thread is None:
+            return  # nothing to wait for
+        deadline = time.monotonic() + _START_TIMEOUT_SECONDS
+        while not (self._ready.is_set() and hasattr(self.sniffer, "continue_sniff")):
+            if not thread.is_alive() or time.monotonic() >= deadline:
+                error = getattr(self.sniffer, "exception", None) or "the sniffer did not start"
+                self._stop_requested.set()
+                raise RuntimeError(str(error))
+            time.sleep(0.01)
 
     def start(self) -> None:
-        """Begin capturing packets asynchronously in the background."""
+        """Begin capturing packets asynchronously in the background.
+
+        Returns once packets are being captured. On failure ``is_active`` stays False
+        and ``permission_warning`` says why.
+        """
         self._summary = None
+        self._ready.clear()
+        self._stop_requested.clear()
         try:
             self.scapy = _get_scapy()
             self.output_pcap.parent.mkdir(parents=True, exist_ok=True)
@@ -146,8 +185,11 @@ class LivePcapRecorder:
                 filter=self.bpf_filter,
                 count=self.packet_limit,
                 store=True,
+                started_callback=self._on_sniffer_started,
+                stop_filter=lambda _packet: self._stop_requested.is_set(),
             )
             self.sniffer.start()
+            self._wait_until_sniffing()
             self.is_active = True
         except Exception as exc:
             # Handle unprivileged environments (e.g. non-root without CAP_NET_RAW or macOS /dev/bpf)
@@ -169,7 +211,10 @@ class LivePcapRecorder:
         if self._summary is not None:
             return dict(self._summary)
         packets: list[Any] = []
+        capture_status = "unavailable"
+        self._stop_requested.set()
         if self.is_active and self.sniffer:
+            capture_status = "captured"
             # Scapy stops the sniffer by itself once ``count`` packets are captured, and
             # AsyncSniffer.stop() then raises "Not running!". Collecting the results must
             # not depend on stop() succeeding or every captured packet is lost.
@@ -179,10 +224,16 @@ class LivePcapRecorder:
             except Exception as exc:
                 logger.debug(f"Error stopping sniffer: {exc}")
                 self.permission_warning = f"Error during capture finalization: {exc}"
+                capture_status = "error"
+            failed_with = getattr(self.sniffer, "exception", None)
+            if failed_with is not None:
+                self.permission_warning = f"Packet capture failed: {failed_with}"
+                capture_status = "error"
             try:
                 packets = list(getattr(self.sniffer, "results", None) or [])
             except Exception as exc:
                 logger.debug(f"Error reading sniffer results: {exc}")
+                capture_status = "error"
             finally:
                 self.is_active = False
 
@@ -206,6 +257,7 @@ class LivePcapRecorder:
         summary = _summarize_packets(packets)
         summary.update(
             {
+                "capture_status": capture_status,
                 "pcap_file": self.output_pcap.name,
                 "pcap_path": str(self.output_pcap),
                 "pcap_size_bytes": pcap_size,
@@ -244,6 +296,7 @@ async def capture_network_traffic(
 
     Returns:
         ToolResult with PCAP file details, protocol breakdown, IP addresses, and DNS queries.
+        CAPTURE_UNAVAILABLE when packets cannot be captured (no raw socket privilege).
 
     Example:
         >>> result = await capture_network_traffic(duration_seconds=3, bpf_filter="tcp")
@@ -275,12 +328,24 @@ async def capture_network_traffic(
     recorder.start()
 
     try:
-        # Wait for the capture duration
-        await asyncio.sleep(float(target_duration))
+        # Wait for the capture duration, unless the capture never started
+        if recorder.is_active or not recorder.permission_warning:
+            await asyncio.sleep(float(target_duration))
     finally:
         # Also runs when the tool call is cancelled: otherwise the sniffer thread and
         # its raw socket stay alive for the rest of the server's lifetime.
         summary = recorder.stop()
+    capture_status = summary.get("capture_status")
+    if capture_status == "unavailable" or (
+        capture_status == "error" and not summary["total_packets"]
+    ):
+        # An empty PCAP would read as "no traffic"
+        target_pcap.unlink(missing_ok=True)
+        return failure(
+            "CAPTURE_UNAVAILABLE",
+            summary.get("permission_warning") or "Packets could not be captured.",
+            hint="Run with root or CAP_NET_RAW (Linux), or grant access to /dev/bpf* (macOS).",
+        )
     validated_pcap = validate_file_path(str(target_pcap))
     summary["pcap_path"] = str(validated_pcap)
 

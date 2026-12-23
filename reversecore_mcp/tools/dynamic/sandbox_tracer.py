@@ -10,6 +10,8 @@ without requiring Radare2, GDB, or heavy external virtualization:
 - Records real-time network packets to PCAP during execution
 - Parses syscall activity (files, sockets, process forks, blocked calls) via strace
 - Streams stdout/stderr into capped buffers (bounded memory, partial output on timeout)
+- Kills every process the sample leaves behind (see ``process_supervision``)
+- Reports which telemetry could not be collected instead of an empty, clean-looking result
 - Classifies signal deaths (negative asyncio codes and 128+N), with opt-in rlimits
 - Hashes and classifies dropped files and derives an explainable risk assessment
   (see ``trace_analysis``)
@@ -22,9 +24,9 @@ import os
 import platform
 import re
 import shutil
-import signal
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -34,15 +36,23 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import get_workspace_config, validate_file_path
-from reversecore_mcp.tools.dynamic.api_hooker import compile_api_hook, parse_hook_log
+from reversecore_mcp.tools.dynamic.api_hooker import (
+    HOOK_LOADED_EVENT,
+    compile_api_hook,
+    is_statically_linked,
+    parse_hook_log,
+)
 from reversecore_mcp.tools.dynamic.network_capture import LivePcapRecorder
-from reversecore_mcp.tools.dynamic.seccomp_profiles import get_profile_blocked_syscalls
+from reversecore_mcp.tools.dynamic.process_supervision import TRACE_ID_ENV, supervise
+from reversecore_mcp.tools.dynamic.seccomp_profiles import (
+    NETWORK_SYSCALLS,
+    get_profile_blocked_syscalls,
+)
 from reversecore_mcp.tools.dynamic.trace_analysis import (
     CappedBuffer,
     assess_risk,
     build_preexec,
     classify_exit,
-    collect_output,
     describe_dropped_files,
     validate_resource_limits,
 )
@@ -56,7 +66,16 @@ _STRACE_NET_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _STRACE_EXEC_PATTERN = re.compile(r'execve\("([^"]+)"', re.IGNORECASE)
-_STRACE_BLOCKED_PATTERN = re.compile(r"(\w+)\(.*=\s*-1\s+EPERM", re.IGNORECASE)
+# Only lines strace itself marks as tampered with, anchored so that a path or string
+# argument chosen by the sample cannot fake one. Matches both "name(...) = -1 EPERM" and
+# the "<... name resumed>" form used when another process interrupts the line.
+_STRACE_INJECTED_PATTERN = re.compile(
+    r"^\s*(?:\d+\s+)?(?:<\.\.\.\s+(\w+)\s+resumed|(\w+)\().*=\s*-1\s+EPERM\b.*\(INJECTED\)\s*$",
+    re.MULTILINE,
+)
+
+# Results of probing the installed strace, keyed by executable and ``-e`` expressions
+_STRACE_PROBES: dict[tuple[str, ...], bool] = {}
 
 # stderr fragments that suggest the sandbox wrapper itself (not the sample) failed
 _WRAPPER_FAILURE_SIGNATURES: tuple[bytes, ...] = (
@@ -129,6 +148,46 @@ def _is_strace_supported() -> bool:
     return _STRACE_SUPPORTED
 
 
+def _strace_accepts(strace: str, *expressions: str) -> bool:
+    """Whether this strace can run ``true`` with the given ``-e`` expressions."""
+    key = (strace, *expressions)
+    if key not in _STRACE_PROBES:
+        cmd = [strace, "-f", "-o", os.devnull]
+        for expression in expressions:
+            cmd.extend(["-e", expression])
+        cmd.append("true")
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return False  # possibly transient: do not remember it
+        _STRACE_PROBES[key] = res.returncode == 0
+    return _STRACE_PROBES[key]
+
+
+def _plan_injection(strace: str, syscalls: list[str]) -> list[str]:
+    """The subset of ``syscalls`` this strace can block without stopping the launch."""
+    if not _strace_accepts(strace, "trace=chroot", "fault=chroot:error=EPERM"):
+        return []
+    # One unknown name (older strace, other architecture) rejects the whole expression
+    if _strace_accepts(strace, f"trace={','.join(syscalls)}"):
+        known = list(syscalls)
+    else:
+        known = [name for name in syscalls if _strace_accepts(strace, f"trace={name}")]
+    # strace exempts the execve that launches the program from injection. Where that is
+    # not the case, injecting it would keep the sample from starting at all.
+    if "execve" in known and not _strace_accepts(
+        strace, "trace=execve", "fault=execve:error=EPERM"
+    ):
+        known.remove("execve")
+    return known
+
+
 def _ensure_executable(path: Path) -> int | None:
     """Temporarily add the owner-execute bit; return the original mode if it was changed."""
     if os.access(path, os.X_OK):
@@ -152,26 +211,12 @@ def _restore_mode(path: Path, original_mode: int | None) -> None:
         logger.debug(f"Failed to restore mode on {path}: {exc}")
 
 
-def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
-    """Kill the spawned process and, on POSIX, its whole process group."""
-    if os.name == "posix":
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-            return
-        except (ProcessLookupError, PermissionError):
-            pass
-    try:
-        proc.kill()
-    except ProcessLookupError:
-        pass
-
-
 def _snapshot_workspace(workspace: Path) -> dict[str, float]:
     """Take a lightweight mtime snapshot of files in workspace."""
     snapshot: dict[str, float] = {}
     try:
         for p in workspace.rglob("*"):
-            if p.is_file() and not p.name.startswith("."):
+            if p.is_file():
                 try:
                     snapshot[str(p.relative_to(workspace))] = p.stat().st_mtime
                 except OSError:
@@ -229,6 +274,12 @@ async def trace_execution(
     Monitors file system modifications, child process creation, network sockets,
     exit codes, crashes, and syscall activity. Supports Bubblewrap ('bwrap') namespace
     containment, user-space API hooking, Seccomp policies, and live network PCAP logging.
+    Processes the sample leaves running are killed and reported.
+
+    Telemetry that cannot be collected (no strace, hook library not loaded, no capture
+    privileges) is listed in ``risk_assessment.missing_telemetry`` and ``warnings``; a
+    risk level that would otherwise be "low" is then "unknown". Seccomp syscall blocking
+    needs strace and reports "partial_enforcement" when some syscalls cannot be blocked.
 
     Args:
         file_path: Absolute or workspace-relative path to the executable binary.
@@ -249,7 +300,8 @@ async def trace_execution(
     Returns:
         ToolResult with exit code, stdout/stderr (capped at max_output_bytes, with truncation
         flags), filesystem activity, hashed dropped files, crash status (including signal
-        deaths), syscalls, API calls and an explainable risk_assessment.
+        deaths), syscalls, API calls, surviving_processes and an explainable
+        risk_assessment.
 
     Example:
         >>> result = await trace_execution("/app/workspace/sample.bin", capture_pcap=True, api_hooking=True)
@@ -312,28 +364,50 @@ async def trace_execution(
         seccomp_profile = seccomp_profile.strip().lower()
         blocked_syscalls = get_profile_blocked_syscalls(seccomp_profile)
 
-    cmd: list[str] = []
+    # Configure API hooking if requested. The preload variables are meant for the sample
+    # only, never for the strace/bwrap wrapper.
+    hook_log_file: Path | None = None
+    hook_env: dict[str, str] = {}
+    hook_error: str | None = None
+    if api_hooking:
+        lib_hook, compile_error = compile_api_hook(workspace)
+        if lib_hook and lib_hook.exists():
+            hook_log_file = workspace / "tmp" / f"hook_{os.getpid()}_{int(time.time() * 1000)}.log"
+            is_darwin = platform.system() == "Darwin"
+            preload_var = "DYLD_INSERT_LIBRARIES" if is_darwin else "LD_PRELOAD"
+            hook_env = {preload_var: str(lib_hook), "REVERSECORE_HOOK_LOG": str(hook_log_file)}
+        else:
+            hook_error = compile_error or "The hook library was not built."
+
+    # Tags every descendant of this run so that leftovers can be found
+    trace_id = uuid.uuid4().hex
+    safe_env[TRACE_ID_ENV] = trace_id
+
+    cmd: list[str] = [str(validated_path), *args_list]
     if has_strace:
+        strace_path = shutil.which("strace") or "strace"
         strace_log_file = workspace / "tmp" / f"strace_{os.getpid()}_{int(time.time() * 1000)}.log"
         strace_cmd = [
-            shutil.which("strace") or "strace",
+            strace_path,
             "-f",  # Follow child processes
             "-s",
             "128",  # String length
-            "-e",
-            "trace=file,process,network",
             "-o",
             str(strace_log_file),
         ]
         if blocked_syscalls:
-            injected_syscalls = blocked_syscalls[:25]
-            inject_spec = f"fault={','.join(injected_syscalls)}:error=EPERM"
-            strace_cmd.extend(["-e", inject_spec])
-
-        strace_cmd.extend([str(validated_path), *args_list])
-        cmd = strace_cmd
-    else:
-        cmd = [str(validated_path), *args_list]
+            injected_syscalls = await asyncio.to_thread(
+                _plan_injection, strace_path, blocked_syscalls
+            )
+        # strace only tampers with syscalls that are also in the trace set
+        strace_cmd.extend(["-e", ",".join(["trace=file,process,network", *injected_syscalls])])
+        if injected_syscalls:
+            strace_cmd.extend(["-e", f"fault={','.join(injected_syscalls)}:error=EPERM"])
+        for key, value in hook_env.items():
+            strace_cmd.extend(["-E", f"{key}={value}"])
+        cmd = [*strace_cmd, *cmd]
+    elif not use_bwrap:
+        safe_env.update(hook_env)
 
     # Prepend bwrap sandbox if enabled
     if use_bwrap:
@@ -358,20 +432,11 @@ async def trace_execution(
             "--die-with-parent",
             "--new-session",
         ]
+        for key, value in hook_env.items():
+            bwrap_prefix.extend(["--setenv", key, value])
         if seccomp_profile in ("no_network", "strict"):
             bwrap_prefix.append("--unshare-net")
         cmd = [*bwrap_prefix, *cmd]
-
-    # Configure API hooking if requested
-    hook_log_file: Path | None = None
-    if api_hooking:
-        lib_hook, _ = compile_api_hook(workspace)
-        if lib_hook and lib_hook.exists():
-            hook_log_file = workspace / "tmp" / f"hook_{os.getpid()}_{int(time.time() * 1000)}.log"
-            is_darwin = platform.system() == "Darwin"
-            preload_var = "DYLD_INSERT_LIBRARIES" if is_darwin else "LD_PRELOAD"
-            safe_env[preload_var] = str(lib_hook)
-            safe_env["REVERSECORE_HOOK_LOG"] = str(hook_log_file)
 
     # Initialize live packet capture if requested
     pcap_recorder: LivePcapRecorder | None = None
@@ -394,6 +459,7 @@ async def trace_execution(
     original_mode: int | None = None
     stdout_buf = CappedBuffer(max_output_bytes)
     stderr_buf = CappedBuffer(max_output_bytes)
+    survivors: dict[str, Any] = {}
 
     try:
         # Temporarily make the sample executable; the original mode is restored in finally
@@ -410,21 +476,13 @@ async def trace_execution(
         )
 
         input_bytes = stdin_input.encode("utf-8", errors="replace") if stdin_input else None
-        try:
-            # Output is streamed into capped buffers: memory stays bounded and partial
-            # output is preserved if the timeout fires.
-            await asyncio.wait_for(
-                collect_output(proc, input_bytes, stdout_buf, stderr_buf),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
-            timed_out = True
+        # Output is streamed into capped buffers: memory stays bounded and partial output
+        # is preserved if the timeout fires. No process of the sample outlives this call.
+        timed_out, survivors = await supervise(
+            proc, input_bytes, stdout_buf, stderr_buf, timeout, trace_id
+        )
+        if timed_out:
             logger.warning(f"Execution of {validated_path.name} timed out after {timeout}s")
-            try:
-                _kill_process_tree(proc)
-                await proc.wait()
-            except Exception:
-                pass
 
     except Exception as exc:
         return failure("EXECUTION_FAILED", f"Failed to launch binary: {exc}")
@@ -475,43 +533,81 @@ async def trace_execution(
         "child_executions": [],
         "blocked_calls": [],
     }
-    if strace_log_file and strace_log_file.exists():
+    monitoring_error: str | None = None
+    if use_bwrap:
+        monitoring_error = "syscalls are not traced under the bwrap backend"
+    elif not has_strace:
+        monitoring_error = "strace is not installed or ptrace is not permitted"
+    if strace_log_file:
+        strace_text = ""
         try:
             strace_text = strace_log_file.read_text(encoding="utf-8", errors="replace")
-            # Files
-            files_opened = list(dict.fromkeys(_STRACE_FILE_PATTERN.findall(strace_text)))
-            syscall_activity["opened_files"] = [
-                f for f in files_opened if not f.startswith("/etc/ld.so")
-            ][:20]
-            # Network
-            nets = _STRACE_NET_PATTERN.findall(strace_text)
-            syscall_activity["network_connections"] = [
-                {"ip": ip, "port": port} for port, ip in nets
-            ][:15]
-            # Child execve
-            execs = list(dict.fromkeys(_STRACE_EXEC_PATTERN.findall(strace_text)))
-            syscall_activity["child_executions"] = [e for e in execs if e != str(validated_path)][
-                :10
-            ]
-            # Blocked syscalls by Seccomp / fault injection
-            blocked_matches = list(dict.fromkeys(_STRACE_BLOCKED_PATTERN.findall(strace_text)))
-            syscall_activity["blocked_calls"] = blocked_matches
-        except Exception as exc:
-            logger.debug(f"Failed to parse strace log: {exc}")
+        except OSError as exc:
+            logger.debug(f"Failed to read strace log: {exc}")
         finally:
             try:
                 strace_log_file.unlink(missing_ok=True)
-            except Exception:
+            except OSError:
                 pass
+        if not strace_text.strip():
+            monitoring_error = "strace produced no trace log"
+
+        # Files
+        files_opened = list(dict.fromkeys(_STRACE_FILE_PATTERN.findall(strace_text)))
+        syscall_activity["opened_files"] = [
+            f for f in files_opened if not f.startswith("/etc/ld.so")
+        ][:20]
+        # Network
+        nets = _STRACE_NET_PATTERN.findall(strace_text)
+        syscall_activity["network_connections"] = [{"ip": ip, "port": port} for port, ip in nets][
+            :15
+        ]
+        # Child execve
+        execs = list(dict.fromkeys(_STRACE_EXEC_PATTERN.findall(strace_text)))
+        syscall_activity["child_executions"] = [e for e in execs if e != str(validated_path)][:10]
+        # Syscalls the Seccomp profile actually blocked (never a plain EPERM)
+        if injected_syscalls:
+            names = (
+                resumed or called
+                for resumed, called in _STRACE_INJECTED_PATTERN.findall(strace_text)
+            )
+            syscall_activity["blocked_calls"] = [
+                name for name in dict.fromkeys(names) if name in injected_syscalls
+            ]
 
     # Parse hooked API log if available
     api_calls: list[dict[str, Any]] = []
+    hook_loaded = False
     if hook_log_file and hook_log_file.exists():
-        api_calls = parse_hook_log(hook_log_file)
+        records = parse_hook_log(hook_log_file)
+        api_calls = [c for c in records if c.get("api") != HOOK_LOADED_EVENT]
+        hook_loaded = bool(records)
         try:
             hook_log_file.unlink(missing_ok=True)
-        except Exception:
+        except OSError:
             pass
+    if api_hooking and hook_error is None and is_statically_linked(validated_path):
+        # A dynamic child may have loaded the library; the sample itself cannot
+        hook_error = "The sample is statically linked, so its own calls cannot be intercepted."
+    if api_hooking and not hook_loaded and hook_error is None:
+        hook_error = (
+            "The hook library was built but never loaded into the sample (statically "
+            "linked, SIP-protected or hardened binary, or the sample did not start)."
+        )
+
+    # Telemetry that was asked for, or is always expected, but could not be collected
+    gaps: dict[str, str] = {}
+    if monitoring_error:
+        gaps["syscall_activity"] = (
+            "Syscalls, network connections and child processes were not monitored: "
+            f"{monitoring_error}."
+        )
+    if hook_error:
+        gaps["api_activity"] = f"API calls were not monitored: {hook_error}"
+    pcap_captured = pcap_summary is not None and pcap_summary.get("capture_status") == "captured"
+    if capture_pcap and not pcap_captured:
+        reason = (pcap_summary or {}).get("permission_warning") or "packet capture failed"
+        gaps["network_capture"] = f"Network traffic was not monitored: {reason}"
 
     # Anomaly scoring
     anomalies: list[str] = []
@@ -521,6 +617,21 @@ async def trace_execution(
         )
     if crash_info and crash_info.get("is_crash"):
         anomalies.append(f"Process crashed with signal: {crash_info['signal_name']}")
+    if survivors["detected"]:
+        if survivors["killed_pids"]:
+            anomalies.append(
+                f"Sample left {len(survivors['killed_pids'])} background process(es) running; "
+                "they were killed"
+            )
+        elif survivors["output_pipes_held_open"]:
+            anomalies.append(
+                "A background process outside the sample's process group kept its output "
+                "open and could not be terminated; output capture was cut off"
+            )
+        else:
+            anomalies.append(
+                "Sample left background process(es) running in its process group; they were killed"
+            )
     if fs_diff["created_files"]:
         anomalies.append(
             f"Process dropped or created {len(fs_diff['created_files'])} file(s): {', '.join(fs_diff['created_files'][:5])}"
@@ -557,6 +668,7 @@ async def trace_execution(
         syscall_activity=syscall_activity,
         api_calls=api_calls,
         pcap_summary=pcap_summary,
+        missing_telemetry=list(gaps),
     )
 
     result: dict[str, Any] = {
@@ -578,6 +690,8 @@ async def trace_execution(
         "file_activity": fs_diff,
         "dropped_files": dropped_files,
         "syscall_activity": syscall_activity,
+        "syscall_monitoring": {"enabled": monitoring_error is None, "reason": monitoring_error},
+        "surviving_processes": survivors,
         "anomalies": anomalies,
         "risk_assessment": risk_assessment,
     }
@@ -587,30 +701,43 @@ async def trace_execution(
 
     if api_hooking:
         result["api_activity"] = {
-            "hooking_enabled": True,
+            "hooking_enabled": hook_error is None,
+            "reason": hook_error,
             "total_calls_intercepted": len(api_calls),
             "calls": api_calls[:50],
         }
 
+    warnings = list(gaps.values())
     if sandbox_wrapper_warning:
         result["sandbox_warning"] = sandbox_wrapper_warning
         anomalies.append(sandbox_wrapper_warning)
+        warnings.append(sandbox_wrapper_warning)
 
     if seccomp_profile:
-        if has_strace and injected_syscalls:
-            enforcement = "strace_fault_injection"
+        enforced: list[str] = []
+        if injected_syscalls and monitoring_error is None:
+            enforced = injected_syscalls
+            complete = len(enforced) == len(blocked_syscalls)
+            enforcement = "strace_fault_injection" if complete else "partial_enforcement"
         elif use_bwrap and seccomp_profile in ("no_network", "strict"):
             enforcement = "bwrap_unshare_net"  # network only; syscalls are not filtered
         else:
             enforcement = "not_enforced"
+        contained = NETWORK_SYSCALLS if enforcement == "bwrap_unshare_net" else enforced
+        unenforced = [name for name in blocked_syscalls if name not in contained]
+        if unenforced:
+            warnings.append(
+                f"Seccomp profile '{seccomp_profile}' is not fully enforced ({enforcement}); "
+                f"these syscalls were NOT blocked: {', '.join(unenforced)}."
+            )
         result["seccomp_profile"] = {
             "profile_name": seccomp_profile,
             "blocked_syscalls": blocked_syscalls,
-            "enforced_syscalls": injected_syscalls
-            if enforcement == "strace_fault_injection"
-            else [],
+            "enforced_syscalls": enforced,
+            "unenforced_syscalls": unenforced,
             "enforcement": enforcement,
-            "violations_detected": len(syscall_activity["blocked_calls"]),
+            # None: blocked calls cannot be observed without strace fault injection
+            "violations_detected": len(syscall_activity["blocked_calls"]) if enforced else None,
         }
 
     if pcap_summary:
@@ -626,10 +753,12 @@ async def trace_execution(
             f" Seccomp profile '{seccomp_profile}' enforcement: "
             f"{result['seccomp_profile']['enforcement']}."
         )
-    if pcap_summary:
+    if pcap_summary and pcap_captured:
         status_msg += f" Logged PCAP ({pcap_summary['total_packets']} pkts)."
     status_msg += f" Risk: {risk_assessment['level']} ({risk_assessment['score']}/100)."
-    if api_hooking:
+    if gaps:
+        status_msg += f" Incomplete telemetry, not monitored: {', '.join(gaps)}."
+    if api_hooking and not hook_error:
         status_msg += f" Intercepted {len(api_calls)} API call(s)."
 
-    return success(data=result, message=status_msg)
+    return success(data=result, message=status_msg, warnings=warnings)
