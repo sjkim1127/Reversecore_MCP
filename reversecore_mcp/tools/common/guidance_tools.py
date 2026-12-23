@@ -48,7 +48,7 @@ _BUILTIN_PLAYBOOKS: tuple[GuidanceSection, ...] = (
             "   - Call `inspect_unity_il2cpp(metadata_path, binary_path=..., detail='summary')` to recover managed namespaces, class definitions, method names, and decrypted string literals.\n"
             "5. **Native C/C++ Functions & Feature Reconstruction**:\n"
             "   - Start with `Radare2_decompile_function(file_path, address, detail='summary')` or `r2_decompile(file_path, address, detail='summary')`.\n"
-            "   - To rebuild a binary feature in modern C or Python with ESIL behavioral verification, call `reconstruct_feature_code(file_path, address_or_symbol, target_language='python')`.\n"
+            "   - To rebuild a binary feature in modern C or Python, call `reconstruct_feature_code(file_path, address_or_symbol, target_language='python')`. Only Python reconstructions are compared with ESIL emulation.\n"
             "6. **Network PCAP & Memory Dumps**:\n"
             "   - Use `pcap_analyze` / `pcap_extract_c2` for network captures and `memory_analyze` / `memory_extract_strings(dump_path, detail='summary')` for RAM dumps."
         ),
@@ -147,7 +147,7 @@ _BUILTIN_PLAYBOOKS: tuple[GuidanceSection, ...] = (
     ),
     GuidanceSection(
         locator="playbook:feature-reconstruction#equivalence-loop",
-        title="Feature Code Reconstruction & ESIL Equivalence Verification",
+        title="Feature Code Reconstruction & ESIL Equivalence Testing",
         category="reconstruction",
         tags=(
             "reconstruct",
@@ -159,15 +159,16 @@ _BUILTIN_PLAYBOOKS: tuple[GuidanceSection, ...] = (
             "c",
         ),
         content=(
-            "## Reconstructing Binary Features with Equivalence Proofs\n\n"
+            "## Reconstructing Binary Features with Equivalence Testing\n\n"
             "When a user asks to understand how an app feature, hash function, or algorithm works and rebuild it:\n\n"
             "1. **Run `reconstruct_feature_code`**:\n"
-            "   `reconstruct_feature_code(file_path, address_or_symbol, target_language='python', test_inputs=[{'eax': 0x10}])`\n"
-            "2. **Inspect the Verification Ledger**:\n"
-            "   - `decompilation_completeness`: Confirms r2ghidra/pdc recovered instructions without badop gaps.\n"
-            "   - `structural_branch_parity`: Compares control-flow branches between original binary and synthesized code.\n"
-            "   - `api_call_preservation`: Verifies external library calls are preserved.\n"
-            "   - `esil_behavioral_equivalence`: Executes test vectors on the binary via Radare2 ESIL emulation.\n"
+            "   `reconstruct_feature_code(file_path, address_or_symbol, target_language='python', test_inputs=['0x10', '1,2,3,4'])`\n"
+            '   Each test vector is an "a,b,c,d" string of up to four integers (decimal or 0x hex) passed as the first register arguments.\n'
+            "2. **Read `equivalence_status`**:\n"
+            "   - `VERIFIED`: every vector was evaluated on both sides and the low 32 bits of the results agree. This is testing, not a proof.\n"
+            "   - `MISMATCH`: at least one vector gives a different result.\n"
+            "   - `UNVERIFIED`: behaviour was not fully compared, e.g. C output, no test vectors, calls to other code or a non-x86-64 binary.\n"
+            "   Details are in `verification_ledger.emulation_verification`; control-flow parity is not checked.\n"
             "3. **Respect Epistemological Boundaries**:\n"
             "   Always report `observations`, `inferences`, and `residual_unknowns` distinctly."
         ),

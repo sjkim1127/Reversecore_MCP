@@ -540,7 +540,13 @@ async def test_analyze_binary_leaves_unknown_mitigations_unknown(
 ):
     target = workspace_dir / "noise.bin"
     target.write_bytes(b"\x13\x37" * 1500)
-    with patch.object(meta_tools, "execute_r2_command", new=AsyncMock(return_value=("[]", 2))):
+
+    # One string, so that there is something to report for the unrecognized file
+    async def fake_r2(path, commands, **kwargs):
+        output = json.dumps([{"string": "plain text"}]) if commands == ["izzj"] else "[]"
+        return output, len(output)
+
+    with patch.object(meta_tools, "execute_r2_command", side_effect=fake_r2):
         res = await meta_tools.analyze_binary(str(target), goal="vuln", decompile=False)
 
     assert res.data["mitigations"]["nx"] is None

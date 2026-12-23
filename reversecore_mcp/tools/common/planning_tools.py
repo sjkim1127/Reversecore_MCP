@@ -95,6 +95,9 @@ async def recommend_analysis_plan(
 
     Returns:
         ToolResult with machine-readable AnalysisPlan and recommended next tool hint.
+        If the first step cannot run yet (a parameter listed in ``needs_input``
+        or a missing dependency), the hint has low confidence and the result
+        carries a warning.
     """
     plan = generate_analysis_plan(
         target_file=target_file,
@@ -110,19 +113,30 @@ async def recommend_analysis_plan(
 
     # Formulate next-tool hint from first step if available
     hints = []
+    warnings = []
     if plan.primary_steps:
         first_step = plan.primary_steps[0]
+        reason = f"Plan step 1: {first_step.purpose}"
+        blockers = []
+        if first_step.needs_input:
+            blockers.append(f"supply {', '.join(first_step.needs_input)}")
+        if not first_step.available:
+            blockers.append(str(first_step.missing_dependency))
+        if blockers:
+            warnings.append(f"Step 1 ({first_step.tool}) cannot run yet: {'; '.join(blockers)}.")
+            reason = f"{reason}. {warnings[0]}"
         hints.append(
             {
                 "tool": first_step.tool,
-                "reason": f"Plan step 1: {first_step.purpose}",
-                "confidence": "high",
+                "reason": reason,
+                "confidence": "low" if blockers else "high",
                 "suggested_args": first_step.parameters,
+                "needs_input": first_step.needs_input,
                 "priority": 1,
             }
         )
 
-    return success(plan_dict, hints=hints)
+    return success(plan_dict, hints=hints, warnings=warnings)
 
 
 __all__ = [

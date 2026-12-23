@@ -354,18 +354,17 @@ async def scan_workspace(
     ctx: Context | None = None,
 ) -> ToolResult:
     """
-    Batch scan all files in the workspace using multiple tools in parallel.
+    Batch identify the files in the workspace and parse the binaries among them.
 
-    This tool performs a comprehensive scan of the workspace to identify files,
-    analyze binaries, and detect threats. It runs 'run_file', 'parse_binary_with_lief',
-    and 'run_yara' (if rules exist) on all matching files concurrently.
+    Runs 'run_file' on every matching file and 'parse_binary_with_lief' on the
+    executables, concurrently. YARA is not run and no threat detection is done:
+    call 'run_yara' with a rule file for that.
 
     **Workflow:**
     1. Identify files matching patterns (default: all files)
     2. Run 'file' command on all files
     3. Run 'LIEF' analysis on executable files
-    4. Run 'YARA' scan if rules are available
-    5. Aggregate results into a single report
+    4. Aggregate results into a single report
 
     Args:
         file_patterns: List of glob patterns to include (e.g., ["*.exe", "*.dll"]).
@@ -462,13 +461,6 @@ async def scan_workspace(
                         file_result["lief_metadata"] = content
             except Exception as e:
                 file_result["lief_error"] = str(e)
-
-        # Task 3: YARA (sync, run in thread)
-        # Check if we have a default yara rule file or if user provided one (not supported in this batch mode yet, skipping for now or using default)
-        # For now, we skip YARA in batch mode unless we have a default rule path in config,
-        # but let's assume we might want to add it later.
-        # To keep it simple and robust, we'll skip YARA for now in this initial implementation
-        # unless we want to scan against a specific rule file which isn't passed here.
 
         # Recorded as soon as it is complete, so that a timeout keeps it
         results[key] = file_result

@@ -22,6 +22,11 @@ from reversecore_mcp.tools.radare2.r2ghidra_tools import r2_decompile
 
 logger = get_logger(__name__)
 
+# Page size that returns every change of a diff at once
+_ALL_CHANGES = 1_000_000
+# Decompiling is slow, so only the first changed functions are explained
+_MAX_EXPLAINED = 3
+
 
 # Note: PatchExplainerPlugin has been removed.
 # The explain_patch tool is now registered via CommonToolsPlugin in common/__init__.py.
@@ -50,7 +55,10 @@ async def explain_patch(
         ctx: FastMCP Context (auto-injected).
 
     Returns:
-        ToolResult containing the explanation report.
+        ToolResult containing the explanation report: ``explanations`` for
+        functions present in both binaries, ``unpaired_functions`` (in one binary
+        only, not compared) and ``byte_level_differences`` from the diff. An
+        error is returned if no changed function could be decompiled.
     """
     path_a = validate_file_path(file_path_a)
     path_b = validate_file_path(file_path_b)
@@ -62,7 +70,9 @@ async def explain_patch(
     if ctx:
         await ctx.info("📊 Diffing binaries to find changed functions...")
 
-    diff_result = await diff_binaries(str(path_a), str(path_b), function_name=function_name)
+    diff_result = await diff_binaries(
+        str(path_a), str(path_b), function_name=function_name, page_size=_ALL_CHANGES
+    )
 
     if diff_result.status != "success":
         return failure(
@@ -73,79 +83,86 @@ async def explain_patch(
     diff_data = (
         json.loads(diff_result.data) if isinstance(diff_result.data, str) else diff_result.data
     )
-    changes = diff_data.get("changes", []) if diff_data else []
-    if not changes:
+    diff_data = diff_data or {}
+    changes = diff_data.get("changes") or []
+    byte_level = diff_data.get("byte_level_differences") or []
+    # The listed differences are capped; the summary holds the full count
+    byte_level_count = (diff_data.get("summary") or {}).get(
+        "byte_level_differences", len(byte_level)
+    )
+
+    # A change has one address per binary: each version is decompiled at its own
+    paired: list[dict[str, Any]] = []
+    unpaired: list[dict[str, Any]] = []
+    seen = set()
+    for change in changes:
+        address = change.get("address")
+        key = (address, change.get("address_a"), change.get("address_b"))
+        if not address or key in seen:
+            continue
+        seen.add(key)
+        if change.get("type") == "unpaired_function":
+            unpaired.append(
+                {
+                    "function": change.get("function"),
+                    "address": address,
+                    "description": change.get("description"),
+                }
+            )
+        elif change.get("address_a") and change.get("address_b"):
+            paired.append(change)
+
+    notes: list[str] = []
+    if unpaired:
+        notes.append(f"{len(unpaired)} function(s) exist in only one binary and were not compared.")
+    if byte_level_count:
+        notes.append(
+            f"{byte_level_count} function(s) differ in address-encoding bytes only; "
+            "a retargeted data reference cannot be ruled out."
+        )
+    if diff_data.get("output_truncated"):
+        notes.append("The diff output was truncated, so the list of changes is incomplete.")
+
+    if not paired:
+        if not changes:
+            headline = (
+                "No instruction changes detected."
+                if byte_level_count
+                else "No significant code changes detected."
+            )
+        elif unpaired:
+            headline = "No function present in both binaries changed."
+        else:
+            headline = "No changed functions identified to analyze."
         return success(
             {
-                "summary": "No significant code changes detected.",
+                "summary": " ".join([headline, *notes]),
                 "changes": [],
+                "unpaired_functions": unpaired,
+                "byte_level_differences": byte_level,
             }
         )
 
-    # Filter for code changes (ignore new/deleted functions for now, focus on modified)
-    modified_funcs = []
-    if function_name:
-        # If specific function requested, use it
-        modified_funcs.append(
-            {"address": function_name, "name": function_name}
-        )  # Address might be name here
-    else:
-        # Extract function names/addresses from changes
-        # diff_binaries returns list of changes. We need to map them to functions.
-        # For simplicity, let's assume we can get a list of changed function addresses/names.
-        # Since diff_binaries output format might vary, let's rely on what we have.
-        # If diff_binaries returns a list of changes, we might need to parse it.
-        # BUT, diff_tools.diff_binaries returns a structured JSON.
-        # Let's assume for this implementation we pick top 3 changed functions if not specified.
-        # To do this properly, we might need a helper to map changes to functions.
-        # For now, let's try to analyze the function specified or warn if none.
-        pass
-
-    # If no function specified, we need to identify WHICH functions changed.
-    # diff_binaries might return raw offsets.
-    # Let's use a simpler approach: If function_name is None, we ask the user to specify one
-    # OR we try to find it.
-    # Actually, `diff_binaries` output has "address". We can try to resolve it to a name.
-
-    target_functions = []
-    if function_name:
-        target_functions.append(function_name)
-    else:
-        # Heuristic: Pick the first few changed addresses that look like functions
-        # This is a simplification. In a real scenario, we'd map offsets to symbols.
-        # For now, let's just take the first 3 unique addresses from changes.
-        seen = set()
-        for change in changes:
-            addr = change.get("address")
-            if addr and addr not in seen:
-                target_functions.append(addr)
-                seen.add(addr)
-            if len(target_functions) >= 3:
-                break
-
-    if not target_functions:
-        return success({"summary": "No changed functions identified to analyze."})
-
     explanations: list[dict[str, Any]] = []
 
-    for func in target_functions:
+    for change in paired[:_MAX_EXPLAINED]:
+        address_a, address_b = change["address_a"], change["address_b"]
+        func = function_name or change.get("function") or address_b
+        entry: dict[str, Any] = {"function": func, "address_a": address_a, "address_b": address_b}
+        explanations.append(entry)
+
         if ctx:
             await ctx.info(f"🧠 Analyzing function: {func}...")
 
-        # 2. Decompile Both Versions
-        # We use smart_decompile (which uses Ghidra/r2)
-        # Note: We need to handle the case where function exists in both.
-
-        # Decompile A
-        res_a = await r2_decompile(str(path_a), str(func))
+        # 2. Decompile both versions
+        res_a = await r2_decompile(str(path_a), address_a)
         code_a = (
             res_a.data.get("pseudo_c", "")
             if res_a.status == "success" and isinstance(res_a.data, dict)
             else ""
         )
 
-        # Decompile B
-        res_b = await r2_decompile(str(path_b), str(func))
+        res_b = await r2_decompile(str(path_b), address_b)
         code_b = (
             res_b.data.get("pseudo_c", "")
             if res_b.status == "success" and isinstance(res_b.data, dict)
@@ -153,28 +170,53 @@ async def explain_patch(
         )
 
         if not code_a or not code_b:
-            explanations.append(
-                {"function": func, "error": "Failed to decompile one or both versions."}
-            )
+            entry["error"] = "Failed to decompile one or both versions."
             continue
 
         # 3. Compare and Explain
         explanation = _generate_explanation(code_a, code_b)
-        explanations.append(
-            {
-                "function": func,
-                "explanation": explanation,
-                "structured_signals": _build_structured_patch_signals(explanation, str(func)),
-                "diff_snippet": _generate_diff_snippet(code_a, code_b),
-            }
+        entry["explanation"] = explanation
+        entry["structured_signals"] = _build_structured_patch_signals(explanation, str(func))
+        entry["diff_snippet"] = _generate_diff_snippet(code_a, code_b)
+
+    explained = sum(1 for entry in explanations if "explanation" in entry)
+    if not explained:
+        return failure(
+            "DECOMPILATION_FAILED",
+            f"None of the {len(explanations)} changed function(s) could be decompiled "
+            "in both binaries.",
+            hint="Compare them with Radare2_disassemble_function instead.",
+            explanations=explanations,
+        )
+
+    if explained == len(explanations):
+        headline = f"Analyzed {explained} function(s)."
+    else:
+        headline = (
+            f"Analyzed {explained} of {len(explanations)} function(s); "
+            "the others could not be decompiled."
+        )
+    if len(paired) > _MAX_EXPLAINED:
+        notes.insert(
+            0,
+            f"{len(paired) - _MAX_EXPLAINED} more changed function(s) were not analyzed; "
+            "pass function_name to explain one.",
         )
 
     return success(
         {
-            "summary": f"Analyzed {len(explanations)} function(s).",
+            "summary": " ".join([headline, *notes]),
             "explanations": explanations,
+            "unpaired_functions": unpaired,
+            "byte_level_differences": byte_level,
         }
     )
+
+
+def _count_calls(code: str, name: str) -> int:
+    """Count uses of the function ``name``, including its fortified ``__name_chk`` form."""
+    pattern = rf"(?<![A-Za-z0-9_])_{{0,2}}{name}(?:_chk)?(?![A-Za-z0-9_])"
+    return len(re.findall(pattern, code))
 
 
 def _generate_explanation(code_a: str, code_b: str) -> dict:
@@ -218,7 +260,10 @@ def _generate_explanation(code_a: str, code_b: str) -> dict:
     code_b_str = " ".join(lines_b)
 
     for old, new, msg in replacements:
-        if old in code_a_str and new in code_b_str:
+        # Whole names only ("gets" is not "fgets"), and calls must have moved
+        if _count_calls(code_a_str, old) > _count_calls(code_b_str, old) and _count_calls(
+            code_b_str, new
+        ) > _count_calls(code_a_str, new):
             explanation["details"].append(f"🔄 **API Hardening**: {msg} (`{old}` -> `{new}`)")
             explanation["summary"] = "Unsafe APIs were replaced."
 

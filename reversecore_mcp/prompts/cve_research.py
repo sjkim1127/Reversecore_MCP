@@ -114,7 +114,8 @@ def heap_exploit_mode(filename: str = "target_binary") -> str:
     - applicable_techniques: Ranked list of heap exploitation techniques
     - top_technique: Best technique for this binary + difficulty
     - grooming_pseudocode: Ready-to-adapt heap grooming strategy
-    - exploit_difficulty: easy / medium / hard
+    - exploit_difficulty: easy / medium / hard / unknown
+      (unknown = not enough could be determined; do not read it as hard or safe)
     - rop_available: Whether gadgets exist for ROP chain
 
     ─────────────────────────────────────────────────────────────────────────
