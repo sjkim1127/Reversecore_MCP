@@ -337,8 +337,8 @@ class AnalysisPriorityQueue:
 
         # Context-specific tool additions
         if "anti_debug" in text_corpus or "evas" in text_corpus:
-            if "r2_esil_simulator" not in tools:
-                tools.insert(0, "r2_esil_simulator")
+            if "emulate_machine_code" not in tools:
+                tools.insert(0, "emulate_machine_code")
         if "taint" in text_corpus:
             if "taint_trace" not in tools:
                 tools.append("taint_trace")
@@ -565,7 +565,7 @@ class AnalysisPriorityQueue:
                     "function" if addr else "artifact",
                     TargetPriority.HIGH.value,
                     f"Anti-analysis mechanism detected: {desc}",
-                    "simulate execution with r2_esil_simulator to test bypass logic",
+                    "simulate execution with emulate_machine_code to test bypass logic",
                     evidence_refs=[f"anti_analysis:{target_ident}"],
                 )
 

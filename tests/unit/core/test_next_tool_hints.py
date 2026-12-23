@@ -330,7 +330,9 @@ class TestBuildAutonomousHuntHints:
             rop_chains=[],
         )
         report_hint = next(h for h in hints if h["tool"] == "create_analysis_report")
-        assert report_hint["suggested_args"]["severity"] == "critical"
+        # create_analysis_report has no severity argument, so it is only advice.
+        assert report_hint["suggested_args"] == {"sample_path": "/ws/vuln.elf"}
+        assert "critical" in report_hint["reason"]
 
     def test_confirmed_exploits_report_severity_high_threshold(self):
         """< 3 confirmed → severity=high."""
@@ -341,7 +343,9 @@ class TestBuildAutonomousHuntHints:
             rop_chains=[],
         )
         report_hint = next(h for h in hints if h["tool"] == "create_analysis_report")
-        assert report_hint["suggested_args"]["severity"] == "high"
+        assert report_hint["suggested_args"] == {"sample_path": "/ws/vuln.elf"}
+        assert "high" in report_hint["reason"]
+        assert "critical" not in report_hint["reason"]
 
     def test_poc_without_rop_suggests_rop_chain(self):
         """POC scripts exist but no ROP → suggest build_rop_chain."""
@@ -381,7 +385,7 @@ class TestBuildAutonomousHuntHints:
         tools = {h["tool"] for h in hints}
         assert "run_fuzzing_campaign" in tools
         fuzz_hint = next(h for h in hints if h["tool"] == "run_fuzzing_campaign")
-        assert fuzz_hint["suggested_args"]["timeout"] == 300
+        assert fuzz_hint["suggested_args"]["timeout_seconds"] == 300
 
     def test_fuzzing_disabled_with_confirmed_does_not_suggest_fuzzing(self):
         """Fuzzing off but something was confirmed → no need to fuzz."""
