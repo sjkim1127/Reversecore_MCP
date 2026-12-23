@@ -30,7 +30,8 @@ _MAX_RETURNED_STRINGS = 10_000
 _MAX_RETURNED_OUTPUT_FILES = 100
 _MAX_RETURNED_SYMBOL_TABLES = 50
 # Printable ASCII stored as UTF-16LE, the usual form of Windows "wide" strings.
-_UTF16LE_PATTERN = re.compile(rb"(?:[\x20-\x7E]\x00)+")
+# (spelled with a leading pair so that re can skip ahead to candidate bytes)
+_UTF16LE_PATTERN = re.compile(rb"[\x20-\x7E]\x00(?:[\x20-\x7E]\x00)*")
 _HEX_BYTE_PATTERN = re.compile(r"[0-9a-fA-F]{2}\Z")
 
 
