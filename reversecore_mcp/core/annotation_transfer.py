@@ -300,26 +300,40 @@ class CrossBinaryTransferEngine:
         return ""
 
     async def _run_radiff2_graphdiff(self, path_a: Path, path_b: Path) -> list[dict[str, Any]]:
-        """Run radiff2 -A -C -j to obtain native function diffing if radiff2 exists."""
+        """Run ``radiff2 -A -C`` to obtain native function diffing if radiff2 exists.
+
+        The text table is read because radare2 5.x ignores ``-j`` together with ``-C``.
+
+        Args:
+            path_a: Source binary.
+            path_b: Target binary.
+
+        Returns:
+            One ``addr``, ``diff_addr``, ``dist`` and ``match`` record per paired function.
+        """
         if not shutil.which("radiff2"):
             return []
 
+        from reversecore_mcp.tools.analysis.diff_tools import _parse_code_diff
+
         try:
-            cmd = ["radiff2", "-A", "-C", "-j", str(path_a), str(path_b)]
+            cmd = ["radiff2", "-A", "-C", str(path_a), str(path_b)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
-            out_str = stdout.decode("utf-8", errors="replace").strip()
-            if not out_str:
-                return []
-            idx = out_str.find("[")
-            if idx != -1:
-                parsed = json.loads(out_str[idx:])
-                if isinstance(parsed, list):
-                    return [item for item in parsed if isinstance(item, dict)]
+            return [
+                {
+                    "addr": row["addr_a"],
+                    "diff_addr": row["addr_b"],
+                    "dist": row["ratio"],
+                    "match": row["status"],
+                }
+                for row in _parse_code_diff(stdout.decode("utf-8", errors="replace"))
+                if row["addr_b"] is not None
+            ]
         except Exception as exc:
             logger.debug(f"radiff2 graphdiff failed or timed out: {exc}")
         return []

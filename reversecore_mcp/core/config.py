@@ -400,6 +400,21 @@ class Settings(BaseSettings):
             raise ValueError(f"Invalid log level: {v}. Must be one of {valid_levels}")
         return v
 
+    @field_validator("sandbox_mode")
+    @classmethod
+    def validate_sandbox_mode(cls, v: str) -> str:
+        """Normalize the sandbox mode so that a typo stops the server at startup.
+
+        An empty value means ``auto``.
+        """
+        mode = v.strip().lower() or "auto"
+        valid_modes = ("auto", "host", "container", "disabled")
+        if mode not in valid_modes:
+            raise ValueError(
+                f"Invalid sandbox mode: {v!r}. Must be one of {', '.join(valid_modes)}"
+            )
+        return mode
+
     @field_validator("workspace", mode="before")
     @classmethod
     def expand_workspace_path(cls, v: str | Path | None) -> Path:

@@ -251,6 +251,24 @@ def _report_section(lines: list[str], error: str | None, nothing_found: str) -> 
     return "\n".join(lines) or nothing_found
 
 
+def _mitigation_status(value: Any) -> str:
+    """Render a mitigation value from LIEF; ``None`` means LIEF could not tell."""
+    if value is None:
+        return "not determined"
+    if isinstance(value, bool):
+        return "✅ Enabled" if value else "❌ Disabled"
+    return str(value)
+
+
+def _capability_line(capability: Any) -> str:
+    """One report line for a capability listed by ``run_capa``."""
+    if not isinstance(capability, dict):
+        return f"- {capability}"
+    name = capability.get("name") or "unnamed capability"
+    namespace = capability.get("namespace")
+    return f"- {name} (`{namespace}`)" if namespace else f"- {name}"
+
+
 # LIEF describes ELF and Mach-O symbols as "0x0000001000: name (0x0010 bytes)"
 _LIEF_SYMBOL = re.compile(
     r"^(?P<address>0x[0-9a-fA-F]+):\s*(?P<name>.*?)\s*\(0x[0-9a-fA-F]+ bytes\)$"
@@ -441,10 +459,7 @@ def register_resources(mcp: FastMCP):
             mitigations_lines = []
             if mitigations and isinstance(mitigations, dict):
                 for k, v in mitigations.items():
-                    val_str = (
-                        "✅ Enabled" if v is True else ("❌ Disabled" if v is False else str(v))
-                    )
-                    mitigations_lines.append(f"- **{k.upper()}**: {val_str}")
+                    mitigations_lines.append(f"- **{k.upper()}**: {_mitigation_status(v)}")
             if lief_ok:
                 mitigations_table = "\n".join(mitigations_lines) or "- No mitigations identified"
             else:
@@ -568,10 +583,18 @@ def register_resources(mcp: FastMCP):
                 return f"Error analyzing function {address}: {fn_res.message if hasattr(fn_res, 'message') else 'Unknown error'}"
 
             fn_data = fn_res.data if isinstance(fn_res.data, dict) else {}
-            struct_ok = struct_res.status == "success" and isinstance(struct_res.data, dict)
-            struct_data = struct_res.data if struct_ok else {}
+            struct_ok = False
+            struct_data: dict[str, Any] = {}
+            if struct_res.status == "success" and isinstance(struct_res.data, dict):
+                struct_ok, struct_data = True, struct_res.data
 
             fn_name = fn_data.get("name", address)
+            fn_address: Any = r2_address(fn_data)
+            # radare2 reports a number; a result enriched by a plugin may hold text.
+            if isinstance(fn_address, int):
+                address_text = f"0x{fn_address:x}"
+            else:
+                address_text = fn_address or address
             fn_size = fn_data.get("size", 0)
             cc = fn_data.get("complexity", 0)
             nbbs = fn_data.get("nbbs", 0)
@@ -606,7 +629,7 @@ def register_resources(mcp: FastMCP):
 
 ## Function Metrics
 - **Name**: `{fn_name}`
-- **Address / Offset**: `{fn_data.get("offset", address)}`
+- **Address / Offset**: `{address_text}`
 - **Size**: {fn_size} bytes
 - **Cyclomatic Complexity**: {cc}
 - **Basic Blocks (nbbs)**: {nbbs}
@@ -696,7 +719,9 @@ def register_resources(mcp: FastMCP):
             capa_data, capa_error = await _run_engine(
                 lambda: capa_tools.run_capa(file_path=path, output_format=CapaOutputFormat.SUMMARY)
             )
-            capa_capabilities = [f"- {c}" for c in capa_data.get("capabilities", [])[:20]]
+            capa_capabilities = [
+                _capability_line(c) for c in capa_data.get("capabilities", [])[:20]
+            ]
             mitre_attack = [f"- {m}" for m in capa_data.get("mitre_attack", [])[:20]]
 
             # 3. Dormant detector
@@ -718,6 +743,9 @@ def register_resources(mcp: FastMCP):
             capa_section = _report_section(
                 capa_capabilities, capa_error, "No CAPA capabilities detected."
             )
+            # A packed sample or missing signatures makes a short list unreliable.
+            for note in capa_data.get("scan_diagnostics", {}).get("limitations", []):
+                capa_section += f"\n\n> **CAPA limitation**: {note}"
             mitre_section = (
                 "Not available: CAPA analysis did not complete."
                 if capa_error

@@ -479,6 +479,10 @@ async def export_cache_by_hash(file_hash: str) -> dict:
 
     Reads from SQLite (as it is the persistent source of truth).
     Returns a dictionary of cache data that can be serialized to JSON.
+
+    Raises:
+        RuntimeError: If the cache cannot be read, which is not the same as having
+            no entries for the file.
     """
     exported_data: dict[str, Any] = {
         "file_hash": file_hash,
@@ -519,6 +523,7 @@ async def export_cache_by_hash(file_hash: str) -> dict:
             )
     except Exception as e:
         logger.error(f"Failed to export SQLite cache: {e}")
+        raise RuntimeError(f"Could not read the decompilation cache: {e}") from e
 
     return exported_data
 

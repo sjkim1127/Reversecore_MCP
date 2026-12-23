@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -32,6 +33,11 @@ logger = get_logger(__name__)
 
 # Caches can be rebuilt, so writes to them never count as changes worth protecting.
 _UNTRACKED_TABLES = frozenset({"analysis_cache"})
+
+# How long to wait for another connection or process to release a database.
+_SQLITE_LOCK_TIMEOUT_SECONDS = 10.0
+_SQLITE_RETRY_SECONDS = 0.1
+_SQLITE_DONE = 101  # SQLite result code; the sqlite3 module does not name it on 3.10
 
 
 class TransactionCheckpointError(TransactionError):
@@ -208,6 +214,40 @@ def _restore_report_state(state: ReportState) -> None:
     tools.current_sessions_by_owner.update(state.current_sessions_by_owner)
 
 
+def _copy_database(source: Path, target: Path) -> None:
+    """Copy a database with the online backup API, waiting a bounded time for locks.
+
+    ``Connection.backup`` retries a busy or locked database forever, whatever the
+    connection timeout is, so the deadline is enforced between its attempts. An
+    abandoned copy leaves the target as it was.
+
+    Args:
+        source: Database to read.
+        target: Database to overwrite.
+
+    Raises:
+        sqlite3.Error: If the copy fails or either database stays locked.
+    """
+    deadline = time.monotonic() + _SQLITE_LOCK_TIMEOUT_SECONDS
+
+    def give_up_when_overdue(status: int, _remaining: int, _total: int) -> None:
+        if status != _SQLITE_DONE and time.monotonic() >= deadline:
+            raise sqlite3.OperationalError(
+                "database is still locked by another connection or process "
+                f"after {_SQLITE_LOCK_TIMEOUT_SECONDS:g}s"
+            )
+
+    src = sqlite3.connect(str(source), timeout=_SQLITE_RETRY_SECONDS)
+    try:
+        dst = sqlite3.connect(str(target), timeout=_SQLITE_RETRY_SECONDS)
+        try:
+            src.backup(dst, progress=give_up_when_overdue, sleep=_SQLITE_RETRY_SECONDS)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
 def _checkpoint_sqlite_file(source_path: Path, target_path: Path) -> bool:
     """Back up a SQLite database with the online backup API.
 
@@ -225,15 +265,7 @@ def _checkpoint_sqlite_file(source_path: Path, target_path: Path) -> bool:
         if not source_path.exists():
             return False
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        src = sqlite3.connect(str(source_path), timeout=10.0)
-        try:
-            dst = sqlite3.connect(str(target_path), timeout=10.0)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-        finally:
-            src.close()
+        _copy_database(source_path, target_path)
     except (OSError, sqlite3.Error) as exc:
         raise TransactionCheckpointError(f"Could not back up {source_path}: {exc}") from exc
     return True
@@ -260,15 +292,7 @@ def _restore_sqlite_file(
                     f"Could not restore {target_path}: its checkpoint is missing"
                 )
             target_path.parent.mkdir(parents=True, exist_ok=True)
-            src = sqlite3.connect(str(source_backup), timeout=10.0)
-            try:
-                dst = sqlite3.connect(str(target_path), timeout=10.0)
-                try:
-                    src.backup(dst)
-                finally:
-                    dst.close()
-            finally:
-                src.close()
+            _copy_database(source_backup, target_path)
         else:
             for suffix in ("", "-wal", "-shm"):
                 target_path.with_name(target_path.name + suffix).unlink(missing_ok=True)
@@ -320,11 +344,15 @@ def _database_fingerprint(path: Path | None) -> dict[str, str]:
 
     Search indexes and caches are derived data and are left out, as are empty
     tables, so that creating a schema does not count as a change.
+
+    Raises:
+        TransactionRestoreError: If the database stays locked, so nothing can be
+            said about what restoring over it would discard.
     """
     if path is None or not path.exists():
         return {}
     try:
-        conn = sqlite3.connect(str(path), timeout=10.0)
+        conn = sqlite3.connect(str(path), timeout=_SQLITE_LOCK_TIMEOUT_SECONDS)
         try:
             tables = conn.execute(
                 "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
@@ -352,6 +380,11 @@ def _database_fingerprint(path: Path | None) -> dict[str, str]:
         finally:
             conn.close()
     except sqlite3.Error as exc:
+        if isinstance(exc, sqlite3.OperationalError) and "locked" in str(exc):
+            raise TransactionRestoreError(
+                f"Could not read {path}: {exc} by another connection or process. "
+                "Nothing was changed; try again once it is released."
+            ) from exc
         # An unreadable database never matches a checkpoint.
         return {"<unreadable>": str(exc)}
 

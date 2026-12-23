@@ -700,8 +700,8 @@ async def test_cache_errors_during_set_and_export(patched_config):
         "reversecore_mcp.core.analysis_cache._init_sqlite_db",
         side_effect=Exception("DB init failed"),
     ):
-        exported = await analysis_cache.export_cache_by_hash("some_hash")
-        assert exported["entries"] == []
+        with pytest.raises(RuntimeError, match="DB init failed"):
+            await analysis_cache.export_cache_by_hash("some_hash")
 
     # SQLite error during import
     with patch(

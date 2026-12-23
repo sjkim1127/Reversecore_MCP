@@ -1,5 +1,6 @@
 """Pytest configuration and shared fixtures with explicit dependency injection."""
 
+import atexit
 import os
 import shutil
 import tempfile
@@ -25,6 +26,11 @@ os.environ["R2_WORKSPACE"] = _test_r2_workspace
 os.environ["GHIDRA_PATH"] = _test_ghidra
 os.environ["GHIDRA_PROJECT_PATH"] = _test_ghidra_project
 
+# Tests never read or write the user's long-term memory database.
+_test_memory_dir = tempfile.mkdtemp(prefix="reversecore_test_memory_")
+atexit.register(shutil.rmtree, _test_memory_dir, ignore_errors=True)
+os.environ["MEMORY_DB_PATH"] = os.path.join(_test_memory_dir, "memory.db")
+
 # These imports must come after env vars are set due to module-level config loading
 import subprocess  # noqa: E402
 import sys  # noqa: E402
@@ -39,9 +45,12 @@ subprocess.run(
 
 import pytest  # noqa: E402
 
-from reversecore_mcp.core import security  # noqa: E402
+from reversecore_mcp.core import memory, security  # noqa: E402
 from reversecore_mcp.core.config import Config  # noqa: E402
 from reversecore_mcp.core.security import WorkspaceConfig  # noqa: E402
+
+# Code that is not handed a path falls back to this constant, not to the settings.
+memory.DEFAULT_MEMORY_DB_PATH = Path(os.environ["MEMORY_DB_PATH"])
 
 # =============================================================================
 # System tool availability checks for conditional test skipping

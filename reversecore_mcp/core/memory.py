@@ -64,13 +64,17 @@ class MemoryStore:
         # Ensure parent directory exists
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self._db = await aiosqlite.connect(self.db_path)
+        # Autocommit: every write here is a single statement, and a failed one must not
+        # leave a transaction (and with it the write lock) open on this connection.
+        self._db = await aiosqlite.connect(self.db_path, isolation_level=None)
         self._db.row_factory = aiosqlite.Row
 
         await self._create_schema()
 
-        # Enable WAL mode for better concurrency
-        await self._db.execute("PRAGMA journal_mode=WAL;")
+        # Enable WAL mode for better concurrency. The result row must be consumed: an
+        # unfinished PRAGMA keeps a new database exclusively locked until the first write.
+        async with self._db.execute("PRAGMA journal_mode=WAL;") as cursor:
+            await cursor.fetchone()
 
         self._initialized = True
         logger.info(f"Memory store initialized at {self.db_path} (WAL enabled)")

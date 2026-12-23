@@ -39,7 +39,7 @@
       "key": "constant:rc4_sbox_init",
       "value": "rc4_sbox_init",
       "strength": "STRONG",
-      "provenance_tool": "find_crypto_constants",
+      "provenance_tool": "scan_crypto_constants",
       "description": "RC4 key scheduling initialization array"
     },
     {
