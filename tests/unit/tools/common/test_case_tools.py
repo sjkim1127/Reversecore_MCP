@@ -162,7 +162,8 @@ class TestCaseTools:
         assert res.recommended_next_tools is not None and len(res.recommended_next_tools) > 0
         assert res.recommended_next_tools[0]["tool"] == "r2_decompile"
         assert (
-            res.recommended_next_tools[0]["suggested_args"]["function_name"] == "sym.decrypt_buffer"
+            res.recommended_next_tools[0]["suggested_args"]["function_address"]
+            == "sym.decrypt_buffer"
         )
 
     @pytest.mark.asyncio

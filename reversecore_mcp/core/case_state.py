@@ -8,8 +8,11 @@ and restart without context loss.
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
 import uuid
+import weakref
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -100,6 +103,45 @@ PRIORITY_RANK: dict[str, int] = {
 def _utc_now_iso() -> str:
     """Return current UTC timestamp in ISO 8601 format."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def require_choice(value: Any, choices: type[Enum], label: str) -> str:
+    """Return the lower-cased value if it is one of the choices.
+
+    Args:
+        value: Value supplied by the caller.
+        choices: String enum of the accepted values.
+        label: Name of the field, used in the error message.
+
+    Raises:
+        ValidationError: If the value is not one of the choices.
+    """
+    normalised = value.strip().lower() if isinstance(value, str) else value
+    valid = [choice.value for choice in choices]
+    if normalised not in valid:
+        raise ValidationError(f"Invalid {label} {value!r}. Valid values: {', '.join(valid)}")
+    return str(normalised)
+
+
+# An asyncio.Lock belongs to one event loop, so locks are kept per loop and case.
+_case_locks: weakref.WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str], asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+@asynccontextmanager
+async def case_lock(case_id: str) -> AsyncIterator[None]:
+    """Serialise read-modify-write updates of one case within this process.
+
+    A case is persisted as a whole, so every writer has to hold this lock from
+    loading it until saving it, or concurrent writers overwrite each other.
+    """
+    key = (asyncio.get_running_loop(), case_id)
+    lock = _case_locks.get(key)
+    if lock is None:
+        lock = _case_locks[key] = asyncio.Lock()
+    async with lock:
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -590,14 +632,15 @@ class CaseState:
         return blocker
 
     def resolve_blocker(self, target: str) -> bool:
-        """Clear a blocking condition for a target."""
+        """Clear a blocking condition for a target, given its name or ID."""
+        names = {target} | {t.target for t in self.next_targets if t.id == target}
         initial_len = len(self.blocked)
-        self.blocked = [b for b in self.blocked if b.target != target]
+        self.blocked = [b for b in self.blocked if b.target not in names]
         resolved = len(self.blocked) < initial_len
 
         # Unblock target if no other blockers exist
         for tgt in self.next_targets:
-            if tgt.target == target and tgt.status == TargetStatus.BLOCKED.value:
+            if tgt.target in names and tgt.status == TargetStatus.BLOCKED.value:
                 tgt.status = TargetStatus.PENDING.value
                 tgt.blockers = []
 
@@ -757,7 +800,12 @@ class CaseStateManager:
 
         Returns:
             Newly created CaseState.
+
+        Raises:
+            ValidationError: If the phase is unknown, or the sample cannot be read
+                and no explicit_sha256 is given.
         """
+        init_phase = require_choice(initial_phase, AnalysisPhase, "initial_phase")
         await self._ensure_store()
 
         # Validate file path and calculate hash
@@ -782,8 +830,10 @@ class CaseStateManager:
             file_name = path_obj.name
 
         if not sha256:
-            # Fall back to synthetic hash based on path if file not on disk yet
-            sha256 = hashlib.sha256(sample_path.encode()).hexdigest()
+            raise ValidationError(
+                f"Cannot read sample '{sample_path}' to compute its SHA-256. A case is bound "
+                "to that hash, so provide an existing, readable file inside the workspace."
+            )
 
         # Generate unique case ID
         name_prefix = case_name.strip().replace(" ", "_") if case_name else file_name
@@ -795,10 +845,6 @@ class CaseStateManager:
             name=file_name,
             size_bytes=file_size,
         )
-
-        init_phase = initial_phase.lower()
-        if init_phase not in PHASE_ORDER:
-            init_phase = AnalysisPhase.INTAKE.value
 
         case = CaseState(
             case_id=case_id,
@@ -861,6 +907,8 @@ class CaseStateManager:
 
         Returns:
             Dict containing resumption summary and actionable next tool guidance.
+            ``hash_verified`` says whether the sample was actually compared, and
+            ``hash_verification_note`` why not when it was not.
 
         Raises:
             CaseNotFoundError: If case does not exist.
@@ -873,7 +921,13 @@ class CaseStateManager:
         target_file = sample_path or case.sample.path
 
         # Verify sample hash binding if requested and file is available
-        if verify_hash and target_file:
+        hash_verified = False
+        hash_note: str | None = None
+        if not verify_hash:
+            hash_note = "verification was disabled with verify_hash=false"
+        elif not target_file:
+            hash_note = "the case records no sample path"
+        else:
             path_obj: Path | None = None
             try:
                 safe_path = validate_file_path(target_file, read_only=True)
@@ -892,6 +946,9 @@ class CaseStateManager:
                         actual_hash=actual_hash,
                         sample_path=str(path_obj),
                     )
+                hash_verified = True
+            else:
+                hash_note = f"sample file '{target_file}' is not available"
 
         # Produce actionable resumption summary
         sorted_targets = case.get_sorted_targets()
@@ -912,9 +969,13 @@ class CaseStateManager:
             )
         if active_hyp:
             guidance += f"{len(active_hyp)} active hypotheses require verification."
+        if not hash_verified:
+            guidance += f" WARNING: the sample hash was not verified: {hash_note}."
 
         return {
             "resumed": True,
+            "hash_verified": hash_verified,
+            "hash_verification_note": hash_note,
             "case_id": case.case_id,
             "phase": case.phase,
             "completed_phases": case.completed_phases,
@@ -1019,24 +1080,25 @@ class CaseStateManager:
         Returns:
             Dictionary containing added targets and queue metrics.
         """
-        case = await self.get_case(case_id)
-        if not case:
-            raise CaseNotFoundError(case_id)
-
         from reversecore_mcp.core.priority_queue import AnalysisPriorityQueue
 
-        new_targets = AnalysisPriorityQueue.extract_targets_from_triage(
-            triage_data=triage_data,
-            case=case,
-            max_items=max_items,
-        )
+        async with case_lock(case_id):
+            case = await self.get_case(case_id)
+            if not case:
+                raise CaseNotFoundError(case_id)
 
-        for nt in new_targets:
-            case.next_targets.append(nt)
+            new_targets = AnalysisPriorityQueue.extract_targets_from_triage(
+                triage_data=triage_data,
+                case=case,
+                max_items=max_items,
+            )
 
-        if new_targets:
-            case.last_updated = _utc_now_iso()
-            await self.save_case(case)
+            for nt in new_targets:
+                case.next_targets.append(nt)
+
+            if new_targets:
+                case.last_updated = _utc_now_iso()
+                await self.save_case(case)
 
         return {
             "case_id": case.case_id,
@@ -1067,40 +1129,41 @@ class CaseStateManager:
         Returns:
             Dictionary with updated target, unblocked targets, and case metrics.
         """
-        case = await self.get_case(case_id)
-        if not case:
-            raise CaseNotFoundError(case_id)
-
         from reversecore_mcp.core.priority_queue import AnalysisPriorityQueue
 
-        norm_status = status.lower()
-        unblocked_targets: list[str] = []
-        updated_target: AnalysisTarget | None = None
+        async with case_lock(case_id):
+            case = await self.get_case(case_id)
+            if not case:
+                raise CaseNotFoundError(case_id)
 
-        if norm_status == TargetStatus.COMPLETED.value:
-            updated_target, unblocked_targets = AnalysisPriorityQueue.resolve_target_completion(
-                case=case,
-                target_id_or_name=target_id_or_name,
-                findings=findings,
-                reason=reason,
-            )
-        else:
-            for t in case.next_targets:
-                if t.id == target_id_or_name or t.target == target_id_or_name:
-                    t.status = norm_status
-                    if priority:
-                        t.priority = priority.lower()
-                    if reason:
-                        t.reason = f"{t.reason} | {reason}" if t.reason else reason
-                    t.updated_at = _utc_now_iso()
-                    case.last_updated = _utc_now_iso()
-                    updated_target = t
-                    break
+            norm_status = status.lower()
+            unblocked_targets: list[str] = []
+            updated_target: AnalysisTarget | None = None
 
-        if not updated_target:
-            raise CaseStateError(f"Target '{target_id_or_name}' not found in case '{case_id}'")
+            if norm_status == TargetStatus.COMPLETED.value:
+                updated_target, unblocked_targets = AnalysisPriorityQueue.resolve_target_completion(
+                    case=case,
+                    target_id_or_name=target_id_or_name,
+                    findings=findings,
+                    reason=reason,
+                )
+            else:
+                for t in case.next_targets:
+                    if t.id == target_id_or_name or t.target == target_id_or_name:
+                        t.status = norm_status
+                        if priority:
+                            t.priority = priority.lower()
+                        if reason:
+                            t.reason = f"{t.reason} | {reason}" if t.reason else reason
+                        t.updated_at = _utc_now_iso()
+                        case.last_updated = _utc_now_iso()
+                        updated_target = t
+                        break
 
-        await self.save_case(case)
+            if not updated_target:
+                raise CaseStateError(f"Target '{target_id_or_name}' not found in case '{case_id}'")
+
+            await self.save_case(case)
 
         return {
             "case_id": case.case_id,

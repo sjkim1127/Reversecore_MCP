@@ -15,7 +15,9 @@ from pydantic import Field
 from reversecore_mcp.core.case_state import (
     TargetPriority,
     TargetStatus,
+    case_lock,
     get_case_state_manager,
+    require_choice,
 )
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
@@ -28,6 +30,11 @@ from reversecore_mcp.core.next_tool_hints import NextToolHint
 from reversecore_mcp.core.result import ToolResult, success
 
 logger = get_logger(__name__)
+
+# Statuses a blocker resolution must not overturn.
+_SETTLED_STATUSES = frozenset(
+    {TargetStatus.COMPLETED.value, TargetStatus.REJECTED.value, TargetStatus.DEFERRED.value}
+)
 
 
 @log_execution(tool_name="plan_next_analysis_targets")
@@ -241,30 +248,32 @@ async def add_priority_target(
     ] = None,
 ) -> ToolResult:
     """Manually add an evidence-driven analysis target to the active case queue."""
+    priority = require_choice(priority, TargetPriority, "target priority")
     manager = get_case_state_manager()
-    case = await manager.get_case(case_id)
-    if not case:
-        raise CaseNotFoundError(case_id)
+    async with case_lock(case_id):
+        case = await manager.get_case(case_id)
+        if not case:
+            raise CaseNotFoundError(case_id)
 
-    tgt = case.add_target(
-        target=target,
-        kind=kind,
-        priority=priority,
-        reason=reason,
-        evidence_refs=evidence_refs,
-        expected_next_step=expected_next_step,
-        blockers=blockers,
-    )
+        tgt = case.add_target(
+            target=target,
+            kind=kind,
+            priority=priority,
+            reason=reason,
+            evidence_refs=evidence_refs,
+            expected_next_step=expected_next_step,
+            blockers=blockers,
+        )
 
-    if blockers:
-        for b in blockers:
-            case.add_blocker(
-                target=target,
-                reason=f"Waiting for prerequisite blocker '{b}'",
-                blocked_by=[b],
-            )
+        if blockers:
+            for b in blockers:
+                case.add_blocker(
+                    target=target,
+                    reason=f"Waiting for prerequisite blocker '{b}'",
+                    blocked_by=[b],
+                )
 
-    await manager.save_case(case)
+        await manager.save_case(case)
 
     return success(
         {
@@ -398,41 +407,51 @@ async def resolve_target_blocker(
         ),
     ] = "",
 ) -> ToolResult:
-    """Resolve an explicit blocking dependency for a target, transitioning it to pending status."""
+    """Resolve a blocking dependency for a target; a blocked target becomes pending.
+
+    Completed, rejected and deferred targets keep their status.
+    """
     manager = get_case_state_manager()
-    case = await manager.get_case(case_id)
-    if not case:
-        raise CaseNotFoundError(case_id)
+    async with case_lock(case_id):
+        case = await manager.get_case(case_id)
+        if not case:
+            raise CaseNotFoundError(case_id)
 
-    resolved = case.resolve_blocker(target)
+        matches = [t for t in case.next_targets if target in (t.id, t.target)]
+        unsettled = [t for t in matches if t.status not in _SETTLED_STATUSES]
+        waiting = [t for t in unsettled if t.status == TargetStatus.BLOCKED.value or t.blockers]
 
-    # Also check if target in next_targets had matching blocker
-    unblocked_target = None
-    for t in case.next_targets:
-        if t.target == target or t.id == target:
-            t.status = TargetStatus.PENDING.value
+        resolved = case.resolve_blocker(target)
+        if not matches and not resolved:
+            raise ValidationError(f"No target or blocker '{target}' in case '{case_id}'.")
+
+        for t in waiting:
             t.blockers = []
             if resolution_note:
                 t.reason = f"{t.reason} | Blocker resolved: {resolution_note}"
             t.updated_at = case.last_updated
-            unblocked_target = t
-            break
 
-    await manager.save_case(case)
+        await manager.save_case(case)
+
+    primary = next(iter(unsettled or matches), None)
+    status = primary.status if primary else "not_queued"
+    response = {
+        "case_id": case.case_id,
+        "target": target,
+        "resolved": resolved,
+        "unblocked": bool(waiting),
+        "status": status,
+        "resolution_note": resolution_note,
+    }
+    if matches and not unsettled:
+        response["note"] = f"Target is {status}; its status was left unchanged."
 
     return success(
-        {
-            "case_id": case.case_id,
-            "target": target,
-            "resolved": resolved,
-            "unblocked": unblocked_target is not None,
-            "status": unblocked_target.status if unblocked_target else "not_found",
-            "resolution_note": resolution_note,
-        },
+        response,
         hints=[
             NextToolHint(
                 tool="plan_next_analysis_targets",
-                reason="View updated analysis plan with now-unblocked target",
+                reason="View the updated analysis plan",
                 priority=1,
             )
         ],
