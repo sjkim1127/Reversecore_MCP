@@ -135,7 +135,10 @@ def reset_circuit_breakers():
 
 
 def circuit_breaker(
-    tool_name: str, failure_threshold: int = 5, recovery_timeout: int = 60
+    tool_name: str,
+    failure_threshold: int = 5,
+    recovery_timeout: int = 60,
+    per_argument: str | None = None,
 ) -> Callable[[F], F]:
     """
     Decorator to apply circuit breaker pattern to a function.
@@ -147,12 +150,37 @@ def circuit_breaker(
         tool_name: Name of the tool for circuit breaker tracking
         failure_threshold: Number of failures before opening circuit
         recovery_timeout: Seconds to wait before attempting recovery
+        per_argument: Name of the argument that identifies the target. Failures
+            are then counted per target, so that a file the tool cannot handle
+            does not block it for every other file.
 
     Returns:
         Decorated function with circuit breaker protection
     """
 
     def decorator(func: F) -> F:
+        signature = inspect.signature(func) if per_argument else None
+
+        def _breaker_name(args: tuple, kwargs: dict) -> str:
+            if signature is None or per_argument is None:
+                return tool_name
+            target = signature.bind_partial(*args, **kwargs).arguments.get(per_argument)
+            return f"{tool_name}:{target}"
+
+        def _get_breaker(name: str) -> CircuitBreaker:
+            return get_circuit_breaker(
+                name,
+                failure_threshold=failure_threshold,
+                recovery_timeout=recovery_timeout,
+            )
+
+        def _record_success(name: str, breaker: CircuitBreaker) -> None:
+            breaker.record_success()
+            # Keep only targets with failures, so the registry does not grow with every file
+            if signature is not None and breaker.state == CircuitState.CLOSED:
+                with _breakers_lock:
+                    _breakers.pop(name, None)
+
         def _get_error_message(breaker: CircuitBreaker) -> str:
             """Generate error message for circuit open state."""
             remaining = int(breaker.next_attempt_time - time.time())
@@ -166,17 +194,14 @@ def circuit_breaker(
 
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
-                breaker = get_circuit_breaker(
-                    tool_name,
-                    failure_threshold=failure_threshold,
-                    recovery_timeout=recovery_timeout,
-                )
+                name = _breaker_name(args, kwargs)
+                breaker = _get_breaker(name)
                 if not breaker.allow_request():
                     raise ToolExecutionError(_get_error_message(breaker))
 
                 try:
                     result = await func(*args, **kwargs)
-                    breaker.record_success()
+                    _record_success(name, breaker)
                     return result
                 except IGNORED_EXCEPTIONS:
                     raise
@@ -189,17 +214,14 @@ def circuit_breaker(
         # Sync version
         @functools.wraps(func)
         def sync_wrapper(*args, **kwargs):
-            breaker = get_circuit_breaker(
-                tool_name,
-                failure_threshold=failure_threshold,
-                recovery_timeout=recovery_timeout,
-            )
+            name = _breaker_name(args, kwargs)
+            breaker = _get_breaker(name)
             if not breaker.allow_request():
                 raise ToolExecutionError(_get_error_message(breaker))
 
             try:
                 result = func(*args, **kwargs)
-                breaker.record_success()
+                _record_success(name, breaker)
                 return result
             except IGNORED_EXCEPTIONS:
                 raise

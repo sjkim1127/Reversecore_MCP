@@ -32,7 +32,7 @@ _TMP_ARTIFACT_PATTERN = re.compile(
     r"|.+_\d+_\d{19}"
 )
 # Report converter output, named after a server-generated report ID.
-_REPORT_CACHE_PATTERN = re.compile(r"MAR-\d{8}-\d{6}\.(?:html|pdf|json)")
+_REPORT_CACHE_PATTERN = re.compile(r"MAR-\d{8}-\d{6}(?:-[0-9a-f]{8})?\.(?:html|pdf|json)")
 _EXTRACTION_DIR_PATTERN = "binwalk_extract_*"
 
 

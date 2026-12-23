@@ -135,7 +135,9 @@ def _detect_binary_type(file_path: Path) -> tuple[str, str]:
 
 @log_execution(tool_name="emulate_binary")
 @track_metrics("emulate_binary")
-@circuit_breaker(tool_name="emulation", failure_threshold=3, recovery_timeout=45)
+@circuit_breaker(
+    tool_name="emulation", failure_threshold=3, recovery_timeout=45, per_argument="file_path"
+)
 @handle_tool_errors
 async def emulate_binary(
     file_path: str,

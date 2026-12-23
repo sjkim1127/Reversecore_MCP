@@ -91,7 +91,9 @@ def _format_address(address: Any) -> str:
 
 
 @log_execution()
-@circuit_breaker(tool_name="capa", failure_threshold=3, recovery_timeout=45)
+@circuit_breaker(
+    tool_name="capa", failure_threshold=3, recovery_timeout=45, per_argument="file_path"
+)
 async def run_capa(
     file_path: Annotated[
         str,

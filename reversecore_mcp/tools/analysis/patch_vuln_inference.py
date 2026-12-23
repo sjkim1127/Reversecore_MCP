@@ -37,6 +37,7 @@ from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
 from reversecore_mcp.tools.analysis.diff_tools import (
     _classify_code_diff,
+    _code_diff_command,
     _files_identical,
     _instruction_streams,
     _parse_code_diff,
@@ -608,7 +609,7 @@ async def analyze_patch_diff_auto(
 
     # ── Step 2: Enumerate changed functions ─────────────────────────────────
     try:
-        diff_cmd = ["radiff2", "-A", "-C", str(validated_old), str(validated_new)]
+        diff_cmd = _code_diff_command(validated_old, validated_new)
         diff_out, _ = await execute_subprocess_async(
             diff_cmd, max_output_size=10_000_000, timeout=min(timeout, 120)
         )

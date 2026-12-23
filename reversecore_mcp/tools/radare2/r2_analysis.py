@@ -85,7 +85,7 @@ async def _apply_validated_r2_pre_hooks(file_path: str, command: str) -> tuple[s
 @track_metrics("run_radare2")
 @handle_tool_errors
 # Inside handle_tool_errors: the breaker only counts exceptions that reach it.
-@circuit_breaker("run_radare2", failure_threshold=5, recovery_timeout=60)
+@circuit_breaker("run_radare2", failure_threshold=5, recovery_timeout=60, per_argument="file_path")
 async def run_radare2(
     file_path: str,
     r2_command: str,

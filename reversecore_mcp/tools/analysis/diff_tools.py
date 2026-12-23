@@ -89,6 +89,16 @@ def _parse_code_diff(output: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _code_diff_command(path_a: str | Path, path_b: str | Path) -> list[str]:
+    """Return the radiff2 command that compares the functions of two binaries.
+
+    ``-A`` alone only finds functions that have a symbol. ``aac`` adds the
+    functions found by following calls, which is all a stripped binary has.
+    (-g is not used: it cannot report equality.)
+    """
+    return ["radiff2", "-A", "-c", "aac", "-C", str(path_a), str(path_b)]
+
+
 def _files_identical(path_a: Path, path_b: Path) -> bool | None:
     """Compare file contents; None if they cannot be read."""
     try:
@@ -322,8 +332,8 @@ async def diff_binaries(
 
     The tool provides:
     - Similarity score (0.0-1.0) between binaries
-    - Changed functions, from ``radiff2 -A -C`` plus an instruction comparison of
-      equal-sized functions
+    - Changed functions, from radiff2's function comparison plus an instruction
+      comparison of equal-sized functions
     - Optional filtering to a single function
 
     Args:
@@ -387,8 +397,7 @@ async def diff_binaries(
     )
 
     try:
-        # -A -C compares functions (-g is not used: it cannot report equality)
-        cmd = ["radiff2", "-A", "-C", str(validated_path_a), str(validated_path_b)]
+        cmd = _code_diff_command(validated_path_a, validated_path_b)
         similarity_cmd = ["radiff2", "-s", str(validated_path_a), str(validated_path_b)]
         (output, bytes_read), (similarity_output, _) = await asyncio.gather(
             execute_subprocess_async(
@@ -998,7 +1007,9 @@ async def patch_diff_1day(
     total_changes = diff_data.get("total_changes", len(diff_data.get("changes", [])))
     if not total_changes:
         byte_level = diff_data.get("byte_level_differences") or []
-        if similarity > 0.999 and not byte_level:
+        # The score is rounded and only functions are compared, so it cannot show equality
+        differ = _files_identical(Path(file_path_a), Path(file_path_b)) is False
+        if similarity > 0.999 and not byte_level and not differ:
             message = "Binaries are nearly identical. No significant patches found."
         else:
             message = (
