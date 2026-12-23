@@ -12,7 +12,7 @@ from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.plugin import Plugin
 
-from .report_tools import EmailConfig, ReportTools
+from .report_tools import EmailConfig, ReportTools, default_template_dir
 from .sigma_generator import generate_sigma_rule
 from .vex_generator import generate_csaf_vex
 
@@ -36,19 +36,8 @@ def get_report_tools(
     """Get or create ReportTools singleton instance."""
     global _report_tools
     if _report_tools is None:
-        # Use package-relative path for templates (works regardless of CWD)
         if template_dir is None:
-            # Check Docker path first (/app/templates/reports)
-            docker_path = Path("/app/templates/reports")
-            if docker_path.exists():
-                template_dir = docker_path
-            else:
-                # Fallback: Get the package root directory for local development
-                package_root = Path(
-                    __file__
-                ).parent.parent.parent  # tools/report -> tools -> reversecore_mcp
-                project_root = package_root.parent  # reversecore_mcp -> Reversecore_MCP
-                template_dir = project_root / "templates" / "reports"
+            template_dir = default_template_dir()
 
         from reversecore_mcp.core.security import get_workspace_config
 
@@ -323,9 +312,9 @@ async def create_analysis_report(
     Args:
         template_type: Report template type. Options:
             - "full_analysis" (default) — complete technical report
-            - "executive_summary"       — high-level management brief
-            - "ioc_report"             — IOC-focused export
-            - "quick_scan"             — terse one-page summary
+            - "executive_brief"         — high-level management brief
+            - "ioc_summary"             — IOC-focused export
+            - "quick_triage"            — terse one-page summary
         session_id: Session ID returned by start_report_session.
             Uses the most recent active session if not specified.
         sample_path: Path to the sample file. Only needed when not using
@@ -334,11 +323,13 @@ async def create_analysis_report(
             Default: "Security Researcher".
         classification: Report classification level. Options:
             "TLP:RED", "TLP:AMBER" (default), "TLP:GREEN", "TLP:WHITE".
-        output_format: Output format. Must be "markdown" (default) or "json".
+        output_format: Output format. Must be "markdown" (default) or "json"
+            (structured sections, IOCs and MITRE techniques).
             IMPORTANT: The parameter name is 'output_format', NOT 'format'.
 
     Returns:
-        Generated report content and saved file path.
+        Generated report content, saved file path, and warnings about fields that
+        could not be filled (for example when the sample could not be read).
     """
     report_tools = get_report_tools()
     result = await report_tools.create_report(

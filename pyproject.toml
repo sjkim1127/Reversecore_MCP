@@ -168,13 +168,15 @@ dev = [
 
 [tool.setuptools]
 include-package-data = true
+# symbolic_analysis runs this worker from "scripts/" next to the reversecore_mcp package
+py-modules = ["scripts.angr_worker"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["reversecore_mcp*"]
 
 [tool.setuptools.package-data]
-reversecore_mcp = ["py.typed"]
+reversecore_mcp = ["py.typed", "tools/report/templates/*.md"]
 
 [tool.ruff]
 target-version = "py310"
