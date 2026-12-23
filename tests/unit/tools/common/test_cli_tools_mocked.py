@@ -17,10 +17,13 @@ class TestCliToolsMocked:
         mock_output = "4883ec20"
 
         # Mock r2_helpers where execute_subprocess_async is actually used
-        with patch(
-            "reversecore_mcp.core.r2_helpers.execute_subprocess_async",
-            new_callable=AsyncMock,
-        ) as mock_exec:
+        with (
+            patch.object(signature_tools, "_resolve_address", return_value=(0x401000, 4096)),
+            patch(
+                "reversecore_mcp.core.r2_helpers.execute_subprocess_async",
+                new_callable=AsyncMock,
+            ) as mock_exec,
+        ):
             mock_exec.return_value = (mock_output, len(mock_output))
 
             result = await signature_tools.generate_signature(str(test_file), "0x401000", length=4)
@@ -55,10 +58,13 @@ class TestCliToolsMocked:
         test_file.write_bytes(b"FAKE")
 
         # Mock r2_helpers where execute_subprocess_async is actually used
-        with patch(
-            "reversecore_mcp.core.r2_helpers.execute_subprocess_async",
-            new_callable=AsyncMock,
-        ) as mock_exec:
+        with (
+            patch.object(signature_tools, "_resolve_address", return_value=(0x401000, 4096)),
+            patch(
+                "reversecore_mcp.core.r2_helpers.execute_subprocess_async",
+                new_callable=AsyncMock,
+            ) as mock_exec,
+        ):
             mock_exec.return_value = ("", 0)
 
             result = await signature_tools.generate_signature(str(test_file), "0x401000")
@@ -146,7 +152,7 @@ _ZTIMyClass
         file_b = workspace_dir / "v2.exe"
         file_b.write_bytes(b"V2")
 
-        diff_output = "0x401000 code_change instruction modified"
+        diff_output = "sym.check  16 0x401000 | UNMATCH  (0.500000) | 0x401000  24 sym.check"
         sim_output = "similarity: 0.95"
 
         # Mock diff_tools where execute_subprocess_async is actually used

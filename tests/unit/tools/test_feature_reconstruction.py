@@ -82,7 +82,7 @@ async def test_reconstruct_feature_code_workflow(tmp_path):
     bin_file = tmp_path / "sample.exe"
     bin_file.write_bytes(b"\x7fELF" + b"\x00" * 100)
 
-    pseudo_c = """int calculate_hash(char *input) {
+    looping = """int calculate_hash(char *input) {
         int hash = 5381;
         while (*input != 0) {
             hash = hash * 33 + *input;
@@ -90,6 +90,7 @@ async def test_reconstruct_feature_code_workflow(tmp_path):
         }
         return hash;
     }"""
+    straight = "int add_seed(int x)\n{\n    return x + 0x1505;\n}"
 
     disasm_output = """
     0x401000  mov eax, 0x1505
@@ -97,53 +98,38 @@ async def test_reconstruct_feature_code_workflow(tmp_path):
     0x401008  je 0x401020
     0x40100a  jmp 0x401005
     0x401020  ret
+    RCMCP_INFO
+    {"arch": "x86", "bits": 64, "bintype": "elf"}
     """
+    esil_output = "RCMCP_VECTOR0\n0x7ffffff0\n0x00001547\n"
 
-    with patch(
-        "reversecore_mcp.tools.analysis.feature_reconstruction.validate_file_path",
-        return_value=bin_file,
+    module = "reversecore_mcp.tools.analysis.feature_reconstruction"
+    with (
+        patch(f"{module}.validate_file_path", return_value=bin_file),
+        patch(f"{module}.validate_address_format"),
+        patch(f"{module}._resolve_address", new_callable=AsyncMock, return_value=(0x401000, 64)),
+        patch(f"{module}.r2_decompile", new_callable=AsyncMock) as m_decomp,
+        patch(f"{module}.execute_r2_command", new_callable=AsyncMock) as m_r2,
     ):
-        with patch("reversecore_mcp.tools.analysis.feature_reconstruction.validate_address_format"):
-            with patch(
-                "reversecore_mcp.tools.analysis.feature_reconstruction.r2_decompile",
-                new_callable=AsyncMock,
-            ) as m_decomp:
-                m_decomp.return_value = success({"pseudo_c": pseudo_c, "full_pseudo_c": pseudo_c})
-                with patch(
-                    "reversecore_mcp.tools.analysis.feature_reconstruction.execute_r2_command",
-                    new_callable=AsyncMock,
-                ) as m_r2:
-                    m_r2.return_value = (disasm_output, 100)
+        # 1. C code is never executed, so nothing is claimed about its behaviour
+        m_decomp.return_value = success({"pseudo_c": looping, "full_pseudo_c": looping})
+        m_r2.return_value = (disasm_output, 100)
+        res_c = await reconstruct_feature_code(str(bin_file), "calculate_hash", target_language="c")
+        assert res_c.status == "success"
+        assert res_c.data["target_language"] == "c"
+        assert res_c.data["equivalence_status"] == "UNVERIFIED"
+        assert "calculate_hash" in res_c.data["reconstructed_code"]
 
-                    # 1. Reconstruct to C
-                    res_c = await reconstruct_feature_code(
-                        str(bin_file), "calculate_hash", target_language="c"
-                    )
-                    assert res_c.status == "success"
-                    assert res_c.data["target_language"] == "c"
-                    assert "verification_ledger" in res_c.data
-                    assert res_c.data["equivalence_status"] in (
-                        "STRUCTURALLY_EQUIVALENT",
-                        "VERIFIED",
-                    )
-                    assert "calculate_hash" in res_c.data["reconstructed_code"]
-
-                    # 2. Reconstruct to Python with test inputs
-                    m_r2.side_effect = [
-                        (disasm_output, 100),  # pdf
-                        ("rax=0x1505 rbx=0x0", 50),  # esil emulation
-                    ]
-                    res_py = await reconstruct_feature_code(
-                        str(bin_file),
-                        "calculate_hash",
-                        target_language="python",
-                        test_inputs=["0x42"],
-                    )
-                    assert res_py.status == "success"
-                    assert res_py.data["target_language"] == "python"
-                    assert res_py.data["equivalence_status"] == "VERIFIED"
-                    emul_ver = res_py.data["verification_ledger"]["emulation_verification"]
-                    assert emul_ver["emulation_successful"] is True
-                    assert len(emul_ver["obligation_ledger"]) == 1
-                    assert emul_ver["obligation_ledger"][0]["esil_return"] == "0x1505"
-                    assert emul_ver["obligation_ledger"][0]["status"] == "PASSED"
+        # 2. Straight-line Python reconstruction compared with the emulated result
+        m_decomp.return_value = success({"full_pseudo_c": straight})
+        m_r2.side_effect = [(disasm_output, 100), (esil_output, 50)]
+        res_py = await reconstruct_feature_code(
+            str(bin_file), "add_seed", target_language="python", test_inputs=["0x42"]
+        )
+        assert res_py.status == "success"
+        assert res_py.data["equivalence_status"] == "VERIFIED"
+        emul_ver = res_py.data["verification_ledger"]["emulation_verification"]
+        assert emul_ver["emulation_successful"] is True
+        assert len(emul_ver["obligation_ledger"]) == 1
+        assert emul_ver["obligation_ledger"][0]["esil_return"] == "0x1547"
+        assert emul_ver["obligation_ledger"][0]["status"] == "PASSED"

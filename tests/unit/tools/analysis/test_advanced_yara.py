@@ -10,6 +10,16 @@ from reversecore_mcp.tools.analysis.advanced_yara import (
 )
 
 
+@pytest.fixture(autouse=True)
+def resolved_address():
+    """These tests mock radare2 output, so the address lookup is mocked too."""
+    with patch(
+        "reversecore_mcp.tools.analysis.advanced_yara._resolve_address",
+        return_value=(0x1000, 4096),
+    ):
+        yield
+
+
 @pytest.mark.unit
 def test_mask_instruction():
     # Regular instruction

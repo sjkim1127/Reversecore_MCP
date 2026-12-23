@@ -510,7 +510,11 @@ class TestDiffToolsAdversarialStress:
             ),
             patch("reversecore_mcp.tools.analysis.diff_tools.execute_subprocess_async") as mock_sub,
         ):
-            mock_diff = "0x401000 new block\n0x401020 removed block\n0x401040 modified code\n"
+            mock_diff = (
+                "  sym.added  16 0x401000 |     NEW  (0.000000)\n"
+                "sym.removed  16 0x401020 |     NEW  (0.000000)\n"
+                "sym.changed  16 0x401040 | UNMATCH  (0.500000) | 0x401040  24 sym.changed\n"
+            )
             mock_sub.side_effect = [
                 (mock_diff, len(mock_diff)),
                 ("similarity: 0.85\n", 18),
@@ -535,7 +539,7 @@ class TestDiffToolsAdversarialStress:
             ),
             patch("reversecore_mcp.tools.analysis.diff_tools.execute_subprocess_async") as mock_sub,
         ):
-            mock_diff = "0x401000 new block\n"
+            mock_diff = "  sym.added  16 0x401000 |     NEW  (0.000000)\n"
             mock_sub.side_effect = [
                 (mock_diff, len(mock_diff)),
                 ("similarity: 0.90\n", 18),

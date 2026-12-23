@@ -9,12 +9,8 @@ from pathlib import Path
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
-from reversecore_mcp.core.execution import execute_subprocess_async
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.r2_helpers import (
-    build_r2_cmd as _build_r2_cmd,
-)
 
 # Import shared R2 helper functions from core (avoids circular dependencies)
 from reversecore_mcp.core.r2_helpers import (
@@ -23,6 +19,7 @@ from reversecore_mcp.core.r2_helpers import (
 from reversecore_mcp.core.r2_helpers import (
     parse_json_output as _parse_json_output,
 )
+from reversecore_mcp.core.r2_helpers import r2_address
 from reversecore_mcp.core.result import ToolError, ToolResult, failure, success
 from reversecore_mcp.core.result_cache import cache_tool_result
 from reversecore_mcp.core.security import validate_file_path
@@ -33,15 +30,121 @@ DEFAULT_TIMEOUT = get_config().default_tool_timeout
 
 logger = get_logger(__name__)
 
-# OPTIMIZATION: Character translation table for filename sanitization
-_FILENAME_SANITIZE_TRANS = str.maketrans({"-": "_", ".": "_"})
-
 # OPTIMIZATION: Pre-compile regex patterns used in hot paths
 # Note: _HEX_PATTERN is used for both addresses and byte sequences
 _HEX_PATTERN = re.compile(r"^[0-9a-fA-F]+$")
 _ALL_FF_PATTERN = re.compile(r"^(ff)+$", re.IGNORECASE)
 _ALL_00_PATTERN = re.compile(r"^(00)+$")
 _RULE_NAME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
+_TAG_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+# Bytes, wildcards, nibbles, jumps and alternatives of a YARA hex string
+_HEX_STRING_PATTERN = re.compile(r"^[0-9a-fA-F?~()|\[\]\-\s]+$")
+_NUMERIC_ADDRESS = re.compile(r"0[xX][0-9a-fA-F]+|[0-9]+")
+_NUMERIC_ZERO = re.compile(r"0[xX]0+|0+")
+_MAPPING_SEPARATOR = "RCMCP_MAPPINGS"
+
+
+class _UnresolvedAddressError(ValueError):
+    """The requested address does not name file-backed bytes in the binary."""
+
+
+async def _resolve_address(file_path: Path, address: str, timeout: int) -> tuple[int, int]:
+    """Resolve a symbol or address and measure the bytes available there.
+
+    radare2 keeps its previous offset when a seek fails and reads unmapped
+    memory as 0xff, so both must be checked before bytes are extracted.
+
+    Args:
+        file_path: Validated path to the binary.
+        address: Symbol or address, already checked by validate_address_format.
+        timeout: radare2 base timeout in seconds.
+
+    Returns:
+        Tuple of (virtual address, number of file-backed bytes readable there).
+
+    Raises:
+        _UnresolvedAddressError: If the name is unknown or the address unmapped.
+    """
+    commands = [
+        f"?v {address}",
+        f"?e {_MAPPING_SEPARATOR}",
+        "iSj",
+        f"?e {_MAPPING_SEPARATOR}",
+        "iSSj",
+    ]
+    # Function names such as fcn.* only exist after analysis
+    levels = ["-n"] if _NUMERIC_ADDRESS.fullmatch(address) else ["-n", "aaa"]
+
+    for level in levels:
+        output, _ = await _execute_r2_command(
+            file_path,
+            commands,
+            analysis_level=level,
+            max_output_size=10_000_000,
+            base_timeout=timeout,
+        )
+        try:
+            value, sections, segments = output.split(_MAPPING_SEPARATOR)
+            vaddr = int(value.strip().splitlines()[-1], 16)
+            records = [*_parse_json_output(sections), *_parse_json_output(segments)]
+        except (ValueError, TypeError, IndexError) as exc:
+            raise _UnresolvedAddressError(
+                f"Could not read the address map for '{address}' from radare2"
+            ) from exc
+        if vaddr or _NUMERIC_ZERO.fullmatch(address):
+            break
+    else:
+        raise _UnresolvedAddressError(f"'{address}' is not a known symbol or address")
+
+    if records:
+        available = 0
+        for record in records:
+            start = record.get("vaddr")
+            size = min(record.get("vsize") or 0, record.get("size") or 0)
+            if start is not None and "r" in record.get("perm", "") and start <= vaddr:
+                available = max(available, start + size - vaddr)
+    else:
+        # Raw files have no sections: the whole file is mapped at 0
+        available = file_path.stat().st_size - vaddr
+
+    if available <= 0:
+        raise _UnresolvedAddressError(
+            f"Address {address} ({hex(vaddr)}) is not mapped to readable file data"
+        )
+    return vaddr, available
+
+
+def _escape_yara_string(value: str) -> str:
+    """Escape a value for use inside a double-quoted YARA string."""
+    escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    value = value.encode("utf-8", "replace").decode("utf-8")
+    return "".join(
+        escapes.get(c) or (f"\\x{ord(c):02x}" if ord(c) < 32 or ord(c) == 127 else c) for c in value
+    )
+
+
+def _escape_yara_meta(value: str) -> str:
+    """Escape a meta value, keeping it on one line."""
+    return _escape_yara_string(" ".join(value.splitlines()))
+
+
+def _yara_compile_error(rule: str) -> str | None:
+    """Return why a rule does not compile; None if it does or yara-python is absent."""
+    try:
+        import yara
+    except ImportError:  # pragma: no cover
+        logger.warning("yara-python is not installed; the rule was not compile-checked")
+        return None
+    try:
+        yara.compile(source=rule)
+    except yara.Error as exc:
+        return str(exc)
+    return None
+
+
+def _is_filler(hex_bytes: str) -> bool:
+    """Return True for bytes that are only padding (all 0x00 or all 0xFF)."""
+    return bool(_ALL_00_PATTERN.match(hex_bytes) or _ALL_FF_PATTERN.match(hex_bytes))
 
 
 def _validate_address_or_fail(address: str, param_name: str = "address") -> ToolError | None:
@@ -94,8 +197,8 @@ def _sanitize_filename_for_rule(file_path: str) -> str:
     Returns:
         Sanitized filename with special characters replaced
     """
-    # OPTIMIZATION: Use str.translate() instead of chained replace()
-    return Path(file_path).stem.translate(_FILENAME_SANITIZE_TRANS)
+    # Only characters YARA accepts in identifiers may survive
+    return re.sub(r"[^A-Za-z0-9_]", "_", Path(file_path).stem)[:64]
 
 
 @log_execution(tool_name="generate_signature")
@@ -154,29 +257,31 @@ async def generate_signature(
     if validation_error:
         return validation_error
 
-    # 3. Extract hex bytes using radare2's p8 command
-    r2_cmds = [
-        f"s {address}",  # Seek to address
-        f"p8 {length}",  # Print hex bytes
-    ]
+    # 3. Resolve the address first: radare2 silently ignores a failed seek
+    try:
+        vaddr, available = await _resolve_address(validated_path, address, timeout)
+    except _UnresolvedAddressError as exc:
+        return failure(
+            "SIGNATURE_ERROR",
+            str(exc),
+            hint="Verify the address is valid and contains executable code",
+        )
+    if length > available:
+        return failure(
+            "SIGNATURE_ERROR",
+            f"Only {available} bytes are mapped at {address}; {length} were requested",
+            hint=f"Use length <= {available}",
+        )
 
-    # Adaptive analysis: if address is hex, we don't need full analysis
-    analysis_level = ""
-    # OPTIMIZATION: Use pre-compiled regex pattern (faster)
-    if address.startswith("0x") or _HEX_PATTERN.match(address):
-        analysis_level = "-n"
-
-    # Extract hex bytes using helper
-    # Note: analysis_level may be "" (empty) which means default r2 behavior (parse headers/symbols)
+    # 4. Extract hex bytes; no analysis is needed for a numeric address
     output, bytes_read = await _execute_r2_command(
         validated_path,
-        r2_cmds,
-        analysis_level=analysis_level or "aaa",
+        [f"s {hex(vaddr)}", f"p8 {length}"],
+        analysis_level="-n",
         max_output_size=1_000_000,
         base_timeout=timeout,
     )
 
-    # 4. Validate output
     hex_bytes = output.strip()
     # OPTIMIZATION: Use pre-compiled regex pattern (faster)
     if not hex_bytes or not _HEX_PATTERN.match(hex_bytes):
@@ -185,37 +290,12 @@ async def generate_signature(
             f"Failed to extract valid hex bytes from address: {address}",
             hint="Verify the address is valid and contains executable code",
         )
-
-    # Check for all 0xFF or 0x00 (likely unmapped memory)
-    # OPTIMIZATION: Use pre-compiled regex patterns (faster)
-    if _ALL_FF_PATTERN.match(hex_bytes) or _ALL_00_PATTERN.match(hex_bytes):
-        # If we used -n, try again without it to force mapping
-        if analysis_level == "-n":
-            from reversecore_mcp.core.r2_helpers import calculate_dynamic_timeout
-
-            effective_timeout = calculate_dynamic_timeout(str(validated_path))
-            cmd = _build_r2_cmd(str(validated_path), r2_cmds, "aaa")
-            output, _ = await execute_subprocess_async(
-                cmd,
-                max_output_size=1_000_000,
-                timeout=effective_timeout,
-            )
-            hex_bytes = output.strip()
-
-            # Re-check
-            # OPTIMIZATION: Use pre-compiled regex patterns (faster)
-            if _ALL_FF_PATTERN.match(hex_bytes) or _ALL_00_PATTERN.match(hex_bytes):
-                return failure(
-                    "SIGNATURE_ERROR",
-                    f"Extracted bytes are all 0xFF or 0x00 at {address}. The memory might be unmapped or empty.",
-                    hint="Try a different address or ensure the binary is loaded correctly.",
-                )
-        else:
-            return failure(
-                "SIGNATURE_ERROR",
-                f"Extracted bytes are all 0xFF or 0x00 at {address}. The memory might be unmapped or empty.",
-                hint="Try a different address or ensure the binary is loaded correctly.",
-            )
+    if _is_filler(hex_bytes):
+        return failure(
+            "SIGNATURE_ERROR",
+            f"Extracted bytes are all 0xFF or 0x00 at {address}; they identify nothing",
+            hint="Try a different address",
+        )
 
     # 5. Format as YARA hex string (space-separated pairs)
     # Convert: "4883ec20" -> "48 83 ec 20"
@@ -226,7 +306,7 @@ async def generate_signature(
     # Extract filename for rule name using cached helper
     file_name = _sanitize_filename_for_rule(file_path)
     safe_addr = re.sub(r"[^a-zA-Z0-9_]", "_", address.replace("0x", "x"))
-    rule_name = f"suspicious_{file_name}_{safe_addr}"
+    rule_name = f"suspicious_{file_name}_{safe_addr}"[:128]
 
     yara_rule = f"""rule {rule_name} {{
     meta:
@@ -242,6 +322,9 @@ async def generate_signature(
     condition:
         $code
 }}"""
+
+    if error := _yara_compile_error(yara_rule):
+        return failure("YARA_COMPILE_ERROR", f"Generated rule does not compile: {error}")
 
     # 7. Return YARA rule
     return success(
@@ -262,6 +345,7 @@ async def generate_signature(
     "generate_yara_rule",
     ttl=43200,
     cache_kwargs=["function_address", "rule_name", "byte_length"],
+    cache_version=2,  # earlier results could hold the wrong function's bytes
 )
 async def generate_yara_rule(
     file_path: str,
@@ -309,20 +393,28 @@ async def generate_yara_rule(
     if validation_error:
         return validation_error
 
-    # 4. Extract hex bytes using radare2's p8 command
-    r2_cmds = [
-        f"s {function_address}",  # Seek to address
-        f"p8 {byte_length}",  # Print hex bytes
-    ]
+    # 4. Resolve the address first: radare2 silently ignores a failed seek
+    try:
+        vaddr, available = await _resolve_address(validated_path, function_address, timeout)
+    except _UnresolvedAddressError as exc:
+        return failure(
+            "YARA_GENERATION_ERROR",
+            str(exc),
+            hint="Verify the address is valid and contains executable code",
+        )
+    if byte_length > available:
+        return failure(
+            "YARA_GENERATION_ERROR",
+            f"Only {available} bytes are mapped at {function_address}; "
+            f"{byte_length} were requested",
+            hint=f"Use byte_length <= {available}",
+        )
 
     # Always use -n for p8 to avoid analysis hang
-    analysis_level = "-n"
-
-    # 4. Extract hex bytes using helper
     output, bytes_read = await _execute_r2_command(
         validated_path,
-        r2_cmds,
-        analysis_level=analysis_level,
+        [f"s {hex(vaddr)}", f"p8 {byte_length}"],
+        analysis_level="-n",
         max_output_size=1_000_000,
         base_timeout=timeout,
     )
@@ -337,9 +429,7 @@ async def generate_yara_rule(
         )
 
     # Check for invalid patterns (all 00 or all FF)
-    if len(hex_bytes) > 16 and (
-        _ALL_00_PATTERN.match(hex_bytes) or _ALL_FF_PATTERN.match(hex_bytes)
-    ):
+    if _is_filler(hex_bytes):
         # Smart Offset Search: Try to find a better address
         # 1. Try 'main' if we weren't already there
         # 2. Try entry point 'entry0'
@@ -358,15 +448,16 @@ async def generate_yara_rule(
             if funcs and isinstance(funcs, list):
                 # Find the largest function as a fallback
                 largest_func = max(funcs, key=lambda x: x.get("size", 0))
-                suggested_addr = hex(largest_func.get("offset", 0))
+                suggested_addr = r2_address(largest_func)
                 suggested_name = largest_func.get("name", "unknown")
 
-                return failure(
-                    "YARA_GENERATION_ERROR",
-                    f"Address {function_address} contains invalid bytes (all 0x00 or 0xFF). "
-                    f"Try using a different address.",
-                    hint=f"Suggested alternative: {suggested_name} at {suggested_addr}",
-                )
+                if suggested_addr is not None:
+                    return failure(
+                        "YARA_GENERATION_ERROR",
+                        f"Address {function_address} contains invalid bytes "
+                        "(all 0x00 or 0xFF). Try using a different address.",
+                        hint=f"Suggested alternative: {suggested_name} at {hex(suggested_addr)}",
+                    )
         except Exception as e:
             logger.debug("YARA address validation fallback: %s", e)
 
@@ -396,6 +487,9 @@ async def generate_yara_rule(
     condition:
         $code
 }}"""
+
+    if error := _yara_compile_error(yara_rule):
+        return failure("YARA_COMPILE_ERROR", f"Generated rule does not compile: {error}")
 
     # 7. Return YARA rule
     return success(
@@ -447,18 +541,21 @@ async def generate_enhanced_yara_rule(
         rule_name: Name for the YARA rule
         strings: List of strings to include in the rule
         imports: List of imported functions to check (e.g., ["CryptEncrypt", "WriteFile"])
-        file_type: Target file type - "PE" or "ELF" (default: "PE")
+        file_type: Target file type - "PE" or "ELF" (default: "PE", case-insensitive)
         min_filesize: Minimum file size in bytes (optional)
         max_filesize: Maximum file size in bytes (optional)
-        section_names: Required section names (e.g., [".rsrc", ".text"])
-        entry_point_pattern: Hex pattern at entry point (optional)
+        section_names: Required section names, each present anywhere in the
+            section table (e.g., [".rsrc", ".text"]); PE and ELF only
+        entry_point_pattern: YARA hex pattern at the entry point (optional);
+            PE and ELF only
         description: Rule description for metadata
         author: Rule author for metadata
         min_string_matches: Minimum number of strings that must match (default: 2/3 of total)
         tags: List of tags to attach to the YARA rule (optional)
 
     Returns:
-        ToolResult with enhanced YARA rule string
+        ToolResult with enhanced YARA rule string. The rule is compiled before
+        it is returned; input that cannot form a valid rule is an error.
 
     Example:
         generate_enhanced_yara_rule(
@@ -492,22 +589,34 @@ async def generate_enhanced_yara_rule(
             "At least one string is required for YARA rule generation",
         )
 
+    file_type = file_type.strip().upper()
+    if any(not value for value in [*strings, *(imports or [])]):
+        return failure("VALIDATION_ERROR", "strings and imports must not be empty")
+    if tags and (not all(map(_TAG_PATTERN.match, tags)) or len(set(tags)) != len(tags)):
+        return failure("VALIDATION_ERROR", "tags must be unique YARA identifiers")
+    if entry_point_pattern and not _HEX_STRING_PATTERN.match(entry_point_pattern):
+        return failure("VALIDATION_ERROR", "entry_point_pattern must be a YARA hex pattern")
+    if min_string_matches is not None and min_string_matches < 1:
+        return failure("VALIDATION_ERROR", "min_string_matches must be at least 1")
+    if min_filesize and max_filesize and min_filesize >= max_filesize:
+        return failure("VALIDATION_ERROR", "min_filesize must be smaller than max_filesize")
+    if (section_names or entry_point_pattern) and file_type not in ("PE", "ELF"):
+        return failure(
+            "VALIDATION_ERROR",
+            "section_names and entry_point_pattern need file_type 'PE' or 'ELF'",
+        )
+    module = file_type.lower()
+
     # 2. Build strings section (max 10 strings)
     string_definitions = []
     for i, s in enumerate(strings[:10]):
-        # Escape special characters
-        escaped = s.replace("\\", "\\\\").replace('"', '\\"')
+        escaped = _escape_yara_string(s)
         string_definitions.append(f'        $str{i} = "{escaped}" ascii wide nocase')
 
-    strings_section = "\n".join(string_definitions)
-
     # 3. Build imports section (optional)
-    import_definitions = []
     if imports:
         for i, imp in enumerate(imports[:10]):
-            escaped = imp.replace("\\", "\\\\").replace('"', '\\"')
-            import_definitions.append(f'        $imp{i} = "{escaped}" ascii')
-        strings_section += "\n" + "\n".join(import_definitions)
+            string_definitions.append(f'        $imp{i} = "{_escape_yara_string(imp)}" ascii')
 
     # 4. Calculate min_string_matches (default: 2/3 of total, minimum 1)
     total_strings = len(strings[:10])
@@ -519,10 +628,10 @@ async def generate_enhanced_yara_rule(
     conditions = []
 
     # File type condition
-    if file_type.upper() == "PE":
+    if file_type == "PE":
         conditions.append("uint16(0) == 0x5A4D")  # MZ header
         conditions.append("uint32(uint32(0x3C)) == 0x00004550")  # PE signature
-    elif file_type.upper() == "ELF":
+    elif file_type == "ELF":
         conditions.append("uint32(0) == 0x464C457F")  # ELF magic
 
     # File size conditions
@@ -542,31 +651,25 @@ async def generate_enhanced_yara_rule(
         min_import_matches = max(1, len(imports[:10]) // 2)
         conditions.append(f"{min_import_matches} of ($imp*)")
 
-    # Section name conditions (optional)
+    # Section name conditions (optional): each section must exist
     if section_names:
         for section in section_names[:5]:
-            # Use pe module for section checks
-            conditions.append(f'pe.sections[pe.number_of_sections - 1].name contains "{section}"')
+            conditions.append(
+                f'for any s in {module}.sections : ( s.name == "{_escape_yara_string(section)}" )'
+            )
 
     # Entry point pattern (optional)
     if entry_point_pattern:
-        if file_type == "PE":
-            conditions.append("$ep at pe.entry_point")
-        elif file_type == "ELF":
-            conditions.append("$ep at elf.entry_point")
+        conditions.append(f"$ep at {module}.entry_point")
         string_definitions.append(f"        $ep = {{ {entry_point_pattern} }}")
 
     # 6. Build condition string
     condition_str = " and\n        ".join(conditions)
-    file_type = file_type.upper()
+    strings_section = "\n".join(string_definitions)
 
-    # Imports section
     imports_declaration = ""
-    # LOGIC FIX: Don't import "pe" for ELF files or others
-    if "PE" in file_type and (section_names or entry_point_pattern):
-        imports_declaration = 'import "pe"\n\n'
-    elif "ELF" in file_type and (section_names or entry_point_pattern):
-        imports_declaration = 'import "elf"\n\n'
+    if section_names or entry_point_pattern:
+        imports_declaration = f'import "{module}"\n\n'
 
     # Handle tags
     tags_str = ""
@@ -576,8 +679,8 @@ async def generate_enhanced_yara_rule(
     # 7. Generate complete rule
     yara_rule = f"""{imports_declaration}rule {rule_name}{tags_str} {{
     meta:
-        description = "{description or f"Enhanced detection rule for {rule_name}"}"
-        author = "{author}"
+        description = "{_escape_yara_meta(description or f"Enhanced detection rule for {rule_name}")}"
+        author = "{_escape_yara_meta(author)}"
         date = "{datetime.now().strftime("%Y-%m-%d")}"
         reference = "Generated by Reversecore MCP"
         false_positive_reduction = "Structural conditions applied"
@@ -591,6 +694,9 @@ async def generate_enhanced_yara_rule(
     condition:
         {condition_str}
 }}"""
+
+    if error := _yara_compile_error(yara_rule):
+        return failure("YARA_COMPILE_ERROR", f"Generated rule does not compile: {error}")
 
     return success(
         yara_rule,

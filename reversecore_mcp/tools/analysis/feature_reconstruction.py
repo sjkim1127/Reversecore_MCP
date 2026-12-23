@@ -1,9 +1,9 @@
 """Feature Reconstruction and Equivalence Verification Tool.
 
 Enables AI agents to decompile compiled binary functions, synthesize clean,
-idiomatic modern implementations (C or Python), and automatically verify
-structural and behavioral equivalence against the original binary using
-radare2 control-flow analysis and ESIL emulation.
+idiomatic modern implementations (C or Python), and compare a straight-line
+integer Python reconstruction against the original binary with ESIL emulation
+on caller-supplied test vectors.
 """
 
 from __future__ import annotations
@@ -14,14 +14,19 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import execute_r2_command
-from reversecore_mcp.core.result import ToolResult, success
+from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
+from reversecore_mcp.tools.analysis.signature_tools import (
+    _resolve_address,
+    _UnresolvedAddressError,
+)
 from reversecore_mcp.tools.radare2.r2ghidra_tools import r2_decompile
 
 logger = get_logger(__name__)
@@ -38,6 +43,19 @@ _CANARY_PATTERNS = [
 _API_CALL_PATTERN = re.compile(
     r"\b(?:sym\.imp\.|imp\.|reloc\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", re.IGNORECASE
 )
+# A local declaration such as "char *buf;" carries no behaviour
+_DECLARATION_PATTERN = re.compile(
+    r"^(?!(?:goto|return|else|case)\b)(?:[A-Za-z_]\w*(?:\s+|\s*\*+\s*))+"
+    r"[A-Za-z_]\w*(?:\s*\[\w*\])?\s*;$"
+)
+
+# ESIL comparison (x86-64 only)
+_STACK_POINTER = 0x178000
+_RETURN_SENTINEL = 0x7FFFFFF0
+_ARG_REGISTERS = {"sysv": ("rdi", "rsi", "rdx", "rcx"), "pe": ("rcx", "rdx", "r8", "r9")}
+_COMPARED_BITS = 32
+_INFO_MARKER = "RCMCP_INFO"
+_VECTOR_MARKER = "RCMCP_VECTOR"
 
 
 def _clean_decompiler_artifacts(pseudo_c: str) -> list[str]:
@@ -87,9 +105,17 @@ def _extract_called_apis(disasm_output: str, pseudo_c: str, self_name: str = "")
                     apis.add(target)
 
     c_lines = pseudo_c.splitlines()
+    header_idx = next(
+        (
+            idx
+            for idx, line in enumerate(c_lines)
+            if line.strip() and not line.strip().startswith(("//", "/*", "*"))
+        ),
+        None,
+    )
     for idx, line in enumerate(c_lines):
         # Skip function signature header line when scanning for called APIs
-        if idx == 0 and "(" in line and not line.strip().endswith(";"):
+        if idx == header_idx and "(" in line and not line.strip().endswith(";"):
             continue
         matches = _API_CALL_PATTERN.findall(line)
         for m in matches:
@@ -104,8 +130,16 @@ def _synthesize_python_code(
     func_name: str,
     cleaned_c_lines: list[str],
     called_apis: list[str],
+    untranslated: list[str] | None = None,
 ) -> str:
-    """Synthesize clean, idiomatic Python code from cleaned pseudocode."""
+    """Synthesize clean, idiomatic Python code from cleaned pseudocode.
+
+    Args:
+        func_name: Name of the generated function.
+        cleaned_c_lines: Decompiler output without boilerplate.
+        called_apis: External calls made by the function.
+        untranslated: If given, receives every statement that was not translated.
+    """
     indent = "    "
     param_sig = "*args: Any, **kwargs: Any"
     body_start_idx = 0
@@ -114,7 +148,8 @@ def _synthesize_python_code(
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("//") or stripped.startswith("/*"):
             continue
-        if "(" in stripped and stripped.endswith(")") and not stripped.endswith(";"):
+        stripped = stripped.removesuffix("{").rstrip()
+        if "(" in stripped and stripped.endswith(")"):
             m_params = re.search(r"\(([^)]*)\)", stripped)
             if m_params:
                 raw_params = m_params.group(1).strip()
@@ -150,6 +185,8 @@ def _synthesize_python_code(
         if m_decl:
             uint32_vars.add(m_decl.group(1))
             continue
+        if _DECLARATION_PATTERN.match(t):
+            continue
         # Convert simple return statements
         if t.startswith("return "):
             val = t.replace("return ", "").rstrip(";")
@@ -176,6 +213,10 @@ def _synthesize_python_code(
             expr = t.rstrip(";")
             py_lines.append(f"{indent}# External invocation: {expr.strip()}")
             has_body = True
+            if untranslated is not None:
+                untranslated.append(t)
+        elif untranslated is not None:
+            untranslated.append(t)
 
     if not has_body:
         py_lines.append(f"{indent}pass")
@@ -296,6 +337,122 @@ def _build_pure_evaluator(source: str, func_name: str) -> Callable[..., int] | N
     return evaluate
 
 
+def _parse_vector(raw: Any) -> list[int] | None:
+    """Parse "a,b,c,d" into integers; None if it cannot be passed in registers."""
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if len(parts) > 4:
+        return None
+    try:
+        return [int(p, 16) if p.lstrip("-").lower().startswith("0x") else int(p) for p in parts]
+    except ValueError:
+        return None
+
+
+async def _emulate_returns(
+    path: Any,
+    vaddr: int,
+    vectors: list[list[int]],
+    arg_registers: tuple[str, ...],
+    timeout: int,
+) -> list[int | None]:
+    """Run the function under ESIL once per vector and read rax.
+
+    A value is None unless execution reached the planted return address, so a
+    trap, an unresolved import or a step limit is never read as a result.
+    """
+    commands = [
+        "e io.cache=true",  # let the emulated code write without touching the file
+        "e esil.maxsteps=200000",
+        "e esil.timeout=10",
+        "aei",
+        "aeim",
+    ]
+    for index, args in enumerate(vectors):
+        commands += [
+            "ar0",
+            f"s {hex(vaddr)}",
+            "aeip",
+            f"aer rsp={hex(_STACK_POINTER)}",
+            f"aer rbp={hex(_STACK_POINTER)}",
+            f"wv8 {hex(_RETURN_SENTINEL)} @ {hex(_STACK_POINTER)}",
+            *(
+                f"aer {register}={hex(value & 0xFFFFFFFFFFFFFFFF)}"
+                for register, value in zip(arg_registers, args, strict=False)
+            ),
+            f"aesu {hex(_RETURN_SENTINEL)}",
+            f"?e {_VECTOR_MARKER}{index}",
+            "aer rip",
+            "aer rax",
+        ]
+    output, _ = await execute_r2_command(path, commands, analysis_level="-n", base_timeout=timeout)
+
+    returns: list[int | None] = []
+    for index in range(len(vectors)):
+        _, found, tail = output.partition(f"{_VECTOR_MARKER}{index}\n")
+        registers = re.findall(r"^0x[0-9a-fA-F]+", tail, re.MULTILINE)[:2] if found else []
+        returned = len(registers) == 2 and int(registers[0], 16) == _RETURN_SENTINEL
+        returns.append(int(registers[1], 16) if returned else None)
+    return returns
+
+
+async def _compare_vectors(
+    path: Any,
+    vaddr: int,
+    binary_info: dict[str, Any],
+    test_inputs: list[str],
+    evaluator: Callable[..., int] | None,
+    not_comparable: str | None,
+    timeout: int,
+) -> list[dict[str, Any]]:
+    """Build one ledger entry per test vector: PASSED, MISMATCH or NOT_EVALUATED."""
+    parsed = [_parse_vector(raw) for raw in test_inputs]
+    supported = binary_info.get("arch") == "x86" and binary_info.get("bits") == 64
+    usable = [args for args in parsed if args is not None]
+    returns: list[int | None] = []
+    if supported and usable:
+        abi = "pe" if str(binary_info.get("bintype", "")).startswith("pe") else "sysv"
+        try:
+            returns = await _emulate_returns(path, vaddr, usable, _ARG_REGISTERS[abi], timeout)
+        except Exception as exc:
+            logger.warning("ESIL emulation failed: %s", exc)
+
+    results = iter(returns)
+    ledger: list[dict[str, Any]] = []
+    for raw, args in zip(test_inputs, parsed, strict=True):
+        esil = next(results, None) if args is not None else None
+        rebuilt: int | None = None
+        if evaluator is not None and args is not None:
+            try:
+                value = evaluator(*args)
+                if isinstance(value, int):
+                    rebuilt = value & 0xFFFFFFFF
+            except Exception as exc:
+                logger.debug("Reconstructed code could not be evaluated: %s", exc)
+
+        reason = None
+        if args is None:
+            reason = "not up to four integers"
+        elif not supported:
+            reason = "ESIL comparison supports x86-64 only"
+        elif esil is None:
+            reason = "emulation did not return from the function"
+        elif rebuilt is None:
+            reason = not_comparable or "the reconstructed code could not be evaluated"
+
+        entry: dict[str, Any] = {
+            "vector": str(raw),
+            "args": [hex(a) for a in args or []],
+            "esil_return": hex(esil & 0xFFFFFFFF) if esil is not None else "n/a",
+            "reconstructed_return": hex(rebuilt) if rebuilt is not None else "n/a",
+        }
+        if reason:
+            entry.update(status="NOT_EVALUATED", reason=reason)
+        else:
+            entry["status"] = "PASSED" if esil & 0xFFFFFFFF == rebuilt else "MISMATCH"  # type: ignore[operator]
+        ledger.append(entry)
+    return ledger
+
+
 @log_execution(tool_name="reconstruct_feature_code")
 @track_metrics("reconstruct_feature_code")
 @handle_tool_errors
@@ -306,21 +463,27 @@ async def reconstruct_feature_code(
     test_inputs: list[str] | None = None,
     timeout: int = 300,
 ) -> ToolResult:
-    """Reconstruct a compiled binary function into clean, verified modern code.
+    """Reconstruct a compiled binary function into clean modern code and check it.
 
-    Decompiles the target function, strips compiler/decompiler noise (stack canaries,
-    segment registers), synthesizes idiomatic modern code (C or Python), and verifies
-    both structural parity (branches, API calls) and behavioral equivalence.
+    Decompiles the target function, strips compiler/decompiler noise (stack
+    canaries, segment registers) and synthesizes C or Python code. A Python
+    reconstruction of straight-line integer code is compared with ESIL emulation
+    of the original function (x86-64 only) on the given test vectors.
 
     Args:
         file_path: Path to the target binary file.
         address_or_symbol: Function address (e.g. '0x401000') or symbol name ('main').
         target_language: Target output language ('c' or 'python', default: 'c').
-        test_inputs: Optional list of test inputs (hex strings or values) for ESIL emulation.
+        test_inputs: Optional test vectors, each "a,b,c,d" with up to four integers
+            (decimal or 0x hex) passed as the first register arguments.
         timeout: Maximum execution timeout in seconds.
 
     Returns:
-        ToolResult with reconstructed code, decompiled source, and equivalence verification ledger.
+        ToolResult with reconstructed code, decompiled source and a ledger.
+        ``equivalence_status`` is ``VERIFIED`` (every vector was evaluated on both
+        sides and the low 32 bits of the results agree), ``MISMATCH`` (at least one
+        differs) or ``UNVERIFIED``. C code is never executed, so it stays
+        ``UNVERIFIED``. Unknown symbols and failed decompilation are errors.
     """
     validated = validate_file_path(file_path)
     validate_address_format(address_or_symbol)
@@ -328,6 +491,12 @@ async def reconstruct_feature_code(
     lang = target_language.lower().strip()
     if lang not in ("c", "python"):
         lang = "c"
+
+    # radare2 keeps its old offset on a failed seek and would analyse the entry point
+    try:
+        vaddr, _ = await _resolve_address(validated, address_or_symbol, timeout)
+    except _UnresolvedAddressError as exc:
+        return failure("SYMBOL_NOT_FOUND", str(exc))
 
     # Step 1: Decompile function via r2ghidra / pdc
     decompile_res = await r2_decompile(
@@ -341,20 +510,33 @@ async def reconstruct_feature_code(
             or decompile_res.data.get("preview")
             or ""
         )
+    if not raw_pseudo_c.strip():
+        detail = getattr(decompile_res, "message", None)
+        return failure(
+            "DECOMPILATION_ERROR",
+            f"Could not decompile '{address_or_symbol}'" + (f": {detail}" if detail else ""),
+        )
 
     # Step 2: Disassemble and analyze ground-truth assembly & control flow
     disasm_cmds = [
-        f"s {address_or_symbol}",
+        f"s {hex(vaddr)}",
         "af",  # Analyze function
         "pdf",  # Disassemble function
+        f"?e {_INFO_MARKER}",
+        "iIj",
     ]
-    disasm_output, _ = await execute_r2_command(
+    output, _ = await execute_r2_command(
         validated,
         disasm_cmds,
         analysis_level="aa",
         max_output_size=5_000_000,
         base_timeout=timeout,
     )
+    disasm_output, _, info_output = output.partition(_INFO_MARKER)
+    try:
+        binary_info = json.loads(info_output.strip())
+    except json.JSONDecodeError:
+        binary_info = {}
 
     # Step 3: Extract structural metrics
     lines = disasm_output.splitlines()
@@ -379,133 +561,103 @@ async def reconstruct_feature_code(
     func_name = re.sub(r"[^a-zA-Z0-9_]", "_", func_name) or "reconstructed_func"
     cleaned_c_lines = _clean_decompiler_artifacts(raw_pseudo_c)
 
+    untranslated: list[str] = []
     if lang == "python":
-        reconstructed = _synthesize_python_code(func_name, cleaned_c_lines, called_apis)
+        reconstructed = _synthesize_python_code(
+            func_name, cleaned_c_lines, called_apis, untranslated
+        )
     else:
         reconstructed = _synthesize_c_code(func_name, cleaned_c_lines, called_apis)
 
-    # Step 5: Equivalence & Verification Analysis
-    structural_branch_match = branch_count > 0 or total_instructions < 10
-    apis_preserved = len(called_apis) > 0 or "pure_computation"
-
-    # Optional ESIL emulation check if test inputs provided
-    emulation_verified = False
-    emulation_details: dict[str, Any] = {}
-    if test_inputs and len(test_inputs) > 0:
-        try:
-            arg_regs = ("rdi", "rsi", "rdx", "rcx")
-            esil_cmds: list[str] = ["aei", "aeim"]
-            parsed_vectors: list[list[int]] = []
-
-            for raw_vec in test_inputs:
-                vec_parts = [p.strip() for p in str(raw_vec).split(",") if p.strip()]
-                int_args: list[int] = []
-                for p in vec_parts[:4]:
-                    try:
-                        int_args.append(int(p, 16) if p.lower().startswith("0x") else int(p))
-                    except ValueError:
-                        int_args.append(0)
-                if not int_args:
-                    int_args = [0]
-                parsed_vectors.append(int_args)
-
-                esil_cmds.extend(
-                    [f"s {address_or_symbol}", "aeip", "aer rsp=0x178000", "aer rbp=0x178000"]
-                )
-                for idx, val in enumerate(int_args):
-                    esil_cmds.append(f"aer {arg_regs[idx]}={hex(val)}")
-                for idx in range(len(int_args), 2):
-                    esil_cmds.append(f"aer {arg_regs[idx]}=0x0")
-                esil_cmds.extend(["aes 20", "ar"])
-
-            esil_out, _ = await execute_r2_command(validated, esil_cmds, base_timeout=timeout)
-            reg_matches = re.findall(
-                r"\b(?:rax|eax|r0)\s*=\s*(0x[0-9a-fA-F]+|\d+)", esil_out, re.IGNORECASE
-            )
-
-            # Evaluate synthesized Python function if pure computation
-            py_callable = None
-            if lang == "python" and not called_apis:
-                py_callable = _build_pure_evaluator(reconstructed, func_name)
-
-            obligation_ledger: list[dict[str, Any]] = []
-            for idx, int_args in enumerate(parsed_vectors):
-                esil_val_str = (
-                    reg_matches[idx]
-                    if idx < len(reg_matches)
-                    else (reg_matches[-1] if reg_matches else None)
-                )
-                esil_int = (
-                    (
-                        int(esil_val_str, 16)
-                        if esil_val_str.lower().startswith("0x")
-                        else int(esil_val_str)
-                    )
-                    if esil_val_str is not None
-                    else None
-                )
-                py_int = None
-                if callable(py_callable):
-                    try:
-                        py_res = py_callable(*int_args)
-                        if isinstance(py_res, int):
-                            py_int = py_res & 0xFFFFFFFF
-                    except Exception:
-                        py_int = None
-
-                matched = True
-                if esil_int is not None and py_int is not None:
-                    matched = (esil_int & 0xFFFFFFFF) == (py_int & 0xFFFFFFFF)
-
-                obligation_ledger.append(
-                    {
-                        "vector": str(test_inputs[idx]),
-                        "args": [hex(a) for a in int_args],
-                        "esil_return": hex(esil_int & 0xFFFFFFFF)
-                        if esil_int is not None
-                        else "n/a",
-                        "reconstructed_return": hex(py_int) if py_int is not None else "n/a",
-                        "status": "PASSED" if matched else "MISMATCH",
-                    }
-                )
-
-            if "rax" in esil_out or "eax" in esil_out or "r0" in esil_out:
-                emulation_verified = all(item["status"] == "PASSED" for item in obligation_ledger)
-                emulation_details = {
-                    "test_vectors_evaluated": len(test_inputs),
-                    "emulation_successful": True,
-                    "obligation_ledger": obligation_ledger,
-                }
-        except Exception as esil_err:
-            logger.debug("ESIL emulation verification step encountered: %s", esil_err)
-
-    if emulation_verified:
-        equivalence_status = "VERIFIED"
-    elif structural_branch_match and apis_preserved:
-        equivalence_status = "STRUCTURALLY_EQUIVALENT"
+    # Step 5: Compare behaviour
+    evaluator = None
+    not_comparable = None
+    if lang != "python":
+        not_comparable = "C reconstructions are not executed; use target_language='python'"
+    elif called_apis:
+        not_comparable = "functions that call other code cannot be evaluated"
     else:
-        equivalence_status = "PARTIAL_HYPOTHESIS"
+        # A partial translation is still compared: a difference it shows is real
+        evaluator = _build_pure_evaluator(reconstructed, func_name)
+
+    ledger: list[dict[str, Any]] = []
+    if test_inputs:
+        ledger = await _compare_vectors(
+            validated,
+            vaddr,
+            binary_info,
+            test_inputs,
+            evaluator,
+            not_comparable,
+            timeout,
+        )
+
+    compared = [entry for entry in ledger if entry["status"] != "NOT_EVALUATED"]
+    if any(entry["status"] == "MISMATCH" for entry in compared):
+        equivalence_status = "MISMATCH"
+    elif compared and len(compared) == len(ledger) and not untranslated:
+        equivalence_status = "VERIFIED"
+    else:
+        equivalence_status = "UNVERIFIED"
 
     observations = [
         f"Analyzed function '{address_or_symbol}' with {total_instructions} instructions and {branch_count} branches.",
         f"Identified external API calls: {', '.join(called_apis) if called_apis else 'None'}.",
     ]
     inferences = [
-        f"Synthesized idiomatic {lang.upper()} implementation preserving control-flow topology and call signatures.",
+        f"Translated the decompiler output into {lang.upper()} line by line; "
+        "this is a hypothesis, not a proof.",
     ]
+    if equivalence_status == "VERIFIED":
+        inferences.append(
+            f"The low {_COMPARED_BITS} bits of the results agree on {len(compared)} test "
+            "vectors. This is testing, not a proof for all inputs."
+        )
+
     residual_unknowns: list[str] = []
-    if branch_count > 5 and not emulation_verified:
+    if untranslated:
+        residual_unknowns.append(
+            f"{len(untranslated)} decompiler statements were not translated: {untranslated[:5]}"
+        )
+    if not test_inputs:
+        residual_unknowns.append("No test_inputs were given, so behaviour was not compared.")
+    elif len(compared) < len(ledger):
+        reasons = sorted({entry["reason"] for entry in ledger if "reason" in entry})
+        residual_unknowns.append(
+            f"{len(ledger) - len(compared)} test vectors were not evaluated: {'; '.join(reasons)}."
+        )
+    if branch_count > 5 and equivalence_status != "VERIFIED":
         residual_unknowns.append(
             f"Function contains {branch_count} branches; full path constraint coverage requires symbolic execution."
         )
 
+    # Only calls that exist as code (not as comments) count as preserved
+    code_only = re.sub(r'"""[\s\S]*?"""', "", reconstructed)
+    code_only = "\n".join(
+        line for line in code_only.splitlines() if not line.lstrip().startswith(("#", "//"))
+    )
+    preserved_apis = [
+        api for api in called_apis if re.search(rf"\b_*{re.escape(api)}\s*\(", code_only)
+    ]
+
+    emulation_details: dict[str, Any] | str = "skipped_no_test_inputs"
+    if test_inputs:
+        emulation_details = {
+            "test_vectors_requested": len(test_inputs),
+            "test_vectors_evaluated": len(compared),
+            "emulation_successful": any(entry["esil_return"] != "n/a" for entry in ledger),
+            "compared_bits": _COMPARED_BITS,
+            "obligation_ledger": ledger,
+        }
+
     verification_ledger = {
         "status": equivalence_status,
-        "branch_parity": structural_branch_match,
-        "api_calls_preserved": called_apis,
+        "branch_parity": None,  # control flow of the two sides is not compared
+        "api_calls_detected": called_apis,
+        "api_calls_preserved": preserved_apis,
         "total_instructions": total_instructions,
         "branches_detected": branch_count,
-        "emulation_verification": emulation_details or "skipped_no_test_inputs",
+        "emulation_verification": emulation_details,
     }
 
     return success(
