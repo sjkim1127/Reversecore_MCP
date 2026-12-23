@@ -143,7 +143,7 @@ CWE_MAP: dict[str, dict[str, Any]] = {
     },
     "bad-free": {
         "cwe_id": "CWE-761",
-        "cwe_name": "Free of Pointer not on the Heap",
+        "cwe_name": "Free of Pointer not at Start of Buffer",
         "base_severity": "HIGH",
     },
     "global-buffer-overflow": {

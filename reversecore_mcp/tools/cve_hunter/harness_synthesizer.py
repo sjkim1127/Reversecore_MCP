@@ -96,6 +96,10 @@ _DECLARATION_TAIL = re.compile(
 _NOT_A_RETURN_TYPE = {"return", "else", "case", "goto", "throw", "sizeof", "new", "delete"}
 
 
+_CPP_NAME = re.compile(r"[A-Za-z_]\w*(?:::~?[A-Za-z_]\w*)*")
+_HEADER_NAME = re.compile(r"[\w.+\- ]+")
+
+
 def _parse_input_buffer_pointer(parameter: str) -> tuple[str, bool] | None:
     """Return the byte-buffer pointee type and constness for supported parameters."""
     match = _POINTER_PARAMETER_PATTERN.fullmatch(parameter)
@@ -452,6 +456,18 @@ async def synthesize_fuzz_harness_impl(
     selected_func_name: str
     selected_params = "const uint8_t *data, size_t size"
     signature_source = "assumed_default"
+
+    # Both names are written into the generated C++ source, so neither may carry code
+    if target_function and not _CPP_NAME.fullmatch(target_function):
+        return failure(
+            "INVALID_PARAMETER",
+            "target_function must be a C or C++ function name such as 'parse' or 'ns::parse'",
+        )
+    if target_path.suffix in [".h", ".hpp"] and not _HEADER_NAME.fullmatch(target_path.name):
+        return failure(
+            "INVALID_PARAMETER",
+            "The header file name may only contain letters, digits, spaces and '._+-'",
+        )
 
     if target_function:
         selected_func_name = target_function

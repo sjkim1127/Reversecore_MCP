@@ -652,7 +652,8 @@ async def memory_list_processes(
     validated = validate_file_path(dump_path)
 
     try:
-        processes = _vol3_rows(await _run_vol3_async(str(validated), "windows.pslist"))
+        listing = await _run_vol3_async(str(validated), "windows.pslist")
+        processes = _vol3_rows(listing)
     except FileNotFoundError:
         return failure(
             "DEPENDENCY_MISSING",
@@ -667,6 +668,8 @@ async def memory_list_processes(
         "processes": processes,
         "process_count": len(processes),
     }
+    if listing.get("partial_output"):
+        result_data["partial_output"] = True
 
     if include_hidden:
         try:

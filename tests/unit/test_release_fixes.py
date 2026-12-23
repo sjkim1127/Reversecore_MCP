@@ -163,3 +163,105 @@ async def test_background_child_of_a_sample_is_reported(workspace_dir, patched_w
 
     assert result.status == "success", result.message
     assert result.data["timed_out"] or result.data["surviving_processes"]["detected"], result.data
+
+
+# ---------------------------------------------------------------------------
+# Claims that must match what happened
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_generated_poc_is_not_counted_as_verified(
+    workspace_dir, patched_workspace_config, patched_config
+):
+    from reversecore_mcp.core.result import success
+    from reversecore_mcp.tools.malware.autonomous_hunter import autonomous_vuln_hunt
+
+    package = "reversecore_mcp.tools.malware"
+    sample = workspace_dir / "sample.bin"
+    sample.write_bytes(b"\x7fELF" + b"\x00" * 64)
+    finding = {
+        "vulnerability_type": "buffer_overflow",
+        "dangerous_api_name": "strcpy",
+        "severity_level": "critical",
+        "is_exploitable": True,
+        "path_verified_by_angr": True,
+        "concrete_input_hex": "41414141",
+        "vulnerable_functions": ["main"],
+    }
+    analysis = success(
+        {
+            "detected_vulnerabilities": [finding],
+            "analysis_summary": {"overall_risk_level": "HIGH"},
+        }
+    )
+    script = success({"exploitability": "UNVERIFIED", "poc_script": "print(1)", "verification": {}})
+    with (
+        patch(
+            f"{package}.autonomous_hunter._enumerate_functions",
+            AsyncMock(return_value=[{"name": "main", "addr": 0x1000, "size": 64}]),
+        ),
+        patch(
+            f"{package}.vulnerability_hunter.vulnerability_hunter", AsyncMock(return_value=analysis)
+        ),
+        patch(f"{package}.poc_generator.generate_poc_exploit", AsyncMock(return_value=script)),
+    ):
+        result = await autonomous_vuln_hunt(str(sample), enable_taint=False, auto_rop=False)
+
+    summary = result.data["summary"]
+    assert summary["poc_scripts_generated"] == 1
+    assert summary["poc_verified"] == 0
+
+
+@pytest.mark.asyncio
+async def test_process_list_from_a_failed_run_is_marked_partial(
+    workspace_dir, patched_workspace_config
+):
+    from reversecore_mcp.tools.forensics import memory
+
+    dump = workspace_dir / "dump.raw"
+    dump.write_bytes(b"\x00" * 64)
+    data = {"rows": [{"PID": 4}], "plugin": "windows.pslist", "partial_output": True}
+
+    with patch.object(memory, "_run_vol3_async", AsyncMock(return_value=data)):
+        result = await memory.memory_list_processes(str(dump), include_hidden=False)
+
+    assert result.data["partial_output"] is True
+
+
+# ---------------------------------------------------------------------------
+# Generated C++ must contain only the names it was meant to
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("header", "target"),
+    [
+        ("api.h", 'f(); system("id"); //'),
+        ('a"\n#include "b.h', "parse"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_harness_refuses_names_that_are_code(
+    workspace_dir, patched_workspace_config, header, target
+):
+    from reversecore_mcp.tools.cve_hunter.harness_synthesizer import synthesize_fuzz_harness_impl
+
+    path = workspace_dir / header
+    path.write_text("int parse(const uint8_t *data, size_t size);\n")
+
+    result = await synthesize_fuzz_harness_impl(str(path), target_function=target)
+
+    assert result.status == "error", result.data
+
+
+@pytest.mark.asyncio
+async def test_harness_accepts_a_qualified_cpp_name(workspace_dir, patched_workspace_config):
+    from reversecore_mcp.tools.cve_hunter.harness_synthesizer import synthesize_fuzz_harness_impl
+
+    path = workspace_dir / "lib-v1.2+api.hpp"
+    path.write_text("int parse(const uint8_t *data, size_t size);\n")
+
+    result = await synthesize_fuzz_harness_impl(str(path), target_function="codec::Reader::parse")
+
+    assert result.status == "success", result.message
