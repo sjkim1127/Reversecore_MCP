@@ -110,6 +110,16 @@ def default_template_dir() -> Path:
     return _PACKAGED_TEMPLATE_DIR
 
 
+def _is_same_file(path: str, other: str | None) -> bool:
+    """Whether two sample paths name the same file."""
+    if other is None:
+        return False
+    try:
+        return Path(path).resolve() == Path(other).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _format_utc_offset(offset: timedelta) -> str:
     """Format a UTC offset as ``UTC+H`` or ``UTC-H:MM``."""
     total_seconds = int(offset.total_seconds())
@@ -171,6 +181,9 @@ class ReportTools:
         self.current_session_id: str | None = None
         self.session_owners: dict[str, str] = {}
         self.current_sessions_by_owner: dict[str, str] = {}
+        # What a report without session_id means once the current session has ended
+        self.last_ended_session_id: str | None = None
+        self.last_ended_by_owner: dict[str, str] = {}
 
         # Email configuration
         self.email_config = email_config or EmailConfig()
@@ -433,6 +446,11 @@ class ReportTools:
 
         session = self.sessions[sid]
         session.end(status)
+        session_owner = self.session_owners.get(sid)
+        if session_owner is None:
+            self.last_ended_session_id = sid
+        else:
+            self.last_ended_by_owner[session_owner] = sid
 
         if summary:
             session.findings["summary"] = summary
@@ -664,13 +682,15 @@ class ReportTools:
     ) -> dict:
         """
         Generate an analysis report.
-        If a session exists, session data is automatically included.
+
+        Session data comes from ``session_id``, else the current session, else the
+        most recently ended one if ``sample_path`` does not name another file.
 
         ``output_format`` is "markdown" (alias "md") or "json". The Markdown report is
         always stored; "json" additionally stores and returns its structured form.
         """
         sid = self._resolve_session_id(session_id, owner_id)
-        if owner_id is not None and session_id and sid is None:
+        if session_id and sid not in self.sessions:
             return {"success": False, "error": "No active session found"}
 
         requested_format = output_format.strip().lower()
@@ -729,7 +749,15 @@ class ReportTools:
         }
 
         # Merge session data
+        warnings: list[str] = []
+        if sid is None:
+            sid = self._ended_session_for_report(owner_id, sample_path, warnings)
         session = self.sessions.get(sid) if sid else None
+        if session is None and not sample_path:
+            warnings.append(
+                "No analysis session is attached to this report: it lists no IOCs, "
+                "MITRE techniques or notes."
+            )
 
         if session:
             fields.update(
@@ -803,7 +831,6 @@ class ReportTools:
             if key not in fields:
                 fields[key] = default
 
-        warnings: list[str] = []
         placeholders = set(_PLACEHOLDER_PATTERN.findall(template))
         if sample_info and "error" in sample_info:
             warnings.append(
@@ -849,6 +876,41 @@ class ReportTools:
         if requested_format == "json":
             result["markdown_path"] = str(output_path)
         return result
+
+    def _ended_session_for_report(
+        self, owner_id: str | None, sample_path: str | None, warnings: list[str]
+    ) -> str | None:
+        """Choose the ended session a report without a session_id refers to.
+
+        Args:
+            owner_id: Caller identity; only that caller's sessions are considered.
+            sample_path: Sample the report was requested for, if any.
+            warnings: Receives a note on which session was used or left out.
+
+        Returns:
+            The session ID, or None if no ended session applies.
+        """
+        sid = (
+            self.last_ended_session_id
+            if owner_id is None
+            else self.last_ended_by_owner.get(owner_id)
+        )
+        session = self.sessions.get(sid) if sid else None
+        if session is None:
+            return None
+
+        if sample_path and not _is_same_file(sample_path, session.sample_path):
+            warnings.append(
+                f"Ended session {sid} was not included because it was not started for this "
+                f"sample. Pass session_id='{sid}' to include it."
+            )
+            return None
+
+        warnings.append(
+            f"No session is active; this report uses the most recently ended session {sid} "
+            f"(status: {session.status}). Pass session_id to choose another one."
+        )
+        return sid
 
     async def _write_new_report(
         self, template: str, fields: dict[str, str], timestamp_id: str

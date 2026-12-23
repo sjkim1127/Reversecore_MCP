@@ -150,10 +150,11 @@ class TestSigmaRulesCanFire:
 
 
 @pytest.fixture
-def report_tools(monkeypatch, tmp_path):
+def report_tools(tmp_path):
     """The ReportTools instance the MCP tool functions use, writing into tmp_path."""
-    monkeypatch.setattr(report_mcp_tools, "_report_tools", None)
-    return report_mcp_tools.get_report_tools(output_dir=tmp_path / "reports")
+    report_tools_module.reset_report_tools()
+    yield report_mcp_tools.get_report_tools(output_dir=tmp_path / "reports")
+    report_tools_module.reset_report_tools()
 
 
 class TestReportTemplates:

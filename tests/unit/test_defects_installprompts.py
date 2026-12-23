@@ -526,6 +526,7 @@ async def test_prompts_do_not_name_unregistered_tools():
 async def test_prompt_literal_values_are_accepted_by_the_tools():
     from reversecore_mcp.tools.deobfuscation.data.hash_algorithms import SUPPORTED_ALGORITHMS
     from reversecore_mcp.tools.malware.poc_generator import _POC_TEMPLATES
+    from reversecore_mcp.tools.report.report_tools import default_template_dir
     from reversecore_mcp.tools.report.session import AnalysisSession
 
     allowed = {
@@ -535,7 +536,7 @@ async def test_prompt_literal_values_are_accepted_by_the_tools():
         ("resolve_api_hashes", "algorithm"): set(SUPPORTED_ALGORITHMS) | {"auto"},
         ("set_severity", "severity"): {"low", "medium", "high", "critical"},
         ("create_analysis_report", "template_type"): {
-            p.stem for p in (REPO_ROOT / "templates" / "reports").glob("*.md")
+            p.stem for p in default_template_dir().glob("*.md")
         },
     }
     registry = await _registry()
@@ -572,13 +573,14 @@ async def test_following_the_report_prompt_puts_iocs_in_the_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Replay every call of the report prompt, in order, against the real report tools."""
-    from reversecore_mcp.tools.report import report_mcp_tools
-    from reversecore_mcp.tools.report.report_tools import ReportTools
+    from reversecore_mcp.tools.report import report_mcp_tools, report_tools
 
     monkeypatch.setattr(
-        report_mcp_tools,
-        "_report_tools",
-        ReportTools(template_dir=REPO_ROOT / "templates" / "reports", output_dir=tmp_path),
+        report_tools,
+        "_default_report_tools",
+        report_tools.ReportTools(
+            template_dir=report_tools.default_template_dir(), output_dir=tmp_path
+        ),
     )
     mcp = FastMCP("report-prompt")
     report_mcp_tools.register_report_tools(mcp)

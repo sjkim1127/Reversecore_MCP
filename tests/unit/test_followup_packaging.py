@@ -1,13 +1,20 @@
-"""Regression tests for the packaging, release check and CVE benchmark follow-ups."""
+"""Regression tests for the packaging, report, dashboard and benchmark follow-ups."""
 
 import glob
 import shutil
+from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from packaging.requirements import Requirement
 
+from reversecore_mcp.benchmarks.engine_adapter import Radare2EngineAdapter
+from reversecore_mcp.core.config import reset_config
+from reversecore_mcp.tools.report import report_mcp_tools
+from reversecore_mcp.tools.report import report_tools as report_tools_module
+from reversecore_mcp.tools.report.converter import convert_report, markdown_to_html
+from reversecore_mcp.tools.report.report_tools import ReportTools, default_template_dir
 from scripts import check_release_metadata, run_cve_benchmark
 
 try:
@@ -17,6 +24,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = ROOT / "reversecore_mcp"
+PE_FIXTURE = ROOT / "tests/fixtures/workspace/binaries/pe/mingw_x86.exe"
 
 
 def _pyproject() -> dict:
@@ -94,6 +102,174 @@ def test_flare_capa_floor_excludes_the_older_api():
 
 
 # ============================================================================
+# Report sessions, templates and the shared ReportTools instance
+# ============================================================================
+
+IOC = "198.51.100.77"
+
+
+@pytest.fixture
+def tools(tmp_path):
+    return ReportTools(template_dir=default_template_dir(), output_dir=tmp_path / "reports")
+
+
+async def _finished_session(tools: ReportTools, **start_args) -> str:
+    owner_id = start_args.get("owner_id")
+    session_id = (await tools.start_session(**start_args))["session_id"]
+    await tools.add_session_ioc("ips", IOC, owner_id=owner_id)
+    await tools.end_session(owner_id=owner_id)
+    return session_id
+
+
+@pytest.mark.asyncio
+async def test_report_after_ending_the_session_keeps_its_iocs(tools):
+    session_id = await _finished_session(tools)
+
+    report = await tools.create_report()
+
+    assert report["success"] is True
+    assert report["session_id"] == session_id
+    assert IOC in report["report_content"]
+    assert any(session_id in warning for warning in report["warnings"])
+
+
+@pytest.mark.asyncio
+async def test_ended_session_stays_private_to_its_owner(tools):
+    await _finished_session(tools, owner_id="alice")
+
+    report = await tools.create_report(owner_id="bob")
+    trusted = await tools.create_report()
+
+    for other in (report, trusted):
+        assert other["session_id"] is None
+        assert IOC not in other["report_content"]
+
+
+@pytest.mark.asyncio
+async def test_ended_session_is_not_mixed_into_another_sample(tools, tmp_path, monkeypatch):
+    monkeypatch.setenv("REVERSECORE_WORKSPACE", str(tmp_path))
+    reset_config()
+    first = tmp_path / "first.bin"
+    first.write_bytes(b"MZ first")
+    second = tmp_path / "second.bin"
+    second.write_bytes(b"MZ second")
+    session_id = await _finished_session(tools, sample_path=str(first))
+
+    other = await tools.create_report(sample_path=str(second))
+    same = await tools.create_report(sample_path=str(first))
+    reset_config()
+
+    assert other["session_id"] is None
+    assert IOC not in other["report_content"]
+    assert any(session_id in warning for warning in other["warnings"])
+    assert same["session_id"] == session_id
+    assert IOC in same["report_content"]
+
+
+@pytest.mark.asyncio
+async def test_a_new_session_replaces_the_ended_one(tools):
+    await _finished_session(tools)
+    current = (await tools.start_session())["session_id"]
+
+    report = await tools.create_report()
+
+    assert report["session_id"] == current
+    assert IOC not in report["report_content"]
+
+
+@pytest.mark.asyncio
+async def test_report_for_an_unknown_session_id_fails(tools):
+    await _finished_session(tools)
+
+    report = await tools.create_report(session_id="SES-MISSING1")
+
+    assert report["success"] is False
+    assert list(tools.output_dir.glob("*.md")) == []
+
+
+@pytest.mark.asyncio
+async def test_report_without_any_session_says_so(tools):
+    report = await tools.create_report()
+
+    assert report["session_id"] is None
+    assert any("No analysis session" in warning for warning in report["warnings"])
+
+
+def test_html_hides_the_template_description_but_keeps_later_comments():
+    template = (default_template_dir() / "full_analysis.md").read_text(encoding="utf-8")
+
+    html = markdown_to_html(template + "\nFound string: <!-- evidence -->\n")
+
+    assert "Comprehensive technical malware analysis report" not in html
+    assert "&lt;!-- evidence --&gt;" in html
+
+
+def test_mcp_tools_share_the_environment_configured_instance(monkeypatch, tmp_path):
+    monkeypatch.setenv("REPORT_DEFAULT_TIMEZONE", "UTC")
+    monkeypatch.setenv("REPORT_QUICK_CONTACTS", "SOC:soc@example.com:Lead")
+    report_tools_module.reset_report_tools()
+    try:
+        first = report_mcp_tools.get_report_tools(output_dir=tmp_path / "first")
+
+        assert first.default_timezone == "UTC"
+        assert first.quick_contacts["SOC"] == {"email": "soc@example.com", "role": "Lead"}
+        assert report_tools_module.get_report_tools() is first
+
+        report_tools_module.reset_report_tools()
+        second = report_mcp_tools.get_report_tools(output_dir=tmp_path / "second")
+
+        assert second is not first
+        assert report_tools_module.get_report_tools() is second
+    finally:
+        report_tools_module.reset_report_tools()
+
+
+# ============================================================================
+# Dashboard report deletion
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_dashboard_delete_removes_every_copy_of_the_report(tmp_path, monkeypatch):
+    from reversecore_mcp import dashboard
+
+    monkeypatch.setenv("REVERSECORE_WORKSPACE", str(tmp_path))
+    reset_config()
+    tools = ReportTools(template_dir=default_template_dir(), output_dir=tmp_path / "reports")
+    monkeypatch.setattr(report_mcp_tools, "get_report_tools", lambda: tools)
+
+    deleted = await tools.create_report(output_format="json")
+    kept = await tools.create_report(output_format="json")
+    for report in (deleted, kept):
+        markdown_path = Path(report["markdown_path"])
+        convert_report(markdown_path, "html")
+        convert_report(markdown_path, "json")
+
+    def copies(report: dict) -> list[str]:
+        return sorted(
+            path.relative_to(tmp_path).as_posix()
+            for path in tmp_path.rglob(f"{report['report_id']}.*")
+        )
+
+    kept_before = copies(kept)
+    assert len(copies(deleted)) == 4
+
+    session_id = "followup-delete"
+    request = MagicMock()
+    request.cookies = {"session_id": session_id}
+    token = dashboard._generate_csrf_token(session_id)
+    try:
+        response = await dashboard.dashboard_report_delete(request, deleted["report_id"], token)
+    finally:
+        dashboard._csrf_tokens.pop(session_id, None)
+        reset_config()
+
+    assert response.status_code == 303
+    assert copies(deleted) == []
+    assert copies(kept) == kept_before
+
+
+# ============================================================================
 # CVE benchmark thresholds
 # ============================================================================
 
@@ -147,6 +323,78 @@ async def test_thresholds_apply_to_cve_results(stub_benchmarks, tmp_path, mode, 
 async def test_thresholds_are_refused_without_cve_results(stub_benchmarks, tmp_path, mode, capsys):
     assert await _run_benchmark(tmp_path, "--mode", mode, "--fail-under-tpr", "90") == 1
     assert "--fail-under" in capsys.readouterr().err
+
+
+# ============================================================================
+# Radare2 benchmark adapter
+# ============================================================================
+
+
+class _FakeR2:
+    def __init__(self, functions: list[dict]):
+        self.functions = functions
+
+    def cmd(self, command: str) -> str:
+        return ""
+
+    def cmdj(self, command: str):
+        return self.functions if command == "aflj" else {}
+
+
+def _use_fake_r2(monkeypatch, r2: _FakeR2) -> None:
+    class Pool:
+        @asynccontextmanager
+        async def async_session(self, path):
+            yield r2
+
+    monkeypatch.setattr("reversecore_mcp.core.container.get_r2_pool", Pool)
+    monkeypatch.setattr(Radare2EngineAdapter, "is_available", AsyncMock(return_value=True))
+
+
+@pytest.mark.asyncio
+async def test_radare2_run_without_functions_is_an_error(monkeypatch, tmp_path):
+    binary = tmp_path / "empty.bin"
+    binary.write_bytes(b"\0" * 64)
+    _use_fake_r2(monkeypatch, _FakeR2([]))
+
+    result = await Radare2EngineAdapter().analyze(binary, expected_symbols=["main"])
+
+    assert result.error_message and "no functions" in result.error_message
+    assert result.symbols_recovery_rate_pct == 0.0
+
+
+@pytest.mark.asyncio
+async def test_radare2_run_reports_skipped_analysis(monkeypatch, tmp_path):
+    binary = tmp_path / "huge.bin"
+    binary.write_bytes(b"\0" * 64)
+    _use_fake_r2(monkeypatch, _FakeR2([{"name": "main"}]))
+    monkeypatch.setattr(
+        "reversecore_mcp.benchmarks.engine_adapter.get_adaptive_analysis_level",
+        lambda *_: "-n",
+    )
+
+    result = await Radare2EngineAdapter().analyze(binary)
+
+    assert result.error_message and "skipped" in result.error_message
+    assert result.functions_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("radare2") is None, reason="radare2 is not installed")
+async def test_radare2_adapter_analyses_before_listing_functions():
+    result = await Radare2EngineAdapter().analyze(PE_FIXTURE)
+
+    assert result.error_message is None
+    assert result.functions_count > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("radare2") is None, reason="radare2 is not installed")
+async def test_radare2_adapter_does_not_decompile_an_unknown_symbol():
+    adapter = Radare2EngineAdapter()
+
+    assert await adapter.decompile_function(PE_FIXTURE, "no_such_symbol") is None
+    assert await adapter.decompile_function(PE_FIXTURE, "main;?e injected") is None
 
 
 # ============================================================================

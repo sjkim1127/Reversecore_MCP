@@ -19,6 +19,12 @@ from reversecore_mcp.benchmarks.models import (
     EngineComparisonSummary,
 )
 from reversecore_mcp.core.logging_config import get_logger
+from reversecore_mcp.core.r2_helpers import (
+    get_adaptive_analysis_level,
+    seek_commands,
+    split_seek_output,
+)
+from reversecore_mcp.core.validators import validate_address_format
 
 logger = get_logger(__name__)
 
@@ -111,37 +117,44 @@ class Radare2EngineAdapter(EngineBenchmarkAdapter):
 
             from reversecore_mcp.core.container import get_r2_pool
 
+            level = get_adaptive_analysis_level(binary_path, "aaa")
+            if level == "-n":
+                raise RuntimeError("file is too large, so radare2 analysis is skipped")
+
             pool = get_r2_pool()
             # Analyze target
             async with pool.async_session(str(binary_path)) as r2:
                 # Basic info
                 info = await asyncio.to_thread(r2.cmdj, "ij") or {}
-                # Recover functions
+                # Recover functions: "aflj" lists nothing before an analysis
+                await asyncio.to_thread(r2.cmd, level)
                 funcs = await asyncio.to_thread(r2.cmdj, "aflj") or []
 
-                func_names = {f.get("name", "") for f in funcs if isinstance(f, dict)}
-                recovered_key_syms = [sym for sym in expected_symbols if sym in func_names]
-                recovery_rate = (
-                    round((len(recovered_key_syms) / len(expected_symbols)) * 100.0, 1)
-                    if expected_symbols
-                    else 100.0
-                )
+            if not funcs:
+                raise RuntimeError("radare2 analysis found no functions")
 
-                elapsed = round(time.perf_counter() - start_time, 3)
-                bin_info = info.get("bin", {}) if isinstance(info, dict) else {}
-                entry_point_found = bool(bin_info.get("baddr") or bin_info.get("havecode"))
+            func_names = {f.get("name", "") for f in funcs if isinstance(f, dict)}
+            recovered_key_syms = [sym for sym in expected_symbols if sym in func_names]
+            recovery_rate = (
+                round((len(recovered_key_syms) / len(expected_symbols)) * 100.0, 1)
+                if expected_symbols
+                else 100.0
+            )
 
-                return EngineAnalysisResult(
-                    engine_name=self.name,
-                    target_id=target_id,
-                    binary_path=str(binary_path),
-                    latency_seconds=elapsed,
-                    functions_count=len(funcs),
-                    entry_point_found=entry_point_found,
-                    key_symbols_recovered=recovered_key_syms,
-                    symbols_recovery_rate_pct=recovery_rate,
-                    decompilation_supported=True,
-                )
+            bin_info = info.get("bin", {}) if isinstance(info, dict) else {}
+            entry_point_found = bool(bin_info.get("baddr") or bin_info.get("havecode"))
+
+            return EngineAnalysisResult(
+                engine_name=self.name,
+                target_id=target_id,
+                binary_path=str(binary_path),
+                latency_seconds=round(time.perf_counter() - start_time, 3),
+                functions_count=len(funcs),
+                entry_point_found=entry_point_found,
+                key_symbols_recovered=recovered_key_syms,
+                symbols_recovery_rate_pct=recovery_rate,
+                decompilation_supported=True,
+            )
 
         except Exception as exc:
             elapsed = round(time.perf_counter() - start_time, 3)
@@ -167,12 +180,29 @@ class Radare2EngineAdapter(EngineBenchmarkAdapter):
         try:
             from reversecore_mcp.core.container import get_r2_pool
 
+            # The name becomes part of a radare2 command
+            validate_address_format(function_name, "function_name")
+            level = get_adaptive_analysis_level(binary_path, "aaa")
+            if level == "-n":
+                return None
+
             pool = get_r2_pool()
             async with pool.async_session(str(binary_path)) as r2:
+                await asyncio.to_thread(r2.cmd, level)
                 # Seek to function and decompile with r2ghidra
-                await asyncio.to_thread(r2.cmd, f"s {function_name}")
-                code = await asyncio.to_thread(r2.cmd, "pdg")
-                return code if code and "Cannot find" not in code else None
+                output = "\n".join(
+                    [
+                        await asyncio.to_thread(r2.cmd, command)
+                        for command in [*seek_commands(function_name), "pdg"]
+                    ]
+                )
+
+            address, code = split_seek_output(output, function_name)
+            code = code.strip()
+            unusable = ("Cannot find", "You need to install the plugin")
+            if address is None or not code or any(text in code for text in unusable):
+                return None
+            return code
         except Exception as exc:
             logger.warning("Radare2 decompile error on %s:%s: %s", binary_path, function_name, exc)
             return None

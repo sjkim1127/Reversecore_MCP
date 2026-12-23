@@ -156,6 +156,10 @@ li {
 """
 
 
+# Templates open with a comment that describes them, which is not part of the report
+_LEADING_COMMENT = re.compile(r"\A\s*<!--.*?-->[ \t]*\n?", re.DOTALL)
+
+
 def markdown_to_html(md_content: str, title: str = "Analysis Report") -> str:
     """
     Convert Markdown content into a styled HTML document.
@@ -173,7 +177,7 @@ def markdown_to_html(md_content: str, title: str = "Analysis Report") -> str:
     converter = markdown.Markdown(extensions=["extra", "sane_lists"])
     converter.preprocessors.deregister("html_block")
     converter.inlinePatterns.deregister("html")
-    html_body = converter.convert(md_content)
+    html_body = converter.convert(_LEADING_COMMENT.sub("", md_content))
 
     # Markdown-generated HTML is still untrusted (for example, links can use a
     # javascript: URL), so enforce a narrow output allowlist as a second guard.
@@ -467,6 +471,26 @@ def markdown_to_json(md_content: str, report_id: str) -> dict[str, Any]:
     return data
 
 
+def _report_cache_dir() -> Path:
+    """Directory that holds the converted copies of reports."""
+    return get_config().workspace / "tmp" / "report_cache"
+
+
+def report_copies(report_path: Path) -> list[Path]:
+    """Return the files derived from a Markdown report that exist on disk.
+
+    Args:
+        report_path: Path of the Markdown report.
+
+    Returns:
+        The JSON file stored next to it and its cached conversions.
+    """
+    cache_dir = _report_cache_dir()
+    candidates = [report_path.with_suffix(".json")]
+    candidates += [cache_dir / f"{report_path.stem}.{ext}" for ext in ("html", "pdf", "json")]
+    return [path for path in candidates if path.is_file() or path.is_symlink()]
+
+
 def convert_report(report_path: Path, output_format: str) -> Path:
     """
     Convert a Markdown report to the specified format and save it in a cache/temp directory.
@@ -493,11 +517,7 @@ def convert_report(report_path: Path, output_format: str) -> Path:
 
     report_id = report_path.stem
 
-    # Setup cache directory in workspace/tmp/report_cache
-    from reversecore_mcp.core.config import get_config
-
-    settings = get_config()
-    cache_dir = settings.workspace / "tmp" / "report_cache"
+    cache_dir = _report_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     if output_format == "html":

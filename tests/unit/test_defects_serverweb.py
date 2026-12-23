@@ -94,9 +94,9 @@ def server_env(tmp_path):
             "REVERSECORE_UPLOAD_ENABLED",
         ):
             mp.delenv(name, raising=False)
-        from reversecore_mcp.tools.report import report_mcp_tools
+        from reversecore_mcp.tools.report import report_tools
 
-        mp.setattr(report_mcp_tools, "_report_tools", None)
+        mp.setattr(report_tools, "_default_report_tools", None)
         reset_config()
         yield mp, workspace
     reset_config()

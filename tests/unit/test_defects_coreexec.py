@@ -393,7 +393,7 @@ def tx_env(tmp_path, monkeypatch):
     from reversecore_mcp.core import memory
     from reversecore_mcp.core.transaction import TransactionManager, get_transaction_manager
     from reversecore_mcp.tools.radare2 import r2_db
-    from reversecore_mcp.tools.report import report_mcp_tools
+    from reversecore_mcp.tools.report import report_tools
 
     memory_db = tmp_path / "memory.db"
     r2_path = tmp_path / ".r2db"
@@ -401,7 +401,7 @@ def tx_env(tmp_path, monkeypatch):
     monkeypatch.setattr(memory, "_memory_store", None)
     monkeypatch.delenv("R2GHIDRA_DB_PATH", raising=False)
     monkeypatch.setattr(r2_db, "_DB_PATH", r2_path)
-    monkeypatch.setattr(report_mcp_tools, "_report_tools", None)
+    monkeypatch.setattr(report_tools, "_default_report_tools", None)
     TransactionManager.reset_instance()
     yield SimpleNamespace(memory_db=memory_db, r2db=r2_path, mgr=get_transaction_manager())
     TransactionManager.reset_instance()

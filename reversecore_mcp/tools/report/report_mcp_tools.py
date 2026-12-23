@@ -12,7 +12,8 @@ from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.plugin import Plugin
 
-from .report_tools import EmailConfig, ReportTools, default_template_dir
+from .report_tools import ReportTools
+from .report_tools import get_report_tools as _shared_report_tools
 from .sigma_generator import generate_sigma_rule
 from .vex_generator import generate_csaf_vex
 
@@ -24,36 +25,17 @@ def _get_owner_id(ctx: Context | None) -> str | None:
     return ctx.session_id if ctx is not None else None
 
 
-# Global report_tools instance (initialized on first plugin registration)
-_report_tools: ReportTools | None = None
-
-
 def get_report_tools(
     template_dir: Path | None = None,
     output_dir: Path | None = None,
-    default_timezone: str = "Asia/Seoul",
+    default_timezone: str | None = None,
 ) -> ReportTools:
-    """Get or create ReportTools singleton instance."""
-    global _report_tools
-    if _report_tools is None:
-        if template_dir is None:
-            template_dir = default_template_dir()
+    """Get the process-wide ReportTools instance.
 
-        from reversecore_mcp.core.security import get_workspace_config
-
-        try:
-            ws_dir = get_workspace_config().workspace
-            resolved_output_dir = output_dir or (ws_dir / "reports")
-        except Exception:
-            resolved_output_dir = output_dir or Path("reports")
-
-        _report_tools = ReportTools(
-            template_dir=template_dir,
-            output_dir=resolved_output_dir,
-            default_timezone=default_timezone,
-            email_config=EmailConfig.from_env(),
-        )
-    return _report_tools
+    It is the one of ``report_tools.get_report_tools``, which applies the
+    ``REPORT_*`` settings; ``report_tools.reset_report_tools`` discards it.
+    """
+    return _shared_report_tools(template_dir, output_dir, default_timezone)
 
 
 # =============================================================================
@@ -316,9 +298,10 @@ async def create_analysis_report(
             - "ioc_summary"             — IOC-focused export
             - "quick_triage"            — terse one-page summary
         session_id: Session ID returned by start_report_session.
-            Uses the most recent active session if not specified.
+            If not specified, uses the current session, or after it has ended
+            the most recently ended one (unless sample_path names another file).
         sample_path: Path to the sample file. Only needed when not using
-            a session (session_id takes precedence when provided).
+            a session (a session's readable sample takes precedence).
         analyst: Analyst name shown in report header.
             Default: "Security Researcher".
         classification: Report classification level. Options:

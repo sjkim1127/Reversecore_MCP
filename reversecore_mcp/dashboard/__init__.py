@@ -604,6 +604,7 @@ async def dashboard_report_delete(
             {"error": "CSRF validation failed. Action rejected."},
         )
 
+    from reversecore_mcp.tools.report.converter import report_copies
     from reversecore_mcp.tools.report.report_mcp_tools import get_report_tools
     from reversecore_mcp.tools.report.report_tools import resolve_report_path
 
@@ -620,6 +621,9 @@ async def dashboard_report_delete(
         report_path.resolve(strict=True).relative_to(report_tools.output_dir.resolve())
         if report_path.is_symlink():
             raise ValueError("Report path must not be a symbolic link")
+        # Copies first: a failure leaves the report listed, so it can be retried
+        for copy in report_copies(report_path):
+            copy.unlink(missing_ok=True)
         report_path.unlink()
     except Exception as e:
         return templates.TemplateResponse(
