@@ -55,6 +55,26 @@ def strip_address_prefixes(address: str) -> str:
     return _ADDRESS_PREFIX_PATTERN.sub("", address)
 
 
+def r2_address(item: dict[str, Any], default: int | None = None) -> int | None:
+    """
+    Read the address of a radare2 JSON record.
+
+    radare2 6 renamed the ``offset`` key of functions and instructions to
+    ``addr``; radare2 5 still emits ``offset``.
+
+    Args:
+        item: A record from ``aflj``, ``pdfj``, ``pdj`` and similar commands
+        default: Value returned when the record carries no address
+
+    Returns:
+        The address, or ``default`` if the record has none
+    """
+    value = item.get("addr")
+    if value is None:
+        value = item.get("offset")
+    return default if value is None else value
+
+
 def escape_mermaid_chars(text: str) -> str:
     """
     Efficiently escape Mermaid special characters using str.translate().
@@ -224,14 +244,16 @@ def build_r2_cmd(file_path: str, r2_commands: list[str], analysis_level: str = "
     # Apply adaptive analysis based on file size
     effective_level = get_adaptive_analysis_level(file_path, analysis_level)
 
-    # If no analysis requested/determined
-    if effective_level == "-n":
-        return base_cmd + ["-n"] + ["-c", ";".join(r2_commands), str(file_path)]
-
-    # Run with analysis
     # We use 'e scr.color=0' to ensure no color codes in output
-    combined_cmds = ["e scr.color=0", effective_level] + r2_commands
-    return base_cmd + ["-c", ";".join(combined_cmds), str(file_path)]
+    setup_cmds = ["e scr.color=0"]
+
+    # "-n" here means "do not analyse". It must not become radare2's own -n flag,
+    # which also skips loading headers, symbols and strings and leaves every info
+    # command empty and every virtual address unmapped.
+    if effective_level != "-n":
+        setup_cmds.append(effective_level)
+
+    return base_cmd + ["-c", ";".join(setup_cmds + r2_commands), str(file_path)]
 
 
 # Global reference to r2_pool (lazy-loaded to avoid circular imports)
