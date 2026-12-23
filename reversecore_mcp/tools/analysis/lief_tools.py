@@ -17,6 +17,7 @@ from reversecore_mcp.core.next_tool_hints import build_lief_hints, finalize_hint
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.tools.analysis.die_tools import (
+    _macho_section_permissions,
     calculate_shannon_entropy,
     detect_section_anomalies,
     get_entropy_category,
@@ -123,6 +124,8 @@ def _extract_sections(binary: Any) -> list[dict[str, Any]]:
                     is_executable = bool(section.has_characteristic(char_enum.MEM_EXECUTE))
             except Exception:
                 pass
+        elif format_name == "MACHO" and getattr(section, "has_segment", False) is True:
+            is_writable, is_executable = _macho_section_permissions(section)
         elif hasattr(section, "flags"):
             try:
                 flags_val = int(section.flags)
@@ -192,16 +195,15 @@ def _check_dyn_flag(entry: Any, expected_flag: Any, bitmask: int) -> bool:
 
 
 def _extract_mitigations(binary: Any) -> dict[str, Any]:
-    """Extract exploit mitigations from binary."""
-    mitigations: dict[str, Any] = {
-        "nx": False,
-        "pie": False,
-        "canary": False,
-        "relro": "None",
-        "cfg": False,
-        "safeseh": False,
-        "dynamic_base": False,
-    }
+    """Extract exploit mitigations from binary.
+
+    ``False`` (``"None"`` for relro) means the protection is absent. ``None``
+    means it was not determined: unsupported format, a parse failure, or a
+    protection that the format does not have.
+    """
+    mitigations: dict[str, Any] = dict.fromkeys(
+        ("nx", "pie", "canary", "relro", "cfg", "safeseh", "dynamic_base")
+    )
 
     try:
         import lief
@@ -234,15 +236,16 @@ def _extract_mitigations(binary: Any) -> dict[str, Any]:
         )
 
         if isinstance(binary, lief.ELF.Binary):
+            # PE-only protections keep their historical False for ELF
+            mitigations.update(cfg=False, safeseh=False, dynamic_base=False)
             mitigations["nx"] = binary.has_nx
             mitigations["pie"] = binary.is_pie
 
             # Check for canary (__stack_chk_fail)
             if hasattr(binary, "imported_symbols"):
-                for sym in binary.imported_symbols:
-                    if sym.name == "__stack_chk_fail":
-                        mitigations["canary"] = True
-                        break
+                mitigations["canary"] = any(
+                    sym.name == "__stack_chk_fail" for sym in binary.imported_symbols
+                )
 
             # Check for RELRO
             has_bind_now = False
@@ -341,7 +344,16 @@ def _extract_mitigations(binary: Any) -> dict[str, Any]:
             else:
                 mitigations["relro"] = "None"
 
+        elif isinstance(binary, lief.MachO.Binary):
+            mitigations["nx"] = bool(binary.has_nx)
+            mitigations["pie"] = bool(binary.is_pie)
+            mitigations["canary"] = any(
+                sym.name in ("___stack_chk_fail", "___stack_chk_guard")
+                for sym in binary.imported_symbols
+            )
+
         elif isinstance(binary, lief.PE.Binary):
+            mitigations["relro"] = "None"  # ELF-only protection
             has_opt = bool(getattr(binary, "has_opt_header", hasattr(binary, "optional_header")))
             if has_opt:
                 opt_hdr = getattr(binary, "optional_header", None)
@@ -360,24 +372,25 @@ def _extract_mitigations(binary: Any) -> dict[str, Any]:
             )
             # Check for SafeSEH
             try:
+                safeseh = False
                 if has_config:
                     load_config = getattr(binary, "load_configuration", None)
                     if load_config is not None:
                         table = getattr(load_config, "se_handler_table", 0)
                         count = getattr(load_config, "se_handler_count", 0)
-                        if table != 0 and count > 0:
-                            mitigations["safeseh"] = True
+                        safeseh = bool(table != 0 and count > 0)
+                mitigations["safeseh"] = safeseh
             except Exception:  # nosec B110
                 pass
 
             # Check for stack cookie (__security_cookie)
             try:
+                cookie = 0
                 if has_config:
                     load_config = getattr(binary, "load_configuration", None)
                     if load_config is not None:
                         cookie = getattr(load_config, "security_cookie", 0)
-                        if cookie != 0:
-                            mitigations["canary"] = True
+                mitigations["canary"] = cookie != 0
             except Exception:  # nosec B110
                 pass
     except Exception:  # nosec B110
@@ -481,7 +494,7 @@ def _format_lief_output(result: dict[str, Any], format: str) -> str:
     if mitigations:
         lines.append("\nExploit Mitigations:")
         for k, v in mitigations.items():
-            lines.append(f"  - {k.upper()}: {v}")
+            lines.append(f"  - {k.upper()}: {'n/a' if v is None else v}")
 
     sections = result.get("sections")
     if sections:

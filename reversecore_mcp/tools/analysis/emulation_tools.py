@@ -9,6 +9,7 @@ import shutil
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Literal
 
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
@@ -40,17 +41,70 @@ def _prepare_run_rootfs(base_rootfs: Path, run_rootfs: Path) -> None:
                 shutil.copy2(src_file, dest_file)
 
 
-def _detect_binary_type(file_path: Path) -> tuple[str, str]:
-    """Detect ostype and archtype of the binary using LIEF or fallback magic bytes."""
-    ostype = "linux"  # default
-    archtype = "x86_64"  # default
+_UNKNOWN = "unknown"
 
+# e_machine / Mach-O cputype / PE Machine values for the magic-byte fallback
+_ELF_MACHINES = {
+    0x03: "x86",
+    0x08: "mips",
+    0x28: "arm",
+    0x3E: "x86_64",
+    0xB7: "arm64",
+    0xF3: "riscv",
+}
+_MACHO_CPU_TYPES = {0x7: "x86", 0x01000007: "x86_64", 0xC: "arm", 0x0100000C: "arm64"}
+_PE_MACHINES = {0x14C: "x86", 0x8664: "x86_64", 0x1C0: "arm", 0x1C4: "arm", 0xAA64: "arm64"}
+
+
+def _arch_from_name(machine: object) -> str:
+    """Map a LIEF machine/CPU enum name to an emulator architecture."""
+    name = str(machine).lower()
+    if any(x in name for x in ("x86_64", "amd64", "x64")):
+        return "x86_64"
+    if any(x in name for x in ("i386", "x86", "i686")):
+        return "x86"
+    if any(x in name for x in ("arm64", "aarch64")):
+        return "arm64"
+    for arch in ("arm", "mips", "riscv"):
+        if arch in name:
+            return arch
+    return _UNKNOWN
+
+
+def _detect_from_header(file_path: Path) -> tuple[str, str]:
+    """Read OS and architecture straight from the file header."""
+    with open(file_path, "rb") as f:
+        header = f.read(64)
+        if header.startswith(b"MZ") and len(header) >= 64:
+            f.seek(int.from_bytes(header[0x3C:0x40], "little"))
+            pe_header = f.read(6)
+            machine = int.from_bytes(pe_header[4:6], "little") if len(pe_header) == 6 else 0
+            return "windows", _PE_MACHINES.get(machine, _UNKNOWN)
+
+    if header.startswith(b"MZ"):
+        return "windows", _UNKNOWN
+    if header.startswith(b"\x7fELF"):
+        order: Literal["big", "little"] = "big" if header[5:6] == b"\x02" else "little"
+        return "linux", _ELF_MACHINES.get(int.from_bytes(header[18:20], order), _UNKNOWN)
+    if header[:4] in (b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"):
+        return "macos", _MACHO_CPU_TYPES.get(int.from_bytes(header[4:8], "little"), _UNKNOWN)
+    if header[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf"):
+        return "macos", _MACHO_CPU_TYPES.get(int.from_bytes(header[4:8], "big"), _UNKNOWN)
+    return _UNKNOWN, _UNKNOWN
+
+
+def _detect_binary_type(file_path: Path) -> tuple[str, str]:
+    """Detect ostype and archtype of the binary using LIEF or fallback magic bytes.
+
+    Either element is ``"unknown"`` when it cannot be determined; nothing is guessed.
+    """
     # Try using LIEF
     try:
         import lief
 
         binary = lief.parse(str(file_path))
         if binary is not None:
+            ostype = _UNKNOWN
             fmt_str = str(getattr(binary, "format", "")).lower()
             if "pe" in fmt_str:
                 ostype = "windows"
@@ -59,45 +113,24 @@ def _detect_binary_type(file_path: Path) -> tuple[str, str]:
             elif "macho" in fmt_str:
                 ostype = "macos"
 
-            # Detect archtype
-            machine = getattr(binary.header, "machine", None)
-            if machine:
-                machine_str = str(machine).lower()
-                if any(x in machine_str for x in ("x86_64", "amd64", "x64")):
-                    archtype = "x86_64"
-                elif any(x in machine_str for x in ("i386", "x86", "i686")):
-                    archtype = "x86"
-                elif any(x in machine_str for x in ("arm64", "aarch64")):
-                    archtype = "arm64"
-                elif "arm" in machine_str:
-                    archtype = "arm"
-                elif "mips" in machine_str:
-                    archtype = "mips"
-                elif "riscv" in machine_str:
-                    archtype = "riscv"
-        return ostype, archtype
+            # PE, ELF and Mach-O headers each name the field differently
+            header = binary.header
+            machine = (
+                getattr(header, "machine", None)
+                or getattr(header, "machine_type", None)
+                or getattr(header, "cpu_type", None)
+            )
+            return ostype, _arch_from_name(machine)
     except Exception as e:
         logger.debug("LIEF detection failed, using fallback magic headers: %s", e)
 
     # Fallback to magic bytes
     try:
-        with open(file_path, "rb") as f:
-            header = f.read(5)
-
-        if header.startswith(b"MZ"):
-            ostype = "windows"
-        elif header.startswith(b"\x7fELF"):
-            ostype = "linux"
-            if len(header) >= 5:
-                # 5th byte: 1 = 32-bit, 2 = 64-bit
-                archtype = "x86_64" if header[4] == 2 else "x86"
-        elif header.startswith(b"\xcf\xfa\xed\xfe") or header.startswith(b"\xfe\xed\xfa\xcf"):
-            ostype = "macos"
-            archtype = "x86_64"
-    except Exception as e:
+        return _detect_from_header(file_path)
+    except OSError as e:
         logger.warning("Fallback magic byte detection failed: %s", e)
 
-    return ostype, archtype
+    return _UNKNOWN, _UNKNOWN
 
 
 @log_execution(tool_name="emulate_binary")
@@ -178,6 +211,11 @@ async def emulate_binary(
     # 2. Detect OS and architecture
     ostype, archtype = _detect_binary_type(validated_path)
     logger.info("Detected binary as %s (%s)", ostype, archtype)
+    if _UNKNOWN in (ostype, archtype):
+        raise EmulationError(
+            f"Unsupported or undetected binary format/architecture (os={ostype}, "
+            f"arch={archtype}); refusing to guess which CPU to emulate."
+        )
 
     # 3. Configure base rootfs and per-run isolated scratch rootfs
     workspace_cache = get_config().workspace / ".cache" / "qiling_rootfs"
@@ -261,12 +299,8 @@ async def emulate_binary(
 
         # Run Qiling under redirected IO streams
         with redirect_stdout(stdout_stream), redirect_stderr(stderr_stream):
-            # Limit execution time using timeout parameter
-            # Qiling run method takes timeout in microseconds (or directly handles it)
-            # but Qiling's run has a timeout parameter in milliseconds (or python timeout).
-            # Usually, Qiling run accepts timeout parameter (in microseconds). Let's convert:
-            timeout_ms = timeout * 1000
-            ql.run(begin=begin_addr, end=end_addr, timeout=timeout_ms)
+            # Qiling hands the timeout to Unicorn's emu_start, which counts microseconds
+            ql.run(begin=begin_addr, end=end_addr, timeout=timeout * 1_000_000)
 
         # Read final register states
         final_regs = {}

@@ -132,7 +132,8 @@ class TestEmulateBinary:
 
             # Check that Qiling was instantiated and run
             mock_ql_class.assert_called_once()
-            mock_ql.run.assert_called_once_with(begin=None, end=None, timeout=5000)
+            # Qiling/Unicorn timeouts are in microseconds
+            mock_ql.run.assert_called_once_with(begin=None, end=None, timeout=5_000_000)
             mock_ql.arch.regs.write.assert_called_with("rax", 10)
             mock_ql.arch.stack_push.assert_any_call(1)
             mock_ql.arch.stack_push.assert_any_call(2)

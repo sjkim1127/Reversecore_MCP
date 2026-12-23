@@ -29,6 +29,9 @@ logger = get_logger(__name__)
 # IOC type detection
 # ---------------------------------------------------------------------------
 
+# Per-call cap that keeps one request within VirusTotal rate limits
+_MAX_IOCS_PER_CALL = 20
+
 _IPV4_RE = re.compile(r"^(\d{1,3}\.){3}\d{1,3}$")
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{32}$|^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
 _URL_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -153,7 +156,8 @@ async def vt_lookup(
     or pass the key directly via the ``api_key`` parameter.
 
     Args:
-        iocs: List of IOCs to look up (max 20 per call). Supported types:
+        iocs: List of IOCs to look up (max 20 per call; any beyond that are returned
+            in ``not_queried`` so they can be sent in another call). Supported types:
             - File hashes: MD5 (32 chars), SHA1 (40), SHA256 (64)
             - IP addresses: IPv4 (e.g. ``8.8.8.8``)
             - Domain names: (e.g. ``evil.example.com``)
@@ -177,7 +181,9 @@ async def vt_lookup(
                   "threat_labels": ["eicar.test"]
                 }
               ],
-              "summary": {"malicious": 1, "suspicious": 0, "clean": 0, "no_data": 0}
+              "summary": {"malicious": 1, "suspicious": 0, "clean": 0, "no_data": 0},
+              "truncated": false,
+              "not_queried": []
             }
 
     Example:
@@ -186,10 +192,10 @@ async def vt_lookup(
     if not iocs:
         return failure("VALIDATION_ERROR", "No IOCs provided. Pass a non-empty list.")
 
-    # Limit to 20 IOCs per call to avoid rate limits
-    if len(iocs) > 20:
-        iocs = iocs[:20]
-        logger.warning("vt_lookup: truncated IOC list to 20 entries")
+    # Limit the IOCs per call to avoid rate limits, and tell the caller what was left out
+    iocs, not_queried = iocs[:_MAX_IOCS_PER_CALL], iocs[_MAX_IOCS_PER_CALL:]
+    if not_queried:
+        logger.warning(f"vt_lookup: {len(not_queried)} IOCs beyond the per-call limit were skipped")
 
     # Resolve API key
     cfg = get_config()
@@ -223,7 +229,10 @@ async def vt_lookup(
         return failure(
             "VALIDATION_ERROR",
             "None of the provided IOCs could be classified (expected hash, IP, domain, or URL).",
-            hint=f"Unclassifiable IOCs: {skipped[:5]}",
+            hint=(
+                f"Unclassifiable IOCs: {skipped[:5]}"
+                + (f"; {len(not_queried)} more were not examined." if not_queried else "")
+            ),
         )
 
     # --- HTTP client ---
@@ -311,7 +320,15 @@ async def vt_lookup(
             "skipped_unclassifiable": skipped,
             "errors": errors,
             "queried": len(classified),
+            "truncated": bool(not_queried),
+            "not_queried": not_queried,
         },
+        warnings=(
+            [f"{len(not_queried)} IOCs were not queried (limit {_MAX_IOCS_PER_CALL} per call)."]
+            if not_queried
+            else None
+        ),
         total_malicious=summary["malicious"],
         total_suspicious=summary["suspicious"],
+        not_queried_count=len(not_queried),
     )

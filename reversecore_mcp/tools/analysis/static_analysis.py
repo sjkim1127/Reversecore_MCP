@@ -45,7 +45,8 @@ _VERSION_PATTERNS = {
     "Curl": re.compile(r"curl\s+(\d+\.\d+\.\d+)", re.IGNORECASE),
     "BusyBox": re.compile(r"BusyBox\s+v(\d+\.\d+\.\d+)", re.IGNORECASE),
     "Generic_Version": re.compile(r"[vV]er(?:sion)?\s?[:.]?\s?(\d+\.\d+\.\d+)"),
-    "Copyright": re.compile(r"Copyright.*(19|20)\d{2}"),
+    # Greedy ".*" picks the last year on the line, i.e. the end of a "1998-2019" range
+    "Copyright": re.compile(r"Copyright.*(?<!\d)((?:19|20)\d{2})(?!\d)"),
 }
 
 # Pre-compile RTTI detection patterns for performance optimization
@@ -191,16 +192,37 @@ async def run_binwalk(
     max_output_size: int = 10_000_000,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> ToolResult:
-    """Analyze binaries for embedded content using binwalk."""
+    """Analyze binaries for embedded content using binwalk's signature scan.
+
+    Args:
+        file_path: Path to the binary file to scan.
+        depth: Kept for compatibility. A signature scan does not recurse, so it has
+            no effect here; use run_binwalk_extract for nested content.
+        max_output_size: Maximum output size in bytes.
+        timeout: Scan timeout in seconds.
+
+    Returns:
+        ToolResult with binwalk's table of embedded file signatures.
+    """
 
     validated_path = validate_file_path(file_path)
-    cmd = ["binwalk", "-A", "-d", str(depth), str(validated_path)]
+    # A bare invocation is the signature scan in both binwalk 2.x and 3.x.
+    # -A means "opcode scan" in 2.x and is rejected by 3.x.
+    cmd = ["binwalk", str(validated_path)]
     output, bytes_read = await execute_subprocess_async(
         cmd,
         max_output_size=max_output_size,
         timeout=timeout,
     )
     return success(output, bytes_read=bytes_read)
+
+
+async def _binwalk_supports_depth() -> bool:
+    """Return whether the installed binwalk has -d/--depth (2.x does, 3.x does not)."""
+    help_text, _ = await execute_subprocess_async(
+        ["binwalk", "-h"], timeout=30, max_output_size=65536
+    )
+    return "--depth" in help_text
 
 
 @log_execution(tool_name="run_binwalk_extract")
@@ -233,7 +255,8 @@ async def run_binwalk_extract(
         file_path: Path to the binary file to extract
         output_dir: Directory to extract files to (default: creates temp dir)
         matryoshka: Enable recursive extraction (files within files)
-        depth: Maximum extraction depth for nested content (default: 8)
+        depth: Maximum extraction depth for nested content (default: 8). Applied
+            only with binwalk 2.x; binwalk 3.x has no depth option.
         max_output_size: Maximum output size in bytes
         timeout: Extraction timeout in seconds (default: 600 for large files)
 
@@ -243,6 +266,7 @@ async def run_binwalk_extract(
         - output_directory: Path to extraction output
         - total_size: Total size of extracted content
         - extraction_depth: Maximum depth reached during extraction
+        - depth_limit_applied: Whether the installed binwalk enforced ``depth``
 
     Example:
         >>> result = await run_binwalk_extract("/path/to/firmware.bin")
@@ -284,17 +308,20 @@ async def run_binwalk_extract(
         extraction_dir = str(output_path)
         os.makedirs(extraction_dir, exist_ok=True)
 
-    # Build binwalk extraction command
-    cmd = ["binwalk", "-e"]  # -e for extraction
-
-    if matryoshka:
-        cmd.append("-M")  # Matryoshka/recursive extraction
-
-    cmd.extend(["-d", str(depth)])  # Extraction depth
-    cmd.extend(["-C", str(extraction_dir)])  # Output directory
-    cmd.append(str(validated_path))
-
     try:
+        supports_depth = await _binwalk_supports_depth()
+
+        # Build binwalk extraction command
+        cmd = ["binwalk", "-e"]  # -e for extraction
+
+        if matryoshka:
+            cmd.append("-M")  # Matryoshka/recursive extraction
+
+        if supports_depth:
+            cmd.extend(["-d", str(depth)])  # Extraction depth
+        cmd.extend(["-C", str(extraction_dir)])  # Output directory
+        cmd.append(str(validated_path))
+
         # Poll filesystem output while Binwalk is still running. The stdout
         # capture cap below is separate from these on-disk extraction budgets.
         extraction_task = asyncio.create_task(
@@ -402,7 +429,8 @@ async def run_binwalk_extract(
 
         # Sort by size (largest first) and limit entries
         extracted_files.sort(key=lambda x: int(x["size"]), reverse=True)
-        truncated = len(extracted_files) > MAX_EXTRACTED_FILES
+        found_files = len(extracted_files)
+        truncated = found_files > MAX_EXTRACTED_FILES
         extracted_files = extracted_files[:MAX_EXTRACTED_FILES]
 
         # Parse binwalk output for additional info
@@ -426,17 +454,17 @@ async def run_binwalk_extract(
             {
                 "output_directory": str(extraction_dir),
                 "extracted_files": extracted_files,
-                "total_files": len(extracted_files)
-                + (100 if truncated else 0),  # Estimate if truncated
+                "total_files": found_files,
                 "total_size": total_size,
                 "total_size_human": _format_size(total_size),
                 "extraction_depth": max_depth_found,
+                "depth_limit_applied": supports_depth,
                 "signatures_found": signatures_found[:MAX_SIGNATURES],
                 "binwalk_output": output[:5000] if len(output) > 5000 else output,
                 "truncated": truncated,
             },
             bytes_read=bytes_read,
-            description=f"Extracted {len(extracted_files)} files ({_format_size(total_size)}) to {extraction_dir}",
+            description=f"Extracted {found_files} files ({_format_size(total_size)}) to {extraction_dir}",
         )
     except asyncio.CancelledError:
         if is_temp_dir and os.path.exists(extraction_dir):

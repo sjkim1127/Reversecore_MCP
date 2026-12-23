@@ -175,6 +175,16 @@ def _run_diec_cli_if_available(file_path: Path) -> dict[str, Any] | None:
     return None
 
 
+def _macho_section_permissions(section: Any) -> tuple[bool, bool]:
+    """Return (writable, executable) for a Mach-O section.
+
+    Mach-O sections carry no access bits of their own; the protection of the
+    segment that maps them applies.
+    """
+    protection = int(section.segment.init_protection)
+    return bool(protection & 0x2), bool(protection & 0x4)
+
+
 def _analyze_binary_with_lief(file_path: Path, data: bytes | None = None) -> dict[str, Any]:
     """Analyze a binary using LIEF with resilient fallback to pure Python header parsing."""
     result: dict[str, Any] = {
@@ -305,6 +315,8 @@ def _analyze_binary_with_lief(file_path: Path, data: bytes | None = None) -> dic
                             is_executable = bool(section.has_characteristic(char_enum.MEM_EXECUTE))
                     except Exception:
                         pass
+                elif is_macho and getattr(section, "has_segment", False) is True:
+                    is_writable, is_executable = _macho_section_permissions(section)
                 elif hasattr(section, "flags") and isinstance(section.flags, int):
                     is_writable = bool(section.flags & 0x1)
                     is_executable = bool(section.flags & 0x4)

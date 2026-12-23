@@ -48,6 +48,7 @@ _SUSPICIOUS_SECTIONS: dict[str, str] = {
     ".yoda": "Yoda Protector",
     ".neolite": "NeoLite",
     ".pack": "Generic Packer",
+    "mew": "MEW",
 }
 
 # Standard section catalogs across binary formats
