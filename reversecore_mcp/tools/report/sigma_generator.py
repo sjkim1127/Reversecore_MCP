@@ -4,6 +4,7 @@ import re
 import uuid
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
@@ -17,6 +18,28 @@ _LOGSOURCE_KEYS = {"category", "product", "service", "definition"}
 _LOGSOURCE_KEY_PATTERN = re.compile(r"[a-z][a-z0-9_]*\Z")
 _SELECTOR_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _FIELD_PATTERN = re.compile(r"[A-Za-z0-9_@.-]+(?:\|[A-Za-z_][A-Za-z0-9_]*)?\Z")
+
+# Field that records each kind of indicator, per log source category. Selections are only
+# generated for pairs listed here: a field the log source lacks can never match.
+_CATEGORY_FIELDS: dict[str, dict[str, str]] = {
+    "process_creation": {"hash": "Hashes|contains", "string": "CommandLine|contains"},
+    "network_connection": {"ip": "DestinationIp", "string": "DestinationHostname|contains"},
+    "dns_query": {"string": "QueryName|contains"},
+    "file_event": {"string": "TargetFilename|contains"},
+    "image_load": {"hash": "Hashes|contains", "string": "ImageLoaded|contains"},
+    "driver_load": {"hash": "Hashes|contains", "string": "ImageLoaded|contains"},
+    "ps_script": {"api": "ScriptBlockText|contains", "string": "ScriptBlockText|contains"},
+}
+# Log source used for indicators the requested category has no field for
+_HOME_CATEGORY = {"ip": "network_connection", "hash": "process_creation"}
+# Log sources whose events carry a host name, never a full URL
+_HOST_NAME_CATEGORIES = {"network_connection", "dns_query"}
+_SELECTION_NAMES = {
+    "ip": "selection_ips",
+    "hash": "selection_hashes",
+    "string": "selection_strings",
+    "api": "selection_apis",
+}
 
 
 def _quote_yaml_scalar(value: str) -> str:
@@ -90,6 +113,10 @@ def _validate_sigma_inputs(
     for selector, fields in detection.items():
         if not isinstance(selector, str) or not _SELECTOR_PATTERN.fullmatch(selector):
             raise ValueError("Detection selection names must be identifiers.")
+        if isinstance(fields, list):  # keyword selection, matched against the whole event
+            if not fields or any(not isinstance(value, str) for value in fields):
+                raise ValueError("Keyword selections must contain strings.")
+            continue
         if not isinstance(fields, dict) or not fields:
             raise ValueError("Each detection selection must contain fields.")
         for field, values in fields.items():
@@ -147,6 +174,9 @@ def _generate_sigma_yaml(
 
     for selector, fields in detection.items():
         yaml_lines.append(f"    {selector}:")
+        if isinstance(fields, list):
+            yaml_lines.extend(f"        - {_quote_yaml_scalar(item)}" for item in fields)
+            continue
         for field, values in fields.items():
             if isinstance(values, list):
                 yaml_lines.append(f"        {field}:")
@@ -159,6 +189,113 @@ def _generate_sigma_yaml(
     yaml_lines.append(f"level: {level}")
 
     return "\n".join(yaml_lines)
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _classify_iocs(iocs: list[str]) -> dict[str, list[str]]:
+    """Split IOCs into IP addresses, hex digests and other strings.
+
+    Raises:
+        ValueError: If an entry looks like an IP address but is not a valid one.
+    """
+    kinds: dict[str, list[str]] = {"ip": [], "hash": [], "string": []}
+    for ioc in iocs:
+        if _is_ip_address(ioc):
+            kinds["ip"].append(ioc)
+        elif _IPV4_CANDIDATE.fullmatch(ioc) or (
+            ioc.count(":") >= 2 and _IPV6_CANDIDATE.fullmatch(ioc)
+        ):
+            raise ValueError(
+                "IOC entries that look like IP addresses must use valid IPv4 or IPv6 syntax."
+            )
+        elif len(ioc) in _HASH_LENGTHS and re.fullmatch(r"[0-9a-fA-F]+", ioc):
+            kinds["hash"].append(ioc)
+        else:
+            kinds["string"].append(ioc)
+    return kinds
+
+
+def _reduce_urls_to_hosts(
+    indicators: dict[str, list[str]], category: str, warnings: list[str]
+) -> dict[str, list[str]]:
+    """Replace URLs with their host for log sources that only record host names."""
+    reduced = {**indicators, "ip": list(indicators["ip"]), "string": []}
+    for value in indicators["string"]:
+        try:
+            host = urlsplit(value).hostname if "://" in value else None
+        except ValueError:
+            host = None
+        if not host:
+            reduced["string"].append(value)
+            continue
+        reduced["ip" if _is_ip_address(host) else "string"].append(host)
+        warnings.append(
+            f"{category} events do not record URL paths; matching host '{host}' of '{value}'."
+        )
+    return reduced
+
+
+def _build_detections(
+    category: str, indicators: dict[str, list[str]]
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Assign indicators to log sources that can observe them.
+
+    Each kind of indicator gets its own selection, so that the condition can OR them.
+
+    Returns:
+        Detection selections keyed by log source category (requested category first),
+        and warnings about indicators that moved elsewhere or were left out.
+    """
+    warnings: list[str] = []
+    fields = _CATEGORY_FIELDS.get(category)
+
+    if fields is None:
+        warnings.append(
+            f"Log source category '{category}' has no known field mapping; indicators are "
+            "matched as keywords over the whole event."
+        )
+        keywords = {_SELECTION_NAMES[kind]: values for kind, values in indicators.items() if values}
+        return {category: keywords}, warnings
+
+    if category in _HOST_NAME_CATEGORIES:
+        indicators = _reduce_urls_to_hosts(indicators, category, warnings)
+
+    detections: dict[str, dict[str, Any]] = {category: {}}
+    for kind, values in indicators.items():
+        if not values:
+            continue
+        target = category if kind in fields else _HOME_CATEGORY.get(kind)
+        if target is None:
+            warnings.append(
+                f"{category} events do not record API calls, so these were left out: "
+                f"{', '.join(values)}. Use category='ps_script' to match them in PowerShell "
+                "script blocks."
+            )
+            continue
+        if target != category:
+            warnings.append(
+                f"{category} has no field for {kind} indicators; they are in a separate "
+                f"{target} rule in sigma_yaml."
+            )
+        field = _CATEGORY_FIELDS[target][kind]
+        detections.setdefault(target, {})[_SELECTION_NAMES[kind]] = {
+            field: list(dict.fromkeys(values))
+        }
+
+    if category == "process_creation" and indicators.get("string"):
+        warnings.append(
+            "Domain, URL and file name indicators are matched against CommandLine only; use "
+            "category='dns_query' or 'network_connection' to match them in network events."
+        )
+
+    return {name: detection for name, detection in detections.items() if detection}, warnings
 
 
 @log_execution(tool_name="generate_sigma_rule")
@@ -174,19 +311,28 @@ async def generate_sigma_rule(
     description: str = "Auto-generated Sigma rule based on binary analysis",
 ) -> ToolResult:
     """
-    Generate a Sigma rule (YAML) for SIEM integration based on extracted IOCs or API calls.
+    Generate Sigma rules (YAML) for SIEM integration from extracted IOCs or API calls.
+
+    Every indicator type gets its own selection, joined with 'or', in a log source that
+    records it: IP addresses go to network_connection and hashes to process_creation when
+    the requested category has no field for them. sigma_yaml then holds several YAML
+    documents separated by '---'.
 
     Args:
         title: Title of the Sigma rule
         iocs: List of IP addresses, URLs, or file hashes to detect
-        api_calls: List of API functions to detect (e.g., VirtualAlloc, CreateRemoteThread)
-        category: Logsource category (e.g., process_creation, network_connection)
+        api_calls: List of API functions to detect (e.g., VirtualAlloc, CreateRemoteThread).
+            Only category 'ps_script' (script block text) records API names; for other
+            known categories they are left out and reported in warnings.
+        category: Logsource category (process_creation, network_connection, dns_query,
+            file_event, image_load, driver_load, ps_script). Other categories get keyword
+            matching.
         product: Logsource product (e.g., windows, linux)
         level: Severity level (low, medium, high, critical)
         description: Description of the rule
 
     Returns:
-        ToolResult with the generated Sigma YAML string.
+        ToolResult with the generated Sigma YAML, the log sources used and any warnings.
     """
     try:
         iocs = _validate_string_list("iocs", iocs)
@@ -203,72 +349,24 @@ async def generate_sigma_rule(
     if level not in ["low", "medium", "high", "critical"]:
         return failure("VALIDATION_ERROR", "Level must be low, medium, high, or critical.")
 
-    logsource = {"category": category, "product": product}
-
-    detection: dict[str, Any] = {}
-    condition_parts = []
-
-    if iocs:
-        # Classify only valid IP addresses and supported hexadecimal digest sizes.
-        ips: list[str] = []
-        hashes: list[str] = []
-        others: list[str] = []
-        for ioc in iocs:
-            try:
-                ipaddress.ip_address(ioc)
-                ips.append(ioc)
-                continue
-            except ValueError:
-                if _IPV4_CANDIDATE.fullmatch(ioc) or (
-                    ioc.count(":") >= 2 and _IPV6_CANDIDATE.fullmatch(ioc)
-                ):
-                    return failure(
-                        "VALIDATION_ERROR",
-                        "IOC entries that look like IP addresses must use valid IPv4 or IPv6 syntax.",
-                    )
-
-            if len(ioc) in _HASH_LENGTHS and re.fullmatch(r"[0-9a-fA-F]+", ioc):
-                hashes.append(ioc)
-            else:
-                others.append(ioc)
-
-        selection_ioc = {}
-        if ips:
-            selection_ioc["DestinationIp"] = ips
-        if hashes:
-            selection_ioc["Hashes"] = hashes
-        if others:
-            # Assuming remaining IOCs might be domains/URLs or filenames
-            selection_ioc["CommandLine|contains"] = others
-
-        if selection_ioc:
-            detection["selection_iocs"] = selection_ioc
-            condition_parts.append("selection_iocs")
-
-    if api_calls:
-        # Map API calls to typical sysmon or API monitor logs
-        selection_api = {"CallTrace|contains": api_calls}
-        detection["selection_apis"] = selection_api
-        condition_parts.append("selection_apis")
-
-    if not detection:
-        return failure(
-            "PROCESSING_ERROR",
-            "Could not map provided inputs to Sigma detection logic.",
-        )
-
-    # Combine conditions using OR if both are present
-    condition = " or ".join(condition_parts)
-
     try:
-        yaml_output = _generate_sigma_yaml(
-            title=title,
-            description=description,
-            logsource=logsource,
-            detection=detection,
-            condition=condition,
-            level=level,
-        )
+        indicators = {**_classify_iocs(iocs), "api": api_calls}
+        detections, warnings = _build_detections(category, indicators)
+        if not detections:
+            return failure("VALIDATION_ERROR", " ".join(warnings))
+
+        rules: list[str] = []
+        for rule_category, detection in detections.items():
+            rules.append(
+                _generate_sigma_yaml(
+                    title=f"{title} ({rule_category})" if rules else title,
+                    description=description,
+                    logsource={"category": rule_category, "product": product},
+                    detection=detection,
+                    condition=" or ".join(detection),
+                    level=level,
+                )
+            )
     except ValueError as e:
         return failure("VALIDATION_ERROR", str(e))
     except Exception as e:
@@ -277,8 +375,10 @@ async def generate_sigma_rule(
     return success(
         {
             "rule_title": title,
-            "sigma_yaml": yaml_output,
+            "sigma_yaml": "\n---\n".join(rules),
             "format": "sigma",
             "category": category,
+            "rule_categories": list(detections),
+            "warnings": warnings,
         }
     )
