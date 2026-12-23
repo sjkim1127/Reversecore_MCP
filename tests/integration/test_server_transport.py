@@ -101,7 +101,9 @@ async def asgi_request(
         return {"type": "http.disconnect"}
 
     async def send(message: dict[str, Any]) -> None:
-        if message["type"] == "http.response.start":
+        # Only the first start counts, as on a real server: an SSE endpoint may send an
+        # empty response after the client has disconnected.
+        if message["type"] == "http.response.start" and not response_started.is_set():
             resp_data["status"] = message["status"]
             resp_data["headers"] = {
                 k.decode("latin1").lower(): v.decode("latin1")
