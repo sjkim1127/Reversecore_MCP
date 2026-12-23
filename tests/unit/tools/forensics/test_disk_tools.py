@@ -430,13 +430,14 @@ async def test_disk_hash_verify_mismatch(workspace_dir, patched_workspace_config
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_disk_hash_verify_no_expected(workspace_dir, patched_workspace_config):
-    """Happy path: compute hash without expected value."""
+    """Without an expected value the hash is computed and nothing is verified."""
     img = workspace_dir / "hash_noexpected.img"
     img.write_bytes(b"any content")
 
     result = await disk_hash_verify(str(img))
     assert result.status == "success"
-    assert result.data["verified"] is True
+    assert result.data["verified"] is None
+    assert result.data["status"] == "NOT_COMPARED"
     assert len(result.data["computed_hash"]) == 64  # SHA256
 
 

@@ -42,7 +42,8 @@ ARTIFACT_TYPES = {
 _EVENT_TIMESTAMP_FIELDS = ("timestamp", "mtime", "ctime", "atime", "crtime", "time")
 _YARA_IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 
-# extract_iocs drops lines from inputs over 100 KiB, so it is fed smaller chunks.
+# extract_iocs caps what it returns per category, so it is fed chunks rather than
+# everything at once.
 _IOC_CHUNK_CHARS = 100_000
 # Artifact types whose value may be a bare domain name.
 _DOMAIN_ARTIFACT_TYPES = frozenset({"url", "dns_query", "dga_domain"})

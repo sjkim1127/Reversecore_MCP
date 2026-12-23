@@ -205,15 +205,6 @@ def test_parse_crypto_log_is_bounded(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_drain_stream_keeps_only_limit():
-    reader = asyncio.StreamReader()
-    reader.feed_data(b"a" * 200_000)
-    reader.feed_eof()
-    out = await dynamic_extractor._drain_stream(reader, 1000)
-    assert len(out) == 1000
-
-
-@pytest.mark.asyncio
 async def test_extract_crypto_keys_reports_compile_failure_as_error(tmp_path, monkeypatch):
     from reversecore_mcp.core import security
 
@@ -245,7 +236,12 @@ async def test_extract_crypto_keys_kills_process_group_on_timeout(tmp_path, monk
     )
     marker = root / "child_alive"
     target = root / "prog"
-    target.write_text(f"#!/bin/sh\n(sleep 3; touch {marker}) &\nsleep 30\n")
+    # The first line is what a loaded hook library writes
+    target.write_text(
+        "#!/bin/sh\n"
+        'echo \'{"api":"__hook_loaded","pid":1}\' >> "$REVERSECORE_CRYPTO_LOG"\n'
+        f"(sleep 3; touch {marker}) &\nsleep 30\n"
+    )
     target.chmod(0o755)
     fake_lib = root / "hooks" / "fake.so"
     fake_lib.parent.mkdir()

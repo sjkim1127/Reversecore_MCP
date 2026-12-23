@@ -17,6 +17,19 @@ _ASAN_ERROR_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Headlines that are sentences, so their first word does not name the bug class
+_SENTENCE_HEADLINES: tuple[tuple[str, str], ...] = (
+    ("attempting double-free", "double-free"),
+    ("attempting free on address which was not malloc()-ed", "bad-free"),
+    ("attempting to call malloc_usable_size()", "bad-malloc_usable_size"),
+    ("attempting to call __sanitizer_get_allocated_size()", "bad-__sanitizer_get_allocated_size"),
+    ("detected memory leaks", "memory-leak"),
+    ("requested allocation size", "allocation-size-too-big"),
+    ("calloc parameters overflow", "calloc-overflow"),
+    ("allocator is out of memory", "out-of-memory"),
+)
+_HEADLINE_WORD = re.compile(r"[a-zA-Z0-9\-_]*")
+
 # Access type regex: READ of size 4 at 0x... thread T0 / WRITE of size 8 at 0x...
 _ACCESS_PATTERN = re.compile(
     r"(READ|WRITE)\s+of\s+size\s+(\d+)\s+at\s+([0-9a-fA-Fx]+)",
@@ -159,6 +172,23 @@ CWE_MAP: dict[str, dict[str, Any]] = {
         "base_severity": "MEDIUM",
     },
 }
+
+
+def sanitizer_bug_type(headline: str) -> str:
+    """Name the bug class of a sanitizer report.
+
+    Args:
+        headline: The text following ``AddressSanitizer:`` (or another sanitizer's name).
+
+    Returns:
+        The lower-case bug class, e.g. ``heap-buffer-overflow`` or ``double-free``.
+    """
+    text = headline.lower()
+    for sentence, bug_type in _SENTENCE_HEADLINES:
+        if text.startswith(sentence):
+            return bug_type
+    word = _HEADLINE_WORD.match(text)
+    return word.group(0) if word else ""
 
 
 def _split_frame(rest: str) -> tuple[str, str, int | None]:
@@ -408,7 +438,7 @@ def triage_asan_log(asan_output: str) -> dict[str, Any]:
             ),
         }
 
-    bug_type = error_match.group(1).lower()
+    bug_type = sanitizer_bug_type(error_match.string[error_match.start(1) :])
     fault_address = error_match.group(2)
     access_type = "UNKNOWN"
     access_size = 0

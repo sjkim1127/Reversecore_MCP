@@ -23,20 +23,12 @@ from reversecore_mcp.tools.cve_hunter.poc_minimizer import (
     MAX_C_POC_PAYLOAD_SIZE,
     generate_c_poc_harness,
     generate_python_poc_script,
+    is_c_linkable,
 )
 
 logger = get_logger(__name__)
 
 _SOURCE_TARGET_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
-_C_IDENTIFIER = re.compile(r"[A-Za-z_]\w*", re.ASCII)
-
-
-def _is_c_linkable(function_name: str) -> bool:
-    """Whether a C harness can declare and call this symbol as written."""
-    return bool(_C_IDENTIFIER.fullmatch(function_name)) and function_name not in (
-        "unknown",
-        "main",
-    )
 
 
 def generate_cve_advisory_markdown(
@@ -462,7 +454,7 @@ async def hunt_cve_pipeline_impl(
             bug_name=primary_triage["cwe_name"],
         )
         faulting_function = primary_triage.get("faulting_function", "unknown")
-        if not _is_c_linkable(faulting_function):
+        if not is_c_linkable(faulting_function):
             poc_note = (
                 f"The C harness was omitted because `{faulting_function}` is not a function "
                 "a C program can declare and call (unresolved or C++ symbol)."

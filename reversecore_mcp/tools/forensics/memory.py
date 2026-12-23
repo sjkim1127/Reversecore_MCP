@@ -232,10 +232,12 @@ def _run_vol3(
         global_args: Volatility3 CLI arguments placed before the plugin name.
 
     Returns:
-        Dictionary with plugin output or error information.
+        Dictionary with the plugin's "rows", or "raw_output" when a successful run did
+        not print a JSON list. "partial_output" marks rows from a run that failed.
 
     Raises:
         FileNotFoundError: If volatility3 (vol.py / vol3) is not installed.
+        RuntimeError: If the run produced no result.
         subprocess.TimeoutExpired: If the plugin exceeds the execution timeout.
     """
     namespace_error = _plugin_namespace_error(plugin)
@@ -260,45 +262,40 @@ def _run_vol3(
         timeout=300,
     )
 
-    if result.returncode != 0:
-        # vol returns non-zero on symbol table issues — still try to parse output
-        stderr = result.stderr.strip()
-        if result.stdout.strip():
-            # Partial output available
-            logger.warning("Volatility3 non-zero exit (%d): %s", result.returncode, stderr)
-        else:
-            raise RuntimeError(f"Volatility3 error (exit {result.returncode}): {stderr}")
-
     output = result.stdout.strip()
-    if not output:
-        return {"rows": [], "plugin": plugin}
-
+    stderr = result.stderr.strip()
     try:
-        parsed = json.loads(output)
-        return {
-            "rows": parsed if isinstance(parsed, list) else [parsed],
-            "plugin": plugin,
-        }
+        parsed = json.loads(output) if output else None
     except json.JSONDecodeError:
-        if result.returncode != 0:
-            # vol prints the reason (e.g. unsatisfied requirements) on stdout
-            raise RuntimeError(
-                f"Volatility3 error (exit {result.returncode}): "
-                f"{output[:2000]} {result.stderr.strip()[-500:]}"
-            ) from None
-        # Return raw output if JSON parsing fails
-        return {"raw_output": output, "plugin": plugin}
+        parsed = None
+
+    if result.returncode != 0:
+        # vol returns non-zero on symbol table issues; rows it did print are kept
+        if isinstance(parsed, list) and parsed:
+            logger.warning("Volatility3 non-zero exit (%d): %s", result.returncode, stderr)
+            return {"rows": parsed, "plugin": plugin, "partial_output": True}
+        # vol prints the reason (e.g. unsatisfied requirements) on stdout or stderr
+        reason = f"{output[:2000]} {stderr[-500:]}" if output else stderr
+        raise RuntimeError(f"Volatility3 error (exit {result.returncode}): {reason}")
+    if not output:
+        # The JSON renderer prints "[]" when a plugin finds nothing
+        raise RuntimeError(f"Volatility3 printed no output: {stderr[-500:]}")
+    if isinstance(parsed, list):
+        return {"rows": parsed, "plugin": plugin}
+    # Not the renderer's row list: hand it back unparsed
+    return {"raw_output": output, "plugin": plugin}
 
 
 def _vol3_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
     """Return the plugin rows, refusing output that could not be parsed.
 
     Raises:
-        RuntimeError: If Volatility3 did not print JSON.
+        RuntimeError: If there is no parsed row list, which is not the same as no rows.
     """
-    if "raw_output" in data:
-        raise RuntimeError(f"Could not parse Volatility3 output: {str(data['raw_output'])[:2000]}")
-    rows: list[dict[str, Any]] = data.get("rows", [])
+    rows = data.get("rows")
+    if "raw_output" in data or not isinstance(rows, list):
+        detail = str(data.get("raw_output") or "no 'rows' list")[:2000]
+        raise RuntimeError(f"Could not parse Volatility3 output: {detail}")
     return rows
 
 
@@ -740,7 +737,8 @@ async def memory_detect_injections(
     validated = validate_file_path(dump_path)
 
     try:
-        rows = _vol3_rows(await _run_vol3_async(str(validated), "windows.malfind"))
+        data = await _run_vol3_async(str(validated), "windows.malfind")
+        rows = _vol3_rows(data)
     except FileNotFoundError:
         return failure(
             "DEPENDENCY_MISSING",
@@ -763,6 +761,7 @@ async def memory_detect_injections(
         )
 
     high_risk = [r for r in rows if r.get("risk") == "HIGH"]
+    partial = bool(data.get("partial_output"))
 
     return success(
         {
@@ -771,7 +770,11 @@ async def memory_detect_injections(
             "injection_count": len(rows),
             "high_risk_count": len(high_risk),
             "severity": "CRITICAL" if high_risk else ("HIGH" if rows else "CLEAN"),
-        }
+            **({"partial_output": True} if partial else {}),
+        },
+        warnings=["Volatility3 exited with an error: the regions listed may be incomplete."]
+        if partial
+        else None,
     )
 
 

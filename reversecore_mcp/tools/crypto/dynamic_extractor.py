@@ -13,9 +13,9 @@ import os
 import platform
 import shlex
 import shutil
-import signal
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,9 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import get_workspace_config, validate_file_path
+from reversecore_mcp.tools.dynamic.api_hooker import HOOK_LOADED_EVENT, is_statically_linked
+from reversecore_mcp.tools.dynamic.process_supervision import TRACE_ID_ENV, supervise
+from reversecore_mcp.tools.dynamic.trace_analysis import CappedBuffer
 
 logger = get_logger(__name__)
 
@@ -36,6 +39,7 @@ CRYPTO_HOOK_TEMPLATE = r"""
 #include <stddef.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <unistd.h>
 
 /* Platform glue.
  * Linux (LD_PRELOAD): hooks carry the real symbol names; originals come from
@@ -67,6 +71,15 @@ static FILE* get_crypto_log(void) {
     const char* path = getenv("REVERSECORE_CRYPTO_LOG");
     if (!path) return NULL;
     return fopen(path, "a");
+}
+
+/* Announce that the library is really loaded into the process. Without this,
+ * "no calls intercepted" cannot be told apart from "never loaded". */
+__attribute__((constructor)) static void announce_loaded(void) {
+    FILE* f = get_crypto_log();
+    if (!f) return;
+    fprintf(f, "{\"api\":\"__hook_loaded\",\"pid\":%d}\n", (int)getpid());
+    fclose(f);
 }
 
 /* Emit at most max_len bytes of buf as a hex string; never reads past len. */
@@ -394,8 +407,18 @@ _MAX_LOG_EVENTS = 5000
 _MAX_CAPTURE_BYTES = 64 * 1024
 
 
+def _hook_was_loaded(log_path: Path) -> bool:
+    """Whether the library's constructor wrote its announcement to the log."""
+    try:
+        with log_path.open("rb") as handle:
+            head = handle.read(_MAX_CAPTURE_BYTES)
+    except OSError:
+        return False
+    return f'{{"api":"{HOOK_LOADED_EVENT}"'.encode() in head
+
+
 def parse_crypto_log(log_path: Path) -> list[dict[str, Any]]:
-    """Parse JSONL records emitted by the crypto hook library.
+    """Parse the intercepted-call records emitted by the crypto hook library.
 
     The log is written by an untrusted process, so at most ``_MAX_LOG_BYTES`` are
     read and at most ``_MAX_LOG_EVENTS`` records are returned.
@@ -413,38 +436,13 @@ def parse_crypto_log(log_path: Path) -> list[dict[str, Any]]:
                     record = json.loads(line_str)
                 except Exception:
                     continue
-                if isinstance(record, dict):
+                if isinstance(record, dict) and record.get("api") != HOOK_LOADED_EVENT:
                     events.append(record)
                     if len(events) >= _MAX_LOG_EVENTS:
                         break
     except Exception as exc:
         logger.debug(f"Failed to read crypto hook log: {exc}")
     return events
-
-
-async def _drain_stream(stream: asyncio.StreamReader | None, limit: int) -> bytes:
-    """Read a pipe to EOF but keep only the first ``limit`` bytes."""
-    if stream is None:
-        return b""
-    kept = bytearray()
-    while True:
-        chunk = await stream.read(65536)
-        if not chunk:
-            break
-        if len(kept) < limit:
-            kept.extend(chunk[: limit - len(kept)])
-    return bytes(kept)
-
-
-def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
-    """Kill the target and any children it spawned (it runs in its own session)."""
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
 
 
 def _summarize_crypto_events(events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -508,7 +506,8 @@ async def extract_crypto_keys_dynamic(
         compile_only: If True, build the crypto hook library without running a binary.
 
     Returns:
-        ToolResult containing extracted keys, IVs, observed algorithms, and raw events.
+        ToolResult containing extracted keys, IVs, observed algorithms, and raw events,
+        or HOOK_NOT_LOADED when the sample's calls could not be intercepted at all.
 
     Example:
         >>> result = await extract_crypto_keys_dynamic("/app/workspace/ransom_sim")
@@ -557,6 +556,7 @@ async def extract_crypto_keys_dynamic(
     tmp_dir.mkdir(parents=True, exist_ok=True)
     log_file = tmp_dir / f"crypto_hook_{os.getpid()}_{int(time.time() * 1000)}.log"
 
+    trace_id = uuid.uuid4().hex
     safe_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "HOME": str(workspace),
@@ -564,81 +564,80 @@ async def extract_crypto_keys_dynamic(
         "LANG": "C.UTF-8",
         preload_var: str(lib_path),
         "REVERSECORE_CRYPTO_LOG": str(log_file),
+        TRACE_ID_ENV: trace_id,
     }
 
-    cmd = [str(validated_path), *args_list]
-    timed_out = False
-    exit_code = -1
-    stdout_text = ""
-    stderr_text = ""
-
+    stdout_buf = CappedBuffer(_MAX_CAPTURE_BYTES)
+    stderr_buf = CappedBuffer(_MAX_CAPTURE_BYTES)
     t_start = time.perf_counter()
-    proc: asyncio.subprocess.Process | None = None
     try:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdin=asyncio.subprocess.PIPE if stdin_input is not None else None,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(workspace),
-                env=safe_env,
-                start_new_session=True,
-            )
-        except Exception as exc:
-            return failure(
-                "EXECUTION_ERROR",
-                f"Execution failed for '{validated_path.name}': {exc}",
-                hint="Verify the target is an executable binary for this platform.",
-            )
+        proc = await asyncio.create_subprocess_exec(
+            str(validated_path),
+            *args_list,
+            # Never the server's own stdin, which carries the MCP protocol
+            stdin=asyncio.subprocess.DEVNULL if stdin_input is None else asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(workspace),
+            env=safe_env,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        return failure(
+            "EXECUTION_ERROR",
+            f"Execution failed for '{validated_path.name}': {exc}",
+            hint="Verify the target is an executable binary for this platform.",
+        )
 
-        async def _feed_stdin() -> None:
-            if proc is None or proc.stdin is None:
-                return
-            try:
-                if stdin_input:
-                    proc.stdin.write(stdin_input.encode("utf-8", errors="replace"))
-                    await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-
-        async def _run() -> tuple[bytes, bytes]:
-            assert proc is not None
-            out_b, err_b, _ = await asyncio.gather(
-                _drain_stream(proc.stdout, _MAX_CAPTURE_BYTES),
-                _drain_stream(proc.stderr, _MAX_CAPTURE_BYTES),
-                _feed_stdin(),
-            )
-            await proc.wait()
-            return out_b, err_b
-
-        try:
-            out_b, err_b = await asyncio.wait_for(_run(), timeout=timeout)
-            stdout_text = out_b.decode("utf-8", errors="replace")[:2048]
-            stderr_text = err_b.decode("utf-8", errors="replace")[:2048]
-            exit_code = proc.returncode if proc.returncode is not None else -1
-        except asyncio.TimeoutError:
-            timed_out = True
-    finally:
-        # Also covers cancellation: never leave the target (or its children) running.
-        if proc is not None and proc.returncode is None:
-            _kill_process_group(proc)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except Exception:
-                pass
-
+    # Bounded even when a background child keeps the output pipes open; also covers
+    # cancellation, so the target and its children are never left running.
+    timed_out, survivors = await supervise(
+        proc,
+        stdin_input.encode("utf-8", errors="replace") if stdin_input else None,
+        stdout_buf,
+        stderr_buf,
+        timeout,
+        trace_id,
+    )
     duration_ms = round((time.perf_counter() - t_start) * 1000, 2)
+    exit_code = -1 if timed_out or proc.returncode is None else proc.returncode
+    stdout_text = bytes(stdout_buf.data).decode("utf-8", errors="replace")[:2048]
+    stderr_text = bytes(stderr_buf.data).decode("utf-8", errors="replace")[:2048]
+
     events = parse_crypto_log(log_file)
+    hook_loaded = _hook_was_loaded(log_file)
     try:
         log_file.unlink(missing_ok=True)
     except Exception:
         pass
+
+    static = is_statically_linked(validated_path)
+    if not events and (static or not hook_loaded):
+        reason = (
+            "the sample is statically linked, so a preload library cannot intercept its calls"
+            if static
+            else "the hook library was built but never loaded into the sample "
+            "(SIP-protected or hardened binary, incompatible architecture, or the "
+            "sample did not start)"
+        )
+        return failure(
+            "HOOK_NOT_LOADED",
+            f"No cryptographic calls could be observed: {reason}.",
+            hint="Use a static method such as scan_for_crypto_primitives for this sample.",
+            exit_code=exit_code,
+            timed_out=timed_out,
+            stderr_preview=stderr_text,
+            surviving_processes=survivors,
+        )
+
+    warnings: list[str] = []
+    if static:
+        warnings.append(
+            "The sample is statically linked: these calls were made by programs it started, "
+            "and its own calls could not be intercepted."
+        )
+    if survivors["detected"]:
+        warnings.append("The sample left background processes running; see surviving_processes.")
 
     summary = _summarize_crypto_events(events)
 
@@ -653,6 +652,7 @@ async def extract_crypto_keys_dynamic(
         "events": events[:100],
         "stdout_preview": stdout_text,
         "stderr_preview": stderr_text,
+        "surviving_processes": survivors,
     }
 
     if summary["unique_keys_count"] > 0:
@@ -664,7 +664,8 @@ async def extract_crypto_keys_dynamic(
     else:
         msg = (
             f"Executed '{validated_path.name}' in {duration_ms} ms (exit code: {exit_code}); "
-            f"no hooked cryptographic API calls were intercepted."
+            f"no hooked cryptographic API calls were intercepted. Statically linked "
+            f"crypto code and other APIs are not visible to these hooks."
         )
 
-    return success(data=payload, message=msg)
+    return success(data=payload, message=msg, warnings=warnings)

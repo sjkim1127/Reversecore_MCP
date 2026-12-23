@@ -274,10 +274,21 @@ async def test_f2_large_artifact_sets_are_fully_scanned():
 
 
 @pytest.mark.asyncio
-async def test_f2_oversized_artifact_reports_partial_analysis():
+async def test_f2_long_single_line_artifact_is_scanned_in_full():
     data, _ = await _correlate(("string", "A" * 200_000 + " 185.220.101.7"))
 
+    assert data["partial_analysis"] is False
+    assert data["extracted_iocs"]["ips"] == ["185.220.101.7"]
+
+
+@pytest.mark.asyncio
+async def test_f2_oversized_artifact_reports_partial_analysis(monkeypatch):
+    monkeypatch.setattr("reversecore_mcp.tools.malware.ioc_tools.MAX_IOC_SCAN_CHARS", 1000)
+
+    data, _ = await _correlate(("string", "A" * 2000 + " 185.220.101.7"))
+
     assert data["partial_analysis"] is True
+    assert data["risk_level"] == "UNKNOWN"
 
 
 # ── Memory: Volatility3 handling ──────────────────────────────────────────────

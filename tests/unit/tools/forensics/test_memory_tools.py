@@ -481,11 +481,17 @@ async def test_memory_vol3_errors(tmp_dump):
     # Non-zero exit code with stdout (partial output warning)
     mock_res = MagicMock()
     mock_res.returncode = 1
-    mock_res.stdout = "[]"
+    mock_res.stdout = '[{"PID": 4}]'
     mock_res.stderr = "symbol pack warning"
     with patch("subprocess.run", return_value=mock_res):
         res = _run_vol3(tmp_dump, "windows.pslist")
-        assert res == {"rows": [], "plugin": "windows.pslist"}
+        assert res == {"rows": [{"PID": 4}], "plugin": "windows.pslist", "partial_output": True}
+
+    # A failed run with no rows found nothing out: it is an error, not an empty result
+    mock_res.stdout = "[]"
+    with patch("subprocess.run", return_value=mock_res):
+        with pytest.raises(RuntimeError, match="Volatility3 error"):
+            _run_vol3(tmp_dump, "windows.pslist")
 
     # Non-zero exit code without stdout (RuntimeError)
     mock_res = MagicMock()
@@ -503,8 +509,8 @@ async def test_memory_vol3_errors(tmp_dump):
     mock_res.stdout = "   "
     mock_res.stderr = ""
     with patch("subprocess.run", return_value=mock_res):
-        res = _run_vol3(tmp_dump, "windows.pslist")
-        assert res == {"rows": [], "plugin": "windows.pslist"}
+        with pytest.raises(RuntimeError, match="no output"):
+            _run_vol3(tmp_dump, "windows.pslist")
 
     # JSONDecodeError (fallback to raw output)
     mock_res = MagicMock()

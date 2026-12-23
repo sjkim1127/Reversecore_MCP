@@ -569,7 +569,9 @@ async def disk_hash_verify(
         algorithm: Hash algorithm to use ('sha256', 'sha1', 'md5'). Default: 'sha256'.
 
     Returns:
-        ToolResult with computed hash and verification status.
+        ToolResult with the computed hash. status is MATCH or MISMATCH against
+        expected_hash; without one nothing is verified, so status is NOT_COMPARED
+        and verified is None.
 
     Example:
         >>> result = await disk_hash_verify(
@@ -596,7 +598,12 @@ async def disk_hash_verify(
 
     # Disk images can be many gigabytes: hash off the event loop.
     computed = await asyncio.to_thread(compute_digest)
-    verified = expected_hash is None or computed.lower() == expected_hash.lower()
+    expected = (expected_hash or "").strip().lower()
+    verified = computed == expected if expected else None
+    if verified is None:
+        status = "NOT_COMPARED"
+    else:
+        status = "MATCH" if verified else "MISMATCH"
 
     return success(
         {
@@ -606,6 +613,6 @@ async def disk_hash_verify(
             "expected_hash": expected_hash,
             "verified": verified,
             "file_size_bytes": validated.stat().st_size,
-            "status": "MATCH" if verified else "MISMATCH",
+            "status": status,
         }
     )
