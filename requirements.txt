@@ -3060,9 +3060,9 @@ pypcode==4.0.0 ; python_full_version >= '3.12' \
     --hash=sha256:dd7c79b6e0547e09b5e35d30a3548e8604f829a376dabf0b44c722e57a6acb1f \
     --hash=sha256:e473230895117f683629f8dd64c630d68d4246b5bfce19e3b49b22d6f44ba266
     # via angr
-pypdf==6.21.4 \
-    --hash=sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c \
-    --hash=sha256:c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163
+pypdf==7.4.2 \
+    --hash=sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7 \
+    --hash=sha256:f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59
     # via
     #   reversecore-mcp (pyproject.toml)
     #   xhtml2pdf

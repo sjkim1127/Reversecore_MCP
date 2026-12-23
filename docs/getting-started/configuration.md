@@ -92,7 +92,7 @@ LOG_FORMAT=json
 MCP_TRANSPORT=http
 MCP_HOST=127.0.0.1
 MCP_PORT=8080
-MCP_API_KEY=K8s_secret_generated_key_12345
+MCP_API_KEY=<output-of-openssl-rand-hex-32>
 REVERSECORE_RATE_LIMIT=150
 REDIS_URL=redis://redis-server:6379/1
 ```

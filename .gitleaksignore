@@ -1,2 +1,10 @@
 # Historical unit-test mock string in tests/unit/tools/test_modern_runtimes.py (subsequently replaced in HEAD)
 be2360f3ca0518e67cda01025c8b9fd5ab9a8bb9:tests/unit/tools/test_modern_runtimes.py:stripe-access-token:161
+# Verified placeholders in history (only the weekly full-history scan sees them):
+# the literal "valid_api_key_12345" used by the adversarial auth tests
+d347a3aa59eeb9da10dfe51f5bbd4766dd338576:tests/adversarial/test_m4_transport_resources_adversarial.py:generic-api-key:446
+d347a3aa59eeb9da10dfe51f5bbd4766dd338576:tests/adversarial/test_m4_transport_resources_adversarial.py:generic-api-key:476
+# the example MCP_API_KEY from the configuration guide and its built mkdocs copy
+d0f3c8f5e1ddc440c495f215c550059b144e7696:docs/getting-started/configuration.md:generic-api-key:92
+23eb4b5ccf782db63d9bf794414289161c8522b5:site/search/search_index.json:generic-api-key:1
+97b53c4576320ea013e3b9f178b5ad855091c23a:site/search/search_index.json:generic-api-key:1
