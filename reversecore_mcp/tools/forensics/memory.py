@@ -257,6 +257,7 @@ def _run_vol3(
 
     result = subprocess.run(  # nosec B603
         [resolved_exe] + cmd[1:],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=300,
@@ -383,6 +384,7 @@ async def memory_list_symbols(dump_path: str) -> ToolResult:
     def run_isfinfo() -> subprocess.CompletedProcess[str]:
         return subprocess.run(  # nosec B603
             [resolved_exe, "-q", "-r", "json", "isfinfo.IsfInfo"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=300,

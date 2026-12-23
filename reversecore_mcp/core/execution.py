@@ -141,6 +141,7 @@ async def _remove_sandbox_container(name: str) -> None:
             "rm",
             "-f",
             name,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -448,6 +449,7 @@ async def execute_subprocess_async(
         # Start the process with piped stdout/stderr
         process = await asyncio.create_subprocess_exec(
             *wrapped_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=kill_process_group and os.name == "posix",
@@ -739,6 +741,7 @@ async def _execute_subprocess_stream_async(
 
         process = await asyncio.create_subprocess_exec(
             *wrapped_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=os.name == "posix",

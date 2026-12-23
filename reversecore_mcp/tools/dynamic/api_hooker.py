@@ -225,7 +225,9 @@ def compile_api_hook(
         compile_cmd.extend(["-shared", "-fPIC", "-o", str(tmp_lib), str(c_path), "-ldl"])
 
     try:
-        proc = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(
+            compile_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10
+        )
         if proc.returncode != 0:
             return None, f"Compilation error: {proc.stderr.strip()}"
         os.replace(tmp_lib, lib_path)

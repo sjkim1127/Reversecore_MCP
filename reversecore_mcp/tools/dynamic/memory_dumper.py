@@ -281,6 +281,7 @@ async def dump_process_memory(
         proc = await asyncio.create_subprocess_exec(
             str(exec_path),
             *args_list,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=str(workspace),
@@ -353,6 +354,8 @@ async def dump_process_memory(
     finally:
         # Cleanly terminate and collect process
         if proc:
+            if proc.stdin:
+                proc.stdin.close()
             _kill_process_group(pid)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)

@@ -115,6 +115,7 @@ def _is_bwrap_supported() -> bool:
                 "--unshare-pid",
                 "true",
             ],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=2,
@@ -137,6 +138,7 @@ def _is_strace_supported() -> bool:
     try:
         res = subprocess.run(
             ["strace", "-e", "trace=none", "true"],
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=2,
@@ -159,6 +161,7 @@ def _strace_accepts(strace: str, *expressions: str) -> bool:
         try:
             res = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=5,
@@ -466,7 +469,9 @@ async def trace_execution(
         original_mode = _ensure_executable(validated_path)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            stdin=asyncio.subprocess.PIPE if stdin_input is not None else None,
+            stdin=(
+                asyncio.subprocess.PIPE if stdin_input is not None else asyncio.subprocess.DEVNULL
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=str(workspace),

@@ -236,6 +236,7 @@ class FissionEngineAdapter(EngineBenchmarkAdapter):
         proc = await asyncio.create_subprocess_exec(
             str(self.fission_bin_path),
             *args,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

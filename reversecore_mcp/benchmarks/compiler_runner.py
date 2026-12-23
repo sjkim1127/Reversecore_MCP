@@ -184,6 +184,7 @@ class LiveTargetCompilerRunner:
             try:
                 library_flags = subprocess.run(
                     ["pkg-config", "--cflags", "--libs", package],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=5.0,
@@ -197,6 +198,7 @@ class LiveTargetCompilerRunner:
         try:
             res = subprocess.run(  # nosec B603
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=15.0,
@@ -261,6 +263,7 @@ class LiveTargetCompilerRunner:
         try:
             proc = subprocess.run(  # nosec B603
                 [str(bin_path), str(tmp_poc_path)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 env=asan_env,

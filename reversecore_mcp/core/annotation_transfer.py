@@ -197,6 +197,7 @@ class CrossBinaryTransferEngine:
             cmd = ["r2", "-qc", "ij", str(path)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -225,6 +226,7 @@ class CrossBinaryTransferEngine:
             cmd = ["r2", "-qc", "aaa; aflj", str(path)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -288,6 +290,7 @@ class CrossBinaryTransferEngine:
             cmd = ["r2", "-qc", f"s {offset}; p8 {read_len}", str(path)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -320,6 +323,7 @@ class CrossBinaryTransferEngine:
             cmd = ["radiff2", "-A", "-C", str(path_a), str(path_b)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
