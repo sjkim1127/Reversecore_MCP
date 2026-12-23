@@ -204,10 +204,9 @@ def _get_adaptive_analysis_level_cached(
         return "aa"
     elif file_size_mb < LARGE_FILE_MB:
         # Large files: minimal analysis
-        logger.debug(
-            f"File {file_size_mb:.1f}MB > {MEDIUM_FILE_MB}MB, using 'aab' (minimal analysis)"
-        )
-        return "aab"
+        # "aa" is the lightest analysis that radare2 5.x and 6.x both accept
+        logger.debug(f"File {file_size_mb:.1f}MB > {MEDIUM_FILE_MB}MB, using 'aa'")
+        return "aa"
     else:
         # Very large files: no analysis to prevent timeout
         logger.warning(f"File {file_size_mb:.1f}MB > {LARGE_FILE_MB}MB, skipping analysis")

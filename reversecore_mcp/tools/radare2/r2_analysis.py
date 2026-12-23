@@ -82,6 +82,16 @@ async def _apply_validated_r2_pre_hooks(file_path: str, command: str) -> tuple[s
     return str(validate_file_path(hooked_path)), validate_r2_command(hooked_command)
 
 
+# Where execution starts: a call chain that reaches one of these is complete
+_ENTRY_POINT_NAME = re.compile(
+    r"(?:(?:sym|dbg)\.)*(?:_?main|main\.main|wmain|w?WinMain|DllMain|_?_start|entry\d+|entry\.\w+)"
+)
+
+
+def _is_entry_point(name: str) -> bool:
+    return _ENTRY_POINT_NAME.fullmatch(name) is not None
+
+
 @log_execution(tool_name="run_radare2")
 @track_metrics("run_radare2")
 @handle_tool_errors
@@ -692,7 +702,7 @@ async def trace_execution_path(
                 key=lambda caller: (
                     # Priority 1: main/entry functions (complete paths)
                     -2
-                    if any(k in caller[0].get("fcn_name", "").lower() for k in ["main", "entry"])
+                    if _is_entry_point(caller[0].get("fcn_name", ""))
                     # Priority 2: Dangerous sink APIs
                     else (
                         -1
@@ -712,7 +722,7 @@ async def trace_execution_path(
             new_node = {"addr": caller_addr, "name": caller_name, "type": ref_type.lower()}
 
             # If we reached main or entry, this is a complete path
-            if "main" in caller_name or "entry" in caller_name:
+            if _is_entry_point(caller_name):
                 paths.append(current_path + [new_node])
             else:
                 await recursive_backtrace(caller_addr, current_path + [new_node], depth + 1)

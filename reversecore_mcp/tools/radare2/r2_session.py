@@ -257,6 +257,9 @@ def _arch_override_cmds(arch: str | None, bits: int | None) -> list[str]:
         )
     if bits is not None and f"e asm.bits={bits}" not in commands:
         raise ValidationError(f"Architecture {arch} does not support {bits}-bit mode")
+    if bits is None and arch.lower() == "x86":
+        # radare2 calls x86-64 "x86" too, so keep the bit width detected from the file
+        commands = [command for command in commands if not command.startswith("e asm.bits=")]
     return commands
 
 

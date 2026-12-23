@@ -193,6 +193,7 @@ async def supervise(
     pipe_inodes = _output_pipe_inodes(proc)
     drain = asyncio.ensure_future(collect_output(proc, stdin_payload, stdout_buf, stderr_buf))
     timed_out = False
+    orphaned = False
     survivors: dict[str, Any] | None = None
     held_open = False
     try:
@@ -200,6 +201,7 @@ async def supervise(
         if not done:
             # The sample may have exited while a child still holds its output pipes
             timed_out = proc.returncode is None
+            orphaned = not timed_out
             kill_process_tree(proc)
         await wait_for_exit(proc, _EXIT_GRACE_SECONDS)
         survivors = _kill_survivors(proc.pid, trace_id, pipe_inodes)
@@ -218,5 +220,6 @@ async def supervise(
         close_pipes(proc)
 
     survivors["output_pipes_held_open"] = held_open
-    survivors["detected"] = survivors["detected"] or held_open
+    # The group kill may leave the scan nothing to find, though children were running
+    survivors["detected"] = survivors["detected"] or held_open or orphaned
     return timed_out, survivors

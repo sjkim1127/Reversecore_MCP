@@ -83,6 +83,10 @@ MAX_COMMENT_BYTES = 2048
 _ANALYSIS_DEPENDENT_COMMANDS = frozenset({"afl", "aflj", "axt"})
 # "<return type> <name>(<arguments>)"; group 1 is the name.
 _PROTOTYPE_PATTERN = re.compile(r"[^()]*?([A-Za-z_][A-Za-z0-9_.]*)\s*\(.*\)")
+# radare2 takes an asterisk written against the function name as part of the name
+_POINTER_BEFORE_NAME = re.compile(r"(\*+)\s*(?=[A-Za-z_][A-Za-z0-9_.]*\s*\()")
+# Names in a math expression; digits and letters inside a number are not names
+_EXPRESSION_NAME = re.compile(r"(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_.]*")
 
 
 def _reports_errors(
@@ -658,7 +662,9 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            # Use validated expression
+            # radare2 evaluates a name it does not know as 0, so resolve every name first
+            for name in _EXPRESSION_NAME.findall(expression):
+                await self._resolve_address(session, name)
             result = (await self._run_session_cmd(session, f"?v {expression}")).strip()
             return {
                 "status": "success",
@@ -865,6 +871,7 @@ class Radare2ToolsPlugin(Plugin):
 
             # Sanitize prototype (remove dangerous chars)
             safe_prototype = _sanitize_for_r2_cmd(prototype).strip()
+            safe_prototype = _POINTER_BEFORE_NAME.sub(r"\1 ", safe_prototype)
             if not safe_prototype:
                 return {"status": "error", "message": "Invalid prototype"}
 
@@ -882,12 +889,11 @@ class Radare2ToolsPlugin(Plugin):
 
             await self._ensure_analyzed(session)
             start = await self._function_start(session, address)
-            before = (await self._run_session_cmd(session, f"afs @ {start}")).strip()
             await self._run_session_cmd(session, f"afs {safe_prototype} @ {start}")
             after = (await self._run_session_cmd(session, f"afs @ {start}")).strip()
 
             name = re.escape(declaration.group(1))
-            if after == before and not re.search(rf"(?<![\w.]){name}\s*\(", after):
+            if not re.search(rf"(?<![\w.*]){name}\s*\(", after):
                 return {"status": "error", "message": "radare2 did not apply the prototype"}
             return {"status": "success", "message": "Function prototype set"}
 

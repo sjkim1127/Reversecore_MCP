@@ -105,7 +105,12 @@ def _cache_entry(data: dict[str, Any]) -> ToolResult:
     return success(data, meta={_CACHE_SCHEMA_KEY: _CACHE_SCHEMA})
 
 
-@circuit_breaker(tool_name="r2ghidra", failure_threshold=3, recovery_timeout=45)
+@circuit_breaker(
+    tool_name="r2ghidra",
+    failure_threshold=3,
+    recovery_timeout=45,
+    per_argument="validated_path",
+)
 async def _r2_run(
     validated_path,
     cmds: list[str],
