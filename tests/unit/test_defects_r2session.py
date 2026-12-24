@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import struct
 import sys
@@ -405,7 +406,8 @@ async def test_prototype_is_applied_to_an_existing_function(r2):
     shown = await tools["Radare2_get_function_prototype"](path, hex(HELPER))
 
     assert result["status"] == "success", result
-    assert "int f (int a)" in shown["prototype"]
+    # radare2 5.x prints the type under its own name for it
+    assert re.search(r"\b(int|int32_t) f \((int|int32_t) a\)", shown["prototype"]), shown
 
 
 # =============================================================================

@@ -240,6 +240,7 @@ class TestExecuteSubprocessAsyncSandbox:
 
             mock_exec.assert_called_once_with(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=False,

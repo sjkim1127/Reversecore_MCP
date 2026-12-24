@@ -16,6 +16,7 @@ from reversecore_mcp.tools.report import report_tools as report_tools_module
 from reversecore_mcp.tools.report.converter import convert_report, markdown_to_html
 from reversecore_mcp.tools.report.report_tools import ReportTools, default_template_dir
 from scripts import check_release_metadata, run_cve_benchmark
+from tests.unit.test_followup_r2 import _build_tiny_elf
 
 try:
     import tomllib
@@ -24,7 +25,14 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = ROOT / "reversecore_mcp"
-PE_FIXTURE = ROOT / "tests/fixtures/workspace/binaries/pe/mingw_x86.exe"
+
+
+@pytest.fixture
+def elf_binary(tmp_path: Path) -> Path:
+    """Built here: the sample binaries under tests/fixtures are not all tracked by git."""
+    path = tmp_path / "tiny.elf"
+    path.write_bytes(_build_tiny_elf())
+    return path
 
 
 def _pyproject() -> dict:
@@ -381,8 +389,8 @@ async def test_radare2_run_reports_skipped_analysis(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(shutil.which("radare2") is None, reason="radare2 is not installed")
-async def test_radare2_adapter_analyses_before_listing_functions():
-    result = await Radare2EngineAdapter().analyze(PE_FIXTURE)
+async def test_radare2_adapter_analyses_before_listing_functions(elf_binary):
+    result = await Radare2EngineAdapter().analyze(elf_binary)
 
     assert result.error_message is None
     assert result.functions_count > 0
@@ -390,11 +398,11 @@ async def test_radare2_adapter_analyses_before_listing_functions():
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(shutil.which("radare2") is None, reason="radare2 is not installed")
-async def test_radare2_adapter_does_not_decompile_an_unknown_symbol():
+async def test_radare2_adapter_does_not_decompile_an_unknown_symbol(elf_binary):
     adapter = Radare2EngineAdapter()
 
-    assert await adapter.decompile_function(PE_FIXTURE, "no_such_symbol") is None
-    assert await adapter.decompile_function(PE_FIXTURE, "main;?e injected") is None
+    assert await adapter.decompile_function(elf_binary, "no_such_symbol") is None
+    assert await adapter.decompile_function(elf_binary, "entry0;?e injected") is None
 
 
 # ============================================================================
