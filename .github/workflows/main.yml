@@ -107,7 +107,10 @@ jobs:
         run: bandit -r reversecore_mcp/ -c pyproject.toml -ll
 
       - name: Run pip-audit (dependency vulnerabilities)
-        run: pip-audit
+        # CVE-2026-137940: crash in Pillow's ImageMath integer division. Nothing here
+        # imports ImageMath and Pillow has no fixed release yet. Remove this exception
+        # as soon as one is published.
+        run: pip-audit --ignore-vuln CVE-2026-137940
 
 
       - name: Create test workspace for security tests
