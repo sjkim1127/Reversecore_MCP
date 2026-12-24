@@ -145,6 +145,7 @@ class CapabilityDetector:
             try:
                 res = subprocess.run(  # nosec B603
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=3.0,
@@ -159,6 +160,7 @@ class CapabilityDetector:
         try:
             res = subprocess.run(  # nosec B603
                 [str(clang_bin), "--version"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=3.0,

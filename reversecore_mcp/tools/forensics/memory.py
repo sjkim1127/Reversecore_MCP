@@ -27,6 +27,12 @@ logger = get_logger(__name__)
 _MAX_MEMORY_DUMP_BYTES = 512 * 1024 * 1024
 _MAX_STRING_LINE_BYTES = 65_536
 _MAX_RETURNED_STRINGS = 10_000
+_MAX_RETURNED_OUTPUT_FILES = 100
+_MAX_RETURNED_SYMBOL_TABLES = 50
+# Printable ASCII stored as UTF-16LE, the usual form of Windows "wide" strings.
+# (spelled with a leading pair so that re can skip ahead to candidate bytes)
+_UTF16LE_PATTERN = re.compile(rb"[\x20-\x7E]\x00(?:[\x20-\x7E]\x00)*")
+_HEX_BYTE_PATTERN = re.compile(r"[0-9a-fA-F]{2}\Z")
 
 
 class _StringSummary:
@@ -116,7 +122,46 @@ def _iter_ascii_strings(
         )
 
 
-# Supported Volatility3 plugins
+def _iter_utf16le_strings(
+    path: Path,
+    min_length: int,
+    *,
+    chunk_size: int = 65_536,
+) -> Iterator[tuple[str, bool]]:
+    """Yield bounded UTF-16LE strings, at any byte offset, without reading it all."""
+    cap = 2 * _MAX_STRING_LINE_BYTES
+    carry = b""  # retained start of a run that reaches the end of the buffer
+    carry_chars = 0
+    pending = b""  # printable byte whose NUL partner is in the next chunk
+
+    def is_printable(value: bytes) -> bool:
+        return len(value) == 1 and 0x20 <= value[0] <= 0x7E
+
+    def decode(run: bytes, length: int) -> tuple[str, bool]:
+        return run[:cap].decode("utf-16-le"), length > _MAX_STRING_LINE_BYTES
+
+    with path.open("rb") as source:
+        while chunk := source.read(chunk_size):
+            data = carry + pending + chunk
+            next_carry, next_carry_chars, next_pending = b"", 0, b""
+            for match in _UTF16LE_PATTERN.finditer(data):
+                length = (match.end() - match.start()) // 2
+                if carry and match.start() == 0:
+                    length = carry_chars + (match.end() - len(carry)) // 2
+                tail = data[match.end() : match.end() + 2]
+                if not tail or is_printable(tail):  # the run may continue
+                    next_carry, next_carry_chars, next_pending = match.group()[:cap], length, tail
+                elif length >= min_length:
+                    yield decode(match.group(), length)
+            if not next_carry and is_printable(data[-1:]):
+                next_pending = data[-1:]
+            carry, carry_chars, pending = next_carry, next_carry_chars, next_pending
+
+    if carry_chars >= min_length:
+        yield decode(carry, carry_chars)
+
+
+# Supported Volatility3 plugins (none of them writes files unless given --dump)
 _SUPPORTED_PLUGINS: dict[str, str] = {
     "windows.pslist": "List all running Windows processes",
     "windows.pstree": "Display the Windows process tree",
@@ -187,10 +232,12 @@ def _run_vol3(
         global_args: Volatility3 CLI arguments placed before the plugin name.
 
     Returns:
-        Dictionary with plugin output or error information.
+        Dictionary with the plugin's "rows", or "raw_output" when a successful run did
+        not print a JSON list. "partial_output" marks rows from a run that failed.
 
     Raises:
         FileNotFoundError: If volatility3 (vol.py / vol3) is not installed.
+        RuntimeError: If the run produced no result.
         subprocess.TimeoutExpired: If the plugin exceeds the execution timeout.
     """
     namespace_error = _plugin_namespace_error(plugin)
@@ -210,33 +257,82 @@ def _run_vol3(
 
     result = subprocess.run(  # nosec B603
         [resolved_exe] + cmd[1:],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=300,
     )
 
-    if result.returncode != 0:
-        # vol returns non-zero on symbol table issues — still try to parse output
-        stderr = result.stderr.strip()
-        if result.stdout.strip():
-            # Partial output available
-            logger.warning("Volatility3 non-zero exit (%d): %s", result.returncode, stderr)
-        else:
-            raise RuntimeError(f"Volatility3 error (exit {result.returncode}): {stderr}")
-
     output = result.stdout.strip()
-    if not output:
-        return {"rows": [], "plugin": plugin}
-
+    stderr = result.stderr.strip()
     try:
-        parsed = json.loads(output)
-        return {
-            "rows": parsed if isinstance(parsed, list) else [parsed],
-            "plugin": plugin,
-        }
+        parsed = json.loads(output) if output else None
     except json.JSONDecodeError:
-        # Return raw output if JSON parsing fails
-        return {"raw_output": output, "plugin": plugin}
+        parsed = None
+
+    if result.returncode != 0:
+        # vol returns non-zero on symbol table issues; rows it did print are kept
+        if isinstance(parsed, list) and parsed:
+            logger.warning("Volatility3 non-zero exit (%d): %s", result.returncode, stderr)
+            return {"rows": parsed, "plugin": plugin, "partial_output": True}
+        # vol prints the reason (e.g. unsatisfied requirements) on stdout or stderr
+        reason = f"{output[:2000]} {stderr[-500:]}" if output else stderr
+        raise RuntimeError(f"Volatility3 error (exit {result.returncode}): {reason}")
+    if not output:
+        # The JSON renderer prints "[]" when a plugin finds nothing
+        raise RuntimeError(f"Volatility3 printed no output: {stderr[-500:]}")
+    if isinstance(parsed, list):
+        return {"rows": parsed, "plugin": plugin}
+    # Not the renderer's row list: hand it back unparsed
+    return {"raw_output": output, "plugin": plugin}
+
+
+def _vol3_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the plugin rows, refusing output that could not be parsed.
+
+    Raises:
+        RuntimeError: If there is no parsed row list, which is not the same as no rows.
+    """
+    rows = data.get("rows")
+    if "raw_output" in data or not isinstance(rows, list):
+        detail = str(data.get("raw_output") or "no 'rows' list")[:2000]
+        raise RuntimeError(f"Could not parse Volatility3 output: {detail}")
+    return rows
+
+
+def _create_run_output_dir(parent: Path, workspace: Path) -> Path | None:
+    """Create a fresh directory for one plugin run.
+
+    A new directory keeps old files from being reported as results and stops
+    Volatility3 following a pre-existing output-file symlink.
+
+    Returns:
+        The directory, or None if it would resolve outside the workspace.
+    """
+    parent.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="volatility-", dir=str(parent))).resolve()
+    if not run_dir.is_relative_to(workspace):
+        run_dir.rmdir()
+        return None
+    return run_dir
+
+
+def _output_file_details(directory: Path | None, workspace: Path) -> dict[str, Any]:
+    """Describe the files a plugin wrote to its output directory, if any."""
+    if directory is None:
+        return {}
+    files = [
+        str(path)
+        for path in sorted(directory.rglob("*"))
+        if path.is_file() and path.resolve().is_relative_to(workspace)
+    ]
+    if not files:
+        return {}
+    return {
+        "output_dir": str(directory),
+        "output_files": files[:_MAX_RETURNED_OUTPUT_FILES],
+        "output_file_count": len(files),
+    }
 
 
 async def _run_vol3_async(
@@ -258,17 +354,17 @@ async def _run_vol3_async(
 @track_metrics("memory_list_symbols")
 @handle_tool_errors
 async def memory_list_symbols(dump_path: str) -> ToolResult:
-    """List available Volatility3 symbol tables for a memory dump.
+    """List the Volatility3 symbol tables available to the server.
 
     Volatility3 requires OS-specific symbol tables (ISF files) to run most plugins.
-    Use this tool to inspect which symbol tables are currently available, then load
-    the appropriate one using ``memory_load_symbols`` before running analysis plugins.
+    This runs the ``isfinfo.IsfInfo`` plugin, which reports the symbol tables
+    Volatility3 has indexed. The list is not filtered by the dump's kernel.
 
     Args:
         dump_path: Path to the memory dump file (e.g., .raw, .vmem, .mem).
 
     Returns:
-        ToolResult with a list of available symbol table paths and instructions.
+        ToolResult with symbol table URIs, their details and usage instructions.
 
     Example:
         >>> result = await memory_list_symbols("/app/workspace/win10.raw")
@@ -276,44 +372,64 @@ async def memory_list_symbols(dump_path: str) -> ToolResult:
     """
     validated = validate_file_path(dump_path)
 
-    try:
-        resolved_exe = shutil.which("vol")
-        if not resolved_exe:
-            raise FileNotFoundError()
+    missing = failure(
+        "DEPENDENCY_MISSING",
+        "Volatility3 (vol) is not installed or not in PATH",
+        hint="Install with: pip install volatility3",
+    )
+    resolved_exe = shutil.which("vol")
+    if not resolved_exe:
+        return missing
 
-        def run_info():
-            return subprocess.run(  # nosec B603
-                [resolved_exe, "--info"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-
-        result = await asyncio.to_thread(run_info)
-        output = result.stdout + result.stderr
-    except FileNotFoundError:
-        return failure(
-            "DEPENDENCY_MISSING",
-            "Volatility3 (vol) is not installed or not in PATH",
-            hint="Install with: pip install volatility3",
+    def run_isfinfo() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # nosec B603
+            [resolved_exe, "-q", "-r", "json", "isfinfo.IsfInfo"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
 
-    # Parse ISF/symbol table lines
-    symbol_lines = [
-        line.strip()
-        for line in output.splitlines()
-        if "symbols" in line.lower() or "isf" in line.lower()
+    try:
+        result = await asyncio.to_thread(run_isfinfo)
+    except FileNotFoundError:
+        return missing
+    except subprocess.TimeoutExpired:
+        return failure("TIMEOUT", "Volatility3 symbol listing timed out after 300 seconds")
+
+    output = result.stdout.strip()
+    try:
+        rows = json.loads(output)
+    except json.JSONDecodeError:
+        rows = None
+    if result.returncode != 0 or not isinstance(rows, list):
+        return failure(
+            "VOLATILITY_ERROR",
+            f"Volatility3 could not list symbol tables (exit {result.returncode}): "
+            f"{(result.stderr.strip() or output)[-1000:]}",
+        )
+
+    tables = [
+        {key: value for key, value in row.items() if key != "__children"}
+        for row in rows
+        if isinstance(row, dict) and row.get("URI")
     ]
+    hint = (
+        "To use a specific ISF file, pass it to memory_analyze as 'symbol_path'."
+        if tables
+        else "No indexed kernel symbol tables were found. Plugins need one that matches "
+        "the dump's kernel; pass an ISF file to memory_analyze as 'symbol_path'."
+    )
 
     return success(
         {
             "dump_path": str(validated),
-            "symbol_tables": symbol_lines[:50],
+            "symbol_tables": [str(t["URI"]) for t in tables[:_MAX_RETURNED_SYMBOL_TABLES]],
+            "symbol_table_details": tables[:_MAX_RETURNED_SYMBOL_TABLES],
+            "symbol_table_count": len(tables),
+            "truncated": len(tables) > _MAX_RETURNED_SYMBOL_TABLES,
             "vol_info": output[:2000],
-            "hint": (
-                "Use memory_analyze with 'symbol_path' parameter to specify an ISF file. "
-                "Default symbol packs are at ~/.local/lib/python*/dist-packages/volatility3/symbols/"
-            ),
+            "hint": hint,
         }
     )
 
@@ -378,6 +494,8 @@ async def memory_analyze(
 
     Supports Windows, Linux, and macOS memory dumps. Heavy plugin operations
     (malfind, psscan, netscan) are queued via ARQ for non-blocking execution.
+    Files written by a plugin (e.g. windows.dumpfiles) are kept in a new directory
+    under ``forensics_dumps`` in the workspace.
 
     Args:
         dump_path: Path to the memory dump file (.raw, .vmem, .mem, .dmp).
@@ -391,7 +509,8 @@ async def memory_analyze(
         _bypass_queue: Internal — set True to skip ARQ queueing.
 
     Returns:
-        ToolResult with plugin output rows or queued job ID.
+        ToolResult with plugin output rows or queued job ID. If the plugin wrote
+        files, output_dir, output_files and output_file_count describe them.
 
     Raises:
         ValidationError: If dump_path is not accessible.
@@ -446,6 +565,32 @@ async def memory_analyze(
         global_args.extend(["--symbol-dirs", str(validated_sym.parent)])
     args = list(plugin_args)
 
+    # Some plugins write files without being asked to, and Volatility3 defaults
+    # to the server's working directory: always point it inside the workspace.
+    workspace = get_workspace_config().workspace.resolve()
+    parent = (workspace / "forensics_dumps").resolve()
+    run_output_dir: Path | None = None
+    outside_workspace = failure(
+        "PATH_TRAVERSAL_DETECTED",
+        "Volatility3 output directory resolved outside the workspace",
+    )
+    if not parent.is_relative_to(workspace):
+        return outside_workspace
+    try:
+        run_output_dir = _create_run_output_dir(parent, workspace)
+        if run_output_dir is None:
+            return outside_workspace
+    except OSError as exc:
+        # A read-only workspace still works for plugins that never write files.
+        if plugin not in _SUPPORTED_PLUGINS:
+            return failure(
+                "OUTPUT_DIR_UNAVAILABLE",
+                f"Cannot create an output directory for plugin '{plugin}': {exc}",
+                hint="Make the workspace writable.",
+            )
+    if run_output_dir:
+        global_args.extend(["-o", str(run_output_dir)])
+
     try:
         data = await _run_vol3_async(
             str(validated), plugin, args or None, global_args=global_args or None
@@ -455,6 +600,7 @@ async def memory_analyze(
                 "dump_path": str(validated),
                 "plugin": plugin,
                 **data,
+                **_output_file_details(run_output_dir, workspace),
             }
         )
     except FileNotFoundError:
@@ -468,9 +614,14 @@ async def memory_analyze(
             "TIMEOUT",
             f"Volatility3 plugin '{plugin}' timed out after 300 seconds",
             hint="Try a lighter plugin or split analysis into smaller regions.",
+            **_output_file_details(run_output_dir, workspace),
         )
     except RuntimeError as exc:
-        return failure("VOLATILITY_ERROR", str(exc))
+        return failure(
+            "VOLATILITY_ERROR", str(exc), **_output_file_details(run_output_dir, workspace)
+        )
+    finally:
+        _remove_empty_output_dir(run_output_dir)
 
 
 @log_execution(tool_name="memory_list_processes")
@@ -489,6 +640,9 @@ async def memory_list_processes(
 
     Returns:
         ToolResult with process list and optional hidden process scan results.
+        Processes that psscan finds only as exited remnants are listed in
+        exited_processes, not hidden_processes. If psscan fails, hidden_count is
+        None and psscan_error gives the reason.
 
     Example:
         >>> result = await memory_list_processes("/app/workspace/windows_memdump.raw")
@@ -498,7 +652,8 @@ async def memory_list_processes(
     validated = validate_file_path(dump_path)
 
     try:
-        pslist_data = await _run_vol3_async(str(validated), "windows.pslist")
+        listing = await _run_vol3_async(str(validated), "windows.pslist")
+        processes = _vol3_rows(listing)
     except FileNotFoundError:
         return failure(
             "DEPENDENCY_MISSING",
@@ -510,25 +665,42 @@ async def memory_list_processes(
 
     result_data: dict[str, Any] = {
         "dump_path": str(validated),
-        "processes": pslist_data.get("rows", []),
-        "process_count": len(pslist_data.get("rows", [])),
+        "processes": processes,
+        "process_count": len(processes),
     }
+    if listing.get("partial_output"):
+        result_data["partial_output"] = True
 
     if include_hidden:
         try:
-            psscan_data = await _run_vol3_async(str(validated), "windows.psscan")
-            scan_rows = psscan_data.get("rows", [])
-            list_pids = {r.get("PID") for r in pslist_data.get("rows", []) if "PID" in r}
-            hidden = [r for r in scan_rows if r.get("PID") not in list_pids]
+            scan_rows = _vol3_rows(await _run_vol3_async(str(validated), "windows.psscan"))
+            list_pids = {r.get("PID") for r in processes if "PID" in r}
+            unlisted = [r for r in scan_rows if r.get("PID") not in list_pids]
+            # psscan also carves terminated processes, which pslist no longer links.
+            exited = [r for r in unlisted if r.get("ExitTime") not in (None, "", "N/A", "-")]
+            hidden = [r for r in unlisted if r not in exited]
             result_data["hidden_processes"] = hidden
             result_data["hidden_count"] = len(hidden)
+            result_data["exited_processes"] = exited
         except Exception as exc:
             logger.warning("psscan failed: %s", exc)
             result_data["hidden_processes"] = []
-            result_data["hidden_count"] = 0
+            result_data["hidden_count"] = None
             result_data["psscan_error"] = str(exc)
 
     return success(result_data)
+
+
+def _hexdump_bytes(hexdump: Any) -> bytes:
+    """Decode the leading bytes of a Volatility3 hexdump cell ("4d 5a 90 ...")."""
+    if not isinstance(hexdump, str):
+        return b""
+    decoded = bytearray()
+    for token in hexdump.strip().strip('"').split():
+        if not _HEX_BYTE_PATTERN.match(token):  # "N/A", "__" or the ASCII column
+            break
+        decoded.append(int(token, 16))
+    return bytes(decoded)
 
 
 @log_execution(tool_name="memory_detect_injections")
@@ -571,6 +743,7 @@ async def memory_detect_injections(
 
     try:
         data = await _run_vol3_async(str(validated), "windows.malfind")
+        rows = _vol3_rows(data)
     except FileNotFoundError:
         return failure(
             "DEPENDENCY_MISSING",
@@ -580,17 +753,20 @@ async def memory_detect_injections(
     except RuntimeError as exc:
         return failure("VOLATILITY_ERROR", str(exc))
 
-    rows = data.get("rows", [])
     # Flag rows with MZ header as highest risk
     for row in rows:
-        disasm = row.get("Disassembly", "") or ""
-        row["risk"] = "HIGH" if "MZ" in str(row.get("Hexdump", "")) else "MEDIUM"
-        row["has_pe_header"] = "MZ" in str(row.get("Hexdump", ""))
+        disasm = str(row.get("Disasm") or row.get("Disassembly") or "")
+        has_pe_header = (
+            _hexdump_bytes(row.get("Hexdump")).startswith(b"MZ") or row.get("Notes") == "MZ header"
+        )
+        row["risk"] = "HIGH" if has_pe_header else "MEDIUM"
+        row["has_pe_header"] = has_pe_header
         row["has_shellcode"] = any(
             keyword in disasm.upper() for keyword in ["CALL", "JMP", "PUSH", "POP"]
         )
 
     high_risk = [r for r in rows if r.get("risk") == "HIGH"]
+    partial = bool(data.get("partial_output"))
 
     return success(
         {
@@ -599,7 +775,11 @@ async def memory_detect_injections(
             "injection_count": len(rows),
             "high_risk_count": len(high_risk),
             "severity": "CRITICAL" if high_risk else ("HIGH" if rows else "CLEAN"),
-        }
+            **({"partial_output": True} if partial else {}),
+        },
+        warnings=["Volatility3 exited with an error: the regions listed may be incomplete."]
+        if partial
+        else None,
     )
 
 
@@ -612,21 +792,27 @@ async def memory_extract_strings(
     limit: int = 500,
     detail: str = "full",
 ) -> ToolResult:
-    """Extract ASCII and Unicode strings from a memory dump.
+    """Extract ASCII and UTF-16LE strings from a memory dump.
+
+    UTF-16LE ("wide") strings are found when made of printable ASCII characters;
+    other scripts are not extracted.
 
     Args:
         dump_path: Path to the memory dump file.
-        min_length: Minimum string length to include (default: 6).
-        limit: Maximum number of strings to return (default: 500).
+        min_length: Minimum string length in characters, at least 1 (default: 6).
+        limit: Maximum number of strings to return per encoding (default: 500).
         detail: Detail level - 'full' (complete strings list) or 'summary' (counts & samples)
 
     Returns:
-        ToolResult with extracted strings, counts, and notable patterns (IPs, URLs).
+        ToolResult with ASCII strings (strings), UTF-16LE strings (utf16le_strings),
+        counts, and notable patterns (IPs, URLs) from both.
 
     Example:
         >>> result = await memory_extract_strings("/app/workspace/memdump.raw", limit=100)
         >>> print(result.data["string_count"])
     """
+    if min_length < 1:
+        return failure("INVALID_PARAMETER", "min_length must be at least 1")
     validated = validate_file_path(dump_path)
     file_size = validated.stat().st_size
 
@@ -664,7 +850,24 @@ async def memory_extract_strings(
 
         await asyncio.to_thread(extract_strings)
 
-    notable = {"ips": summary.ips, "urls": summary.urls}
+    wide = _StringSummary(limit, max(0, get_config().max_output_size - summary.returned_bytes))
+
+    def extract_utf16le_strings() -> None:
+        for value, line_truncated in _iter_utf16le_strings(validated, min_length):
+            wide.add(value, line_truncated)
+
+    await asyncio.to_thread(extract_utf16le_strings)
+
+    notable = {
+        "ips": list(dict.fromkeys(summary.ips + wide.ips))[:50],
+        "urls": list(dict.fromkeys(summary.urls + wide.urls))[:50],
+    }
+    counts = {
+        "string_count": summary.string_count + wide.string_count,
+        "ascii_string_count": summary.string_count,
+        "utf16le_string_count": wide.string_count,
+    }
+    truncated = summary.truncated or wide.truncated or output_limit_reached or command_incomplete
 
     if detail == "summary":
         from reversecore_mcp.core.evidence_cache import get_evidence_cache
@@ -672,8 +875,13 @@ async def memory_extract_strings(
         ev_id = get_evidence_cache().store(
             tool_name="memory_extract_strings",
             target_path=str(validated),
-            facets={"strings": summary.strings, "urls": summary.urls, "ips": summary.ips},
-            summary={"string_count": summary.string_count},
+            facets={
+                "strings": summary.strings,
+                "utf16le_strings": wide.strings,
+                "urls": notable["urls"],
+                "ips": notable["ips"],
+            },
+            summary=counts,
             seed=str(min_length),
         )
         return success(
@@ -682,21 +890,23 @@ async def memory_extract_strings(
                 "detail_level": "summary",
                 "evidence_id": ev_id,
                 "parent_evidence_id": ev_id,
-                "string_count": summary.string_count,
+                **counts,
                 "sample_strings": summary.strings[:5],
+                "utf16le_sample_strings": wide.strings[:5],
                 "notable": notable,
                 "hint": f"Use inspect_analysis_view(evidence_id='{ev_id}') or set detail='full' to paginate strings.",
-                "truncated": summary.truncated or output_limit_reached or command_incomplete,
+                "truncated": truncated,
             }
         )
 
     return success(
         {
             "dump_path": str(validated),
-            "string_count": summary.string_count,
+            **counts,
             "strings": summary.strings,
+            "utf16le_strings": wide.strings,
             "notable": notable,
-            "truncated": summary.truncated or output_limit_reached or command_incomplete,
+            "truncated": truncated,
             "count_complete": not output_limit_reached and not command_incomplete,
         }
     )
@@ -749,8 +959,7 @@ async def memory_dump_module(
     run_output_dir: Path | None = None
     try:
         # First find the PID
-        pslist_data = await _run_vol3_async(str(validated), "windows.pslist")
-        processes = pslist_data.get("rows", [])
+        processes = _vol3_rows(await _run_vol3_async(str(validated), "windows.pslist"))
         target_procs = [
             p for p in processes if process_name.lower() in str(p.get("ImageFileName", "")).lower()
         ]
@@ -762,9 +971,7 @@ async def memory_dump_module(
                 hint="Use memory_list_processes to see all available processes.",
             )
 
-        # Dump modules for the first matching process. Keep each run isolated so
-        # old files cannot be reported as results and Volatility cannot follow a
-        # pre-existing output-file symlink outside the validated workspace.
+        # Dump modules for the first matching process, each run in its own directory.
         pid = target_procs[0].get("PID")
         if pid is None:
             return failure(
@@ -772,10 +979,8 @@ async def memory_dump_module(
                 f"Process matching '{process_name}' has no PID in Volatility3 output",
             )
 
-        out_path.mkdir(parents=True, exist_ok=True)
-        run_output_dir = Path(tempfile.mkdtemp(prefix="volatility-", dir=str(out_path))).resolve()
-        if not run_output_dir.is_relative_to(workspace):
-            run_output_dir.rmdir()
+        run_output_dir = _create_run_output_dir(out_path, workspace)
+        if run_output_dir is None:
             return failure(
                 "PATH_TRAVERSAL_DETECTED",
                 "Volatility3 output directory resolved outside the workspace",
@@ -801,7 +1006,7 @@ async def memory_dump_module(
                 "The installed Volatility3 windows.dlllist plugin does not support --dump",
                 hint="Upgrade Volatility3 to a version whose windows.dlllist supports DLL extraction.",
             )
-        modules = data.get("rows", [])
+        modules = _vol3_rows(data)
         if module_name and not modules:
             _remove_empty_output_dir(run_output_dir)
             return failure(

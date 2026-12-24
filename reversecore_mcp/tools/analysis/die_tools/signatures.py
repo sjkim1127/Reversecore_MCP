@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-# Known packer/protector signature patterns for heuristic detection
+# Known packer/protector signature patterns for heuristic detection.
+#
+# Both catalogs are compiled with IGNORECASE. Short markers that collide with
+# ordinary words ("compress", "consisting", "TrustCenter") switch it off with
+# ``(?-i:...)`` and are bounded so they only match as the marker itself.
 _PACKER_SIGNATURES: list[tuple[str, str]] = [
     # Commercial & Obfuscators
     (r"ConfuserEx|Confuser\.Core|ConfusedByAttribute", "ConfuserEx"),
@@ -18,21 +22,21 @@ _PACKER_SIGNATURES: list[tuple[str, str]] = [
     (r"Themida|WinLicense|SecureEngine|Oreans Technologies", "Themida/WinLicense"),
     (r"VMProtect begin|VMProtect marker|VMProtect", "VMProtect"),
     (r"Enigma protector|Enigma Protector", "Enigma Protector"),
-    (r"ASPack compressor|ASPack", "ASPack"),
-    (r"PECompact2|PECompact|BitArts|PEC2", "PECompact"),
-    (r"MPRESS1|MPRESS2|MPRESS", "MPRESS"),
-    (r"UPX0|UPX1|UPX2|UPX!|packed under the UPX|UPX[0-9!]", "UPX"),
+    (r"ASPack compressor|(?-i:(?<![A-Za-z])ASPack(?![a-z]))", "ASPack"),
+    (r"PECompact2|PECompact|BitArts|(?-i:(?<![A-Za-z])PEC2(?![a-z]))", "PECompact"),
+    (r"(?-i:(?<![A-Z])MPRESS[12])", "MPRESS"),
+    (r"(?-i:UPX!|(?<![A-Za-z])UPX[0-9])|packed under the UPX", "UPX"),
     (
         r"PyInstaller|_MEIPASS|pyimod01_os_path|pyimod02_importers|pyimod03_ctypes|base_library\.zip",
         "PyInstaller",
     ),
     (r"ExeStealth", "ExeStealth"),
-    (r"NsPack", "NsPack"),
-    (r"\bFSG\b|\bFSG\s+", "FSG"),
-    (r"PETITE", "Petite"),
-    (r"\bBeRoEXEPacker\b|\bBeRo\b", "BeRo"),
+    (r"(?-i:(?<![A-Za-z])NsPack(?![a-z]))", "NsPack"),
+    (r"(?-i:\bFSG!|\bFSG v?\d)", "FSG"),
+    (r"(?-i:\bPETITE\b|\.petite\b)", "Petite"),
+    (r"(?-i:\bBeRoEXEPacker\b|\bBeRo\b)", "BeRo"),
     (r"kkrunchy", "kkrunchy"),
-    (r"\bMEW 11\b|\bMEW\b", "MEW"),
+    (r"(?-i:\bMEW 11\b|\bMEW SE\b)", "MEW"),
     (r"Armadillo", "Armadillo"),
     (r"Obsidium", "Obsidium"),
     (r"\bRLPack\b", "RLPack"),
@@ -43,19 +47,19 @@ _PACKER_SIGNATURES: list[tuple[str, str]] = [
 # Compiler and runtime signatures
 _COMPILER_SIGNATURES: list[tuple[str, str]] = [
     (r"GCC:.*?\d+\.\d+\.\d+|gcc version", "GCC"),
-    (r"Microsoft Visual C|MSVC|MSVCR\d+|MSVCP\d+", "MSVC"),
+    (r"Microsoft Visual C|(?-i:\bMSVC(?![A-Za-z]))|MSVCR\d+|MSVCP\d+", "MSVC"),
     (r"clang version|Apple LLVM", "Clang"),
-    (r"Borland Delphi|Delphi|Borland C\+\+", "Delphi"),
+    (r"Borland Delphi|(?-i:\bDelphi\b)|Borland C\+\+", "Delphi"),
     (r"Go build ID|Go buildinf", "Go"),
-    (r"rustc/\d+\.\d+\.\d+|rustc", "Rust"),
+    (r"(?-i:\brustc\b|rustc/\d+\.\d+\.\d+)", "Rust"),
     (r"PyInstaller", "PyInstaller"),
     (r"\.NET Framework|mscoree\.dll|_CorExeMain", ".NET"),
-    (r"AutoIt3|AutoIt", "AutoIt"),
-    (r"NullsoftInst|NSIS", "NSIS"),
+    (r"AutoIt3|(?-i:\bAutoIt\b)", "AutoIt"),
+    (r"NullsoftInst|(?-i:\bNSIS\b)", "NSIS"),
     (r"Inno Setup Setup Data|Inno Setup", "Inno Setup"),
     (r"Intel\(R\) C\+\+|Intel Compiler", "Intel C++"),
-    (r"Free Pascal|FPC", "Free Pascal"),
-    (r"MinGW", "MinGW"),
+    (r"Free Pascal|(?-i:\bFPC(?: \d|_[A-Z]))", "Free Pascal"),
+    (r"(?<![A-Za-z])MinGW", "MinGW"),
 ]
 
 

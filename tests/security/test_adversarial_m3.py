@@ -188,7 +188,11 @@ class TestDoubleSerializationEliminationAdversarial:
             patch("reversecore_mcp.tools.analysis.diff_tools.execute_subprocess_async") as mock_sub,
         ):
             mock_sub.side_effect = [
-                ("0x401000 new block\n0x401050 removed block\n", 60),
+                (
+                    "  sym.added  16 0x401000 |     NEW  (0.000000)\n"
+                    "sym.removed  16 0x401050 |     NEW  (0.000000)\n",
+                    60,
+                ),
                 ("similarity: 0.92\n", 20),
             ]
 

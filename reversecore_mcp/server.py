@@ -6,11 +6,8 @@ It includes health and metrics endpoints for monitoring in HTTP mode.
 """
 
 import asyncio
-import re
 import shutil
-import stat
 import sys
-import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -20,7 +17,10 @@ from fastmcp import FastMCP
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.container import get_r2_pool
 from reversecore_mcp.core.logging_config import get_logger, setup_logging
-from reversecore_mcp.core.resource_manager import resource_manager
+from reversecore_mcp.core.resource_manager import (
+    remove_stale_server_artifacts,
+    resource_manager,
+)
 from reversecore_mcp.core.security import invalidate_path_cache
 
 # Setup logging
@@ -217,37 +217,38 @@ async def server_lifespan(server: FastMCP) -> AsyncGenerator[None, None]:
                     except Exception as e:
                         logger.debug(f"Error during {plugin.name} cleanup: {e}")
 
-            # Cleanup temp directory if it exists
-            temp_dir = settings.workspace / "tmp"
-            if temp_dir.exists():
-                shutil.rmtree(temp_dir, ignore_errors=True)
-                logger.info("Cleaned up temporary directory")
-
         except Exception as e:
             logger.error(f"Error during shutdown cleanup: {e}")
 
-        # Cleanup temporary files (original logic, kept for now)
+        # Remove expired server artifacts only. The workspace may be the user's
+        # project directory, and another server instance may be sharing it.
         try:
-            temp_files = list(settings.workspace.glob("*.tmp"))
-            temp_files.extend(settings.workspace.glob(".r2_*"))  # radare2 temp files
-
-            for temp_file in temp_files:
-                try:
-                    temp_file.unlink()
-                    logger.debug(f"Cleaned up: {temp_file.name}")
-                except (OSError, FileNotFoundError) as e:
-                    logger.debug(f"Could not remove temp file {temp_file.name}: {e}")
-
-            if temp_files:
-                logger.info(f"🧹 Cleaned up {len(temp_files)} temporary files")
+            removed = remove_stale_server_artifacts(
+                settings.workspace, settings.file_retention_minutes * 60
+            )
+            if removed:
+                logger.info(f"🧹 Cleaned up {removed} temporary files")
         except Exception as e:
             logger.error(f"Error during cleanup: {e}")
 
         logger.info("👋 Server shutdown complete")
 
 
+def _is_open_in_r2_session(path: Path) -> bool:
+    """Return True if a persistent radare2 session still has the file open."""
+    try:
+        for plugin in plugins:
+            if plugin.name == "radare2_mcp_tools":
+                file_to_session = getattr(plugin, "_file_to_session", None)
+                if isinstance(file_to_session, dict) and str(path) in file_to_session:
+                    return True
+    except Exception as e:
+        logger.debug(f"Error checking plugin sessions: {e}")
+    return False
+
+
 async def _cleanup_old_files():
-    """Background task to delete files older than retention period."""
+    """Background task to delete server artifacts older than the retention period."""
     settings = get_config()
     retention_seconds = settings.file_retention_minutes * 60
     logger.info(f"Started workspace cleaner (Retention: {settings.file_retention_minutes} mins)")
@@ -257,91 +258,17 @@ async def _cleanup_old_files():
             # Check every hour (or frequent enough)
             await asyncio.sleep(3600)
 
-            workspace = settings.workspace
-            if not workspace.exists():
+            if not settings.workspace.exists():
                 continue
 
-            now = time.time()
-            count = 0
-
-            # Scan only tmp/ or uploads/ if organized, but here we scan workspace root files carefully
-            # Usually safer to scan a dedicated uploads/tmp folder.
-            # Assuming temporary files are in workspace root.
-            # We will conservatively clean only things that look temp or explicitly marked.
-            # For now, let's target the 'tmp' folder and specific file patterns if needed.
-
-            # Only scan tmp folder - never touch user's analysis files in workspace root
-            # This prevents accidental deletion of important binary files
-            targets = [workspace / "tmp", workspace / "uploads"]
-
-            for target_dir in targets:
-                if not target_dir.exists():
-                    continue
-
-                for extraction_dir in target_dir.glob("binwalk_extract_*"):
-                    try:
-                        if (
-                            extraction_dir.is_dir()
-                            and not extraction_dir.is_symlink()
-                            and now - extraction_dir.stat().st_mtime > retention_seconds
-                        ):
-                            shutil.rmtree(extraction_dir, ignore_errors=True)
-                            count += 1
-                    except OSError:
-                        continue
-
-                for p in target_dir.rglob("*"):
-                    # Use a single stat() call: S_ISREG checks for regular file,
-                    # avoiding a separate is_file() syscall followed by stat().
-                    try:
-                        st = p.stat()
-                    except OSError:
-                        continue
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
-                    # Check mtime
-                    if now - st.st_mtime > retention_seconds:
-                        # Only delete files that are clearly temporary or uploaded
-                        # This is a safety measure to avoid deleting user's important binary files
-                        # Match UUID-prefixed uploads (8 hex chars followed by underscore)
-                        is_uuid_upload = bool(re.match(r"^[0-9a-f]{8}_", p.name))
-                        # Match temp files (.tmp suffix or .r2_* prefix for radare2)
-                        is_temp = p.suffix == ".tmp" or p.name.startswith(".r2_")
-
-                        if is_uuid_upload or is_temp:
-                            is_in_use = False
-                            try:
-                                for plugin in plugins:
-                                    if plugin.name == "radare2_mcp_tools":
-                                        file_to_session = getattr(plugin, "_file_to_session", None)
-                                        if (
-                                            isinstance(file_to_session, dict)
-                                            and str(p) in file_to_session
-                                        ):
-                                            is_in_use = True
-                                            break
-                            except Exception as e:
-                                logger.debug(f"Error checking plugin sessions: {e}")
-
-                            if is_in_use:
-                                try:
-                                    import os
-
-                                    os.utime(
-                                        p, None
-                                    )  # Update mtime to prevent repeated cleanup warnings
-                                except Exception:
-                                    pass
-                                continue
-
-                            try:
-                                p.unlink()
-                                invalidate_path_cache()
-                                count += 1
-                            except Exception:
-                                pass
-
+            count = remove_stale_server_artifacts(
+                settings.workspace,
+                retention_seconds,
+                include_uploads=True,
+                in_use=_is_open_in_r2_session,
+            )
             if count > 0:
+                invalidate_path_cache()
                 logger.info(f"Cleaner: Removed {count} old files")
 
         except asyncio.CancelledError:
@@ -441,7 +368,9 @@ setup_compact_schema_mode(mcp, get_config().schema_profile)
 # ============================================================================
 from reversecore_mcp.web.auth import APIKeyAuthMiddleware  # noqa: E402
 from reversecore_mcp.web.middleware import (  # noqa: E402
+    HostOriginGuardMiddleware,
     LoopbackOnlyMiddleware,
+    RateLimitMiddleware,
     SecurityHeadersMiddleware,
 )
 
@@ -504,53 +433,19 @@ def main():
         else:
             mcp_app = mcp.http_app(path="/")
 
+        # No Swagger/ReDoc pages: they run scripts from a public CDN inside this
+        # server's origin, which the Content-Security-Policy rightly blocks.
+        # /openapi.json remains available to any external viewer.
         app = FastAPI(
             title="Reversecore_MCP",
-            docs_url="/docs",
-            redoc_url="/redoc",
+            docs_url=None,
+            redoc_url=None,
             openapi_url="/openapi.json",
             lifespan=mcp_app.lifespan,
         )
 
-        # Container health probes may be external, but all other unauthenticated
-        # traffic must still originate from the container loopback interface.
-        if use_loopback_guard:
-            app.add_middleware(LoopbackOnlyMiddleware)
-
-        # Enforce API Key globally if set (including on mounted sub-apps)
-        if api_key:
-            app.add_middleware(APIKeyAuthMiddleware, api_key=api_key)
-
-        # Enforce Security Headers outermost so all responses (including 401/403 auth errors) carry headers
-        app.add_middleware(SecurityHeadersMiddleware)
-
         app.mount("/mcp", mcp_app)
         app.include_router(web_router)
-
-        # Add CORS middleware with restricted origins when API Key is set
-        allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
-        allowed_origins_env = os.getenv("ALLOWED_ORIGINS")
-        if allowed_origins_env:
-            allowed_origins = allowed_origins_env.split(",")
-
-        allow_creds = "*" not in allowed_origins
-
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=allowed_origins,
-            allow_credentials=allow_creds,
-            allow_methods=["*"],
-            allow_headers=["*"],
-            expose_headers=["mcp-session-id"],
-        )
-
-        # Place the request limiter inside auth, CORS, and loopback middleware,
-        # while still wrapping FastAPI's multipart parser and upload endpoint.
-        from reversecore_mcp.web.upload_limit import UploadRequestLimitMiddleware
-
-        app.add_middleware(UploadRequestLimitMiddleware)
-        upload_limiter = app.user_middleware.pop(0)
-        app.user_middleware.append(upload_limiter)
 
         # Mount dashboard
         try:
@@ -562,37 +457,46 @@ def main():
         except ImportError as e:
             logger.warning(f"Dashboard not available: {e}")
 
-        # Optional: apply rate limiting if slowapi is available
+        # CORS with restricted origins
+        allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
+        allowed_origins_env = os.getenv("ALLOWED_ORIGINS")
+        if allowed_origins_env:
+            allowed_origins = allowed_origins_env.split(",")
+
+        allow_creds = "*" not in allowed_origins
+
+        # add_middleware() wraps each new layer around the previous ones, so the
+        # layers are listed from the innermost to the outermost.
+        from reversecore_mcp.web.upload_limit import UploadRequestLimitMiddleware
+
+        # Bounds the body before FastAPI's multipart parser spools it.
+        app.add_middleware(UploadRequestLimitMiddleware)
+
+        # Enforce API Key globally if set (including on mounted sub-apps)
+        if api_key:
+            app.add_middleware(APIKeyAuthMiddleware, api_key=api_key)
+
+        # Container health probes may be external, but all other unauthenticated
+        # traffic must still originate from the container loopback interface.
+        if use_loopback_guard:
+            app.add_middleware(LoopbackOnlyMiddleware)
+
+        # Rate limiting sits outside authentication so that key guessing is
+        # throttled too. It needs the 'limits' package (installed with slowapi).
         try:
-            from slowapi import Limiter, _rate_limit_exceeded_handler  # type: ignore
-            from slowapi.errors import RateLimitExceeded  # type: ignore
-            from slowapi.middleware import SlowAPIMiddleware  # type: ignore
-            from slowapi.util import get_remote_address  # type: ignore
+            # Checked now: the middleware is only built when the first request arrives
+            import limits  # noqa: F401
 
-            class SafeSlowAPIMiddleware:
-                def __init__(self, app_arg):
-                    self.slowapi_middleware = SlowAPIMiddleware(app_arg)
-                    self.app = app_arg
-
-                async def __call__(self, scope, receive, send):
-                    path = scope.get("path", "")
-                    if scope["type"] == "http" and (
-                        path == "/mcp/sse" or path == "/mcp/sse/" or path.startswith("/mcp/sse")
-                    ):
-                        await self.app(scope, receive, send)
-                    else:
-                        await self.slowapi_middleware(scope, receive, send)
-
-            rate_limit = settings.rate_limit
-            limiter = Limiter(key_func=get_remote_address, default_limits=[f"{rate_limit}/minute"])
-            app.state.limiter = limiter
-            app.add_middleware(SafeSlowAPIMiddleware)
-            app.add_exception_handler(
-                RateLimitExceeded,
-                _rate_limit_exceeded_handler,  # type: ignore[arg-type]
+            app.add_middleware(
+                RateLimitMiddleware,
+                limit=settings.rate_limit,
+                mcp_limit=settings.mcp_rate_limit,
             )
-            logger.info(f"Rate limiting enabled: {rate_limit}/minute")
-        except ImportError:
+            logger.info(
+                f"Rate limiting enabled: {settings.rate_limit}/minute, "
+                f"/mcp {settings.mcp_rate_limit}/minute"
+            )
+        except ImportError as e:
             _strict = os.getenv("REVERSECORE_RATE_LIMIT_STRICT", "").strip().lower() in {
                 "1",
                 "true",
@@ -601,16 +505,36 @@ def main():
             }
             if _strict:
                 raise RuntimeError(
-                    "REVERSECORE_RATE_LIMIT_STRICT=true but slowapi is not installed. "
-                    "Install it with: pip install 'reversecore-mcp[http]'"
-                )
+                    "REVERSECORE_RATE_LIMIT_STRICT=true but the 'limits' package is not "
+                    "installed. Install it with: pip install 'reversecore-mcp[http]'"
+                ) from e
             logger.warning(
-                "slowapi not installed: Rate limiting is DISABLED. "
+                "'limits' not installed: Rate limiting is DISABLED. "
                 "Set REVERSECORE_RATE_LIMIT_STRICT=true to treat this as a fatal error, "
                 "or install with: pip install 'reversecore-mcp[http]'"
             )
-        except Exception as e:
-            logger.warning(f"Failed to setup rate limiting: {e}")
+
+        # Without a key, reject foreign Host/Origin headers: a web page must not
+        # reach the loopback server through DNS rebinding or a cross-site form.
+        if not api_key:
+            bind_hosts = [] if host in ("0.0.0.0", "::") else [host]  # nosec B104
+            app.add_middleware(
+                HostOriginGuardMiddleware,
+                allowed_hosts=[*settings.allowed_hosts, *bind_hosts],
+                allowed_origins=allowed_origins,
+            )
+
+        # Outside every layer that can reject, so 401/403/429 carry the headers too.
+        app.add_middleware(SecurityHeadersMiddleware)
+
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allowed_origins,
+            allow_credentials=allow_creds,
+            allow_methods=["*"],
+            allow_headers=["*"],
+            expose_headers=["mcp-session-id"],
+        )
 
         # Run uvicorn with the FastMCP HTTP app
         uvicorn.run(app, host=host, port=settings.port, workers=1)

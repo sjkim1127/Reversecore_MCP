@@ -9,6 +9,7 @@ This module provides functions to execute subprocess commands safely with:
 """
 
 import asyncio
+import codecs
 import hashlib
 import os
 import shutil
@@ -18,6 +19,7 @@ import signal
 import subprocess  # nosec B404
 import sys
 import threading
+import uuid
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -78,6 +80,110 @@ def is_in_container() -> bool:
     return False
 
 
+_SANDBOX_MODES = ("auto", "host", "container", "disabled")
+_SANDBOX_CONTAINER_PREFIX = "reversecore-sbx-"
+_CONTAINER_REMOVE_TIMEOUT = 15
+
+
+def resolve_sandbox_mode(raw: str | None) -> str:
+    """Normalise a configured sandbox mode and reject unrecognised values.
+
+    Args:
+        raw: The configured value. Surrounding whitespace and case are ignored,
+            and an empty value means ``auto``.
+
+    Returns:
+        One of ``auto``, ``host``, ``container`` or ``disabled``.
+
+    Raises:
+        RuntimeError: If the value is not recognised, so that a typo can never
+            fall through to unsandboxed execution.
+    """
+    mode = (raw or "").strip().lower() or "auto"
+    if mode not in _SANDBOX_MODES:
+        raise RuntimeError(
+            f"Unrecognised sandbox mode {raw!r}; expected one of "
+            f"{', '.join(_SANDBOX_MODES)}. Refusing to run the command without isolation"
+        )
+    return mode
+
+
+def _active_sandbox_mode(config: Any) -> str | None:
+    """Return ``host`` or ``container``, or None when sandboxing is switched off."""
+    if not config.sandbox_enabled:
+        return None
+    mode = resolve_sandbox_mode(config.sandbox_mode)
+    if mode == "disabled":
+        return None
+    if mode == "auto":
+        return "container" if is_in_container() else "host"
+    return mode
+
+
+def _sandbox_container_name(wrapped_cmd: list[str]) -> str | None:
+    """Return the container started by ``SandboxExecutor.wrap_cmd``, if any."""
+    if wrapped_cmd[:3] == ["docker", "run", "--name"]:
+        name = wrapped_cmd[3]
+        if name.startswith(_SANDBOX_CONTAINER_PREFIX):
+            return name
+    return None
+
+
+async def _remove_sandbox_container(name: str) -> None:
+    """Force-remove a sandbox container.
+
+    Killing the ``docker run`` client does not stop the container it started, so
+    every abnormal end of the client has to remove the container explicitly.
+    """
+    try:
+        remover = await asyncio.create_subprocess_exec(
+            "docker",
+            "rm",
+            "-f",
+            name,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _, error = await asyncio.wait_for(
+                remover.communicate(), timeout=_CONTAINER_REMOVE_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            remover.kill()
+            await remover.wait()
+            raise
+        if remover.returncode != 0 and b"No such container" not in error:
+            logger.error(
+                "Failed to remove sandbox container %s; it may still be running: %s",
+                name,
+                error.decode("utf-8", errors="replace").strip(),
+            )
+    except (OSError, asyncio.TimeoutError) as exc:
+        logger.error(
+            "Failed to remove sandbox container %s; it may still be running: %r", name, exc
+        )
+
+
+def _decode_captured(data: bytes, encoding: str, errors: str, *, cut: bool) -> tuple[str, int]:
+    """Decode a captured stream in a single pass.
+
+    Args:
+        data: The captured bytes.
+        encoding: Text encoding.
+        errors: Decoding error policy.
+        cut: Whether the stream was cut short, in which case a trailing partial
+            character is left out instead of being replaced.
+
+    Returns:
+        The decoded text and the number of bytes of ``data`` it represents.
+    """
+    decoder = codecs.getincrementaldecoder(encoding)(errors=errors)
+    text = decoder.decode(data, final=not cut)
+    held_back = len(decoder.getstate()[0]) if cut else 0
+    return text, len(data) - held_back
+
+
 class SandboxExecutor:
     """Helper class to translate subprocess execution commands into sandboxed commands."""
 
@@ -94,18 +200,9 @@ class SandboxExecutor:
         from reversecore_mcp.core.config import get_config
 
         config = get_config()
-        if not config.sandbox_enabled:
+        active_mode = _active_sandbox_mode(config)
+        if active_mode is None:
             return cmd
-
-        mode = config.sandbox_mode.lower()
-        if mode == "disabled":
-            return cmd
-
-        in_container = is_in_container()
-        if mode == "auto":
-            active_mode = "container" if in_container else "host"
-        else:
-            active_mode = mode
 
         if active_mode == "host":
             if not shutil.which("docker"):
@@ -118,6 +215,8 @@ class SandboxExecutor:
             docker_cmd = [
                 "docker",
                 "run",
+                "--name",
+                f"{_SANDBOX_CONTAINER_PREFIX}{uuid.uuid4().hex}",
                 "--rm",
                 "--network",
                 "none",
@@ -188,11 +287,7 @@ def prepare_sandbox_access(path: Path) -> None:
     from reversecore_mcp.core.config import get_config
 
     config = get_config()
-    if not config.sandbox_enabled or config.sandbox_mode.lower() == "disabled":
-        return
-
-    mode = config.sandbox_mode.lower()
-    active_mode = "container" if mode == "auto" and is_in_container() else mode
+    active_mode = _active_sandbox_mode(config)
     if active_mode != "container" or not hasattr(os, "geteuid") or os.geteuid() != 0:
         return
 
@@ -329,41 +424,32 @@ async def execute_subprocess_async(
         from reversecore_mcp.core.config import get_config
 
         config = get_config()
-        if config.sandbox_enabled:
-            mode = config.sandbox_mode.lower()
-            if mode != "disabled":
-                in_container = is_in_container()
-                active_mode = (
-                    "container"
-                    if (mode == "auto" and in_container) or mode == "container"
-                    else mode
-                )
+        if (
+            _active_sandbox_mode(config) == "container"
+            and hasattr(os, "geteuid")
+            and os.geteuid() == 0
+            and not shutil.which("setpriv")
+        ):
+            if sys.platform != "win32" and config.sandbox_user:
+                try:
+                    import pwd
 
-                if (
-                    active_mode == "container"
-                    and hasattr(os, "geteuid")
-                    and os.geteuid() == 0
-                    and not shutil.which("setpriv")
-                ):
-                    if sys.platform != "win32" and config.sandbox_user:
-                        try:
-                            import pwd
-
-                            pw = pwd.getpwnam(config.sandbox_user)
-                            extra_kwargs["user"] = pw.pw_uid
-                            extra_kwargs["group"] = pw.pw_gid
-                            extra_kwargs["extra_groups"] = ()
-                        except Exception as err:
-                            logger.warning(
-                                "Failed to resolve sandbox user %s for privilege drop: %s",
-                                config.sandbox_user,
-                                err,
-                            )
-                            extra_kwargs["user"] = config.sandbox_user
+                    pw = pwd.getpwnam(config.sandbox_user)
+                    extra_kwargs["user"] = pw.pw_uid
+                    extra_kwargs["group"] = pw.pw_gid
+                    extra_kwargs["extra_groups"] = ()
+                except Exception as err:
+                    logger.warning(
+                        "Failed to resolve sandbox user %s for privilege drop: %s",
+                        config.sandbox_user,
+                        err,
+                    )
+                    extra_kwargs["user"] = config.sandbox_user
 
         # Start the process with piped stdout/stderr
         process = await asyncio.create_subprocess_exec(
             *wrapped_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=kill_process_group and os.name == "posix",
@@ -383,13 +469,17 @@ async def execute_subprocess_async(
     if process.stdout is None or process.stderr is None:
         raise RuntimeError("Process stdout or stderr stream is not available")
 
-    # Read output in chunks
-    output_chunks = []
-    stderr_chunks = []
-    all_captured_bytes: list[bytes] = []
+    # Read output in chunks. Raw bytes are kept and decoded once at the end, so
+    # multibyte characters that straddle two chunks stay intact.
+    stdout_head = bytearray()
+    stderr_head = bytearray()
+    captured_stdout: list[bytes] = []
+    captured_stderr: list[bytes] = []
+    captured_size = 0
     bytes_read = 0
     stderr_bytes_read = 0
     max_capture_limit = 50_000_000
+    container_name = _sandbox_container_name(wrapped_cmd)
 
     def kill_process_tree() -> None:
         """Terminate the launched process, including same-group children when requested."""
@@ -400,6 +490,19 @@ async def execute_subprocess_async(
                 process.kill()
         except ProcessLookupError:
             pass
+
+    def keep(head: bytearray, chunk: bytes) -> None:
+        """Add the leading part of a chunk that still fits in the returned output."""
+        used = len(stdout_head) + len(stderr_head) if capture_stderr else len(head)
+        head.extend(chunk[: max(0, max_output_size - used)])
+
+    def capture(captured: list[bytes], chunk: bytes) -> None:
+        """Retain bytes for the preserved artifact, within the capture limit."""
+        nonlocal captured_size
+        part = chunk[: max(0, max_capture_limit - captured_size)]
+        if part:
+            captured.append(part)
+            captured_size += len(part)
 
     try:
         try:
@@ -416,18 +519,9 @@ async def execute_subprocess_async(
                     if not chunk:
                         break
 
-                    chunk_bytes = len(chunk)
-                    bytes_read += chunk_bytes
-                    if bytes_read <= max_capture_limit:
-                        all_captured_bytes.append(chunk)
-
-                    # Only append if we haven't exceeded the limit
-                    if capture_stderr:
-                        remaining = max_output_size - bytes_read + chunk_bytes - stderr_bytes_read
-                        if remaining > 0:
-                            output_chunks.append(chunk[:remaining].decode(encoding, errors=errors))
-                    elif bytes_read <= max_output_size:
-                        output_chunks.append(chunk.decode(encoding, errors=errors))
+                    bytes_read += len(chunk)
+                    capture(captured_stdout, chunk)
+                    keep(stdout_head, chunk)
 
             async def read_stderr():
                 """Read stderr in chunks until EOF or size limit to prevent pipe buffer deadlock."""
@@ -441,19 +535,10 @@ async def execute_subprocess_async(
                     if not chunk:
                         break
 
-                    # Decode chunk
-                    chunk_bytes = len(chunk)
-                    stderr_bytes_read += chunk_bytes
-                    if capture_stderr and (bytes_read + stderr_bytes_read <= max_capture_limit):
-                        all_captured_bytes.append(chunk)
-
-                    # Only append if we haven't exceeded the limit
+                    stderr_bytes_read += len(chunk)
                     if capture_stderr:
-                        remaining = max_output_size - bytes_read - stderr_bytes_read + chunk_bytes
-                        if remaining > 0:
-                            stderr_chunks.append(chunk[:remaining].decode(encoding, errors=errors))
-                    elif stderr_bytes_read <= max_output_size:
-                        stderr_chunks.append(chunk.decode(encoding, errors=errors))
+                        capture(captured_stderr, chunk)
+                    keep(stderr_head, chunk)
 
             # Wait for both streams and process to complete with timeout
             terminate_process_tree = False
@@ -483,37 +568,44 @@ async def execute_subprocess_async(
                                 logger.error(f"Process {process.pid} refused to die after kill")
                     except Exception as e:
                         logger.error(f"Failed to kill process {process.pid}: {e}")
+                    if container_name:
+                        await asyncio.shield(_remove_sandbox_container(container_name))
 
-            # Combine output chunks
-            output_text = "".join(output_chunks)
-            stderr_text = "".join(stderr_chunks)
-            if capture_stderr:
-                output_text += stderr_text
             reported_bytes_read = bytes_read + stderr_bytes_read if capture_stderr else bytes_read
 
             # Check if output was truncated
             truncation_meta: dict[str, Any] | None = None
-            is_truncated = False
-            returned_bytes_count = reported_bytes_read
+            is_truncated = reported_bytes_read > max_output_size
 
+            stdout_data = bytes(stdout_head)
+            stderr_data = bytes(stderr_head)
+            marker = ""
+            if capture_stderr and is_truncated:
+                budget = max_output_size
+                if max_output_size >= len("\n[output truncated]"):
+                    marker = "\n[output truncated]"
+                    budget -= len(marker)
+                stdout_data = stdout_data[:budget]
+                stderr_data = stderr_data[: budget - len(stdout_data)]
+
+            output_text, stdout_returned = _decode_captured(
+                stdout_data, encoding, errors, cut=len(stdout_data) < bytes_read
+            )
+            stderr_text, stderr_returned = _decode_captured(
+                stderr_data, encoding, errors, cut=len(stderr_data) < stderr_bytes_read
+            )
+            # The preserved artifact holds stdout followed by stderr. Continuation
+            # starts at its first byte that the returned text does not contain.
+            returned_bytes_count = continuation_offset = stdout_returned
             if capture_stderr:
-                output_bytes = output_text.encode(encoding, errors=errors)
-                if reported_bytes_read > max_output_size or len(output_bytes) > max_output_size:
-                    is_truncated = True
-                    marker = b"\n[output truncated]"
-                    if max_output_size >= len(marker):
-                        output_bytes = output_bytes[: max_output_size - len(marker)] + marker
-                    else:
-                        output_bytes = output_bytes[:max_output_size]
-                    output_text = output_bytes.decode(encoding, errors="ignore")
-                    returned_bytes_count = len(output_bytes)
-            elif reported_bytes_read > max_output_size:
-                is_truncated = True
-                returned_bytes_count = len(output_text.encode(encoding, errors="ignore"))
+                output_text += stderr_text + marker
+                returned_bytes_count += stderr_returned
+                if stdout_returned == bytes_read:
+                    continuation_offset = returned_bytes_count
 
             if is_truncated and preserve_artifact:
                 try:
-                    full_captured = b"".join(all_captured_bytes)
+                    full_captured = b"".join(captured_stdout + captured_stderr)
                     _, rel_artifact = persist_output_artifact(cmd, full_captured, prefix="cmd")
                     truncation_warning = (
                         f"\n\n[WARNING: Output truncated at {max_output_size} bytes. "
@@ -528,7 +620,7 @@ async def execute_subprocess_async(
                         "total_captured_bytes": reported_bytes_read,
                         "saved_artifact": rel_artifact,
                         "continuation": {
-                            "offset": returned_bytes_count,
+                            "offset": continuation_offset,
                             "length": max_output_size,
                         },
                     }
@@ -623,41 +715,33 @@ async def _execute_subprocess_stream_async(
         from reversecore_mcp.core.config import get_config
 
         config = get_config()
-        if config.sandbox_enabled:
-            mode = config.sandbox_mode.lower()
-            if mode != "disabled":
-                in_container = is_in_container()
-                active_mode = (
-                    "container"
-                    if (mode == "auto" and in_container) or mode == "container"
-                    else mode
-                )
-                if (
-                    active_mode == "container"
-                    and hasattr(os, "geteuid")
-                    and os.geteuid() == 0
-                    and not shutil.which("setpriv")
-                    and sys.platform != "win32"
-                    and config.sandbox_user
-                ):
-                    try:
-                        import pwd
+        if (
+            _active_sandbox_mode(config) == "container"
+            and hasattr(os, "geteuid")
+            and os.geteuid() == 0
+            and not shutil.which("setpriv")
+            and sys.platform != "win32"
+            and config.sandbox_user
+        ):
+            try:
+                import pwd
 
-                        pw = pwd.getpwnam(config.sandbox_user)
-                        extra_kwargs["user"] = pw.pw_uid
-                        extra_kwargs["group"] = pw.pw_gid
-                        extra_kwargs["extra_groups"] = ()
-                    except Exception as err:
-                        logger.warning(
-                            "Failed to resolve sandbox user %s for process %s: %s",
-                            config.sandbox_user,
-                            cmd[0],
-                            err,
-                        )
-                        extra_kwargs["user"] = config.sandbox_user
+                pw = pwd.getpwnam(config.sandbox_user)
+                extra_kwargs["user"] = pw.pw_uid
+                extra_kwargs["group"] = pw.pw_gid
+                extra_kwargs["extra_groups"] = ()
+            except Exception as err:
+                logger.warning(
+                    "Failed to resolve sandbox user %s for process %s: %s",
+                    config.sandbox_user,
+                    cmd[0],
+                    err,
+                )
+                extra_kwargs["user"] = config.sandbox_user
 
         process = await asyncio.create_subprocess_exec(
             *wrapped_cmd,
+            stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=os.name == "posix",
@@ -678,8 +762,12 @@ async def _execute_subprocess_stream_async(
     bytes_read = 0
     line_truncated_output = False
     output_limit_reached = False
+    container_name = _sandbox_container_name(wrapped_cmd)
+    killed = False
 
     def kill_process_tree() -> None:
+        nonlocal killed
+        killed = True
         try:
             if os.name == "posix":
                 os.killpg(process.pid, signal.SIGKILL)
@@ -779,6 +867,8 @@ async def _execute_subprocess_stream_async(
         if process.returncode is None:
             kill_process_tree()
             await process.wait()
+        if killed and container_name:
+            await asyncio.shield(_remove_sandbox_container(container_name))
         if not stdout_task.done():
             stdout_task.cancel()
         if not stderr_task.done():

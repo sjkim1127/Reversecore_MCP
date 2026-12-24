@@ -27,7 +27,8 @@ from pathlib import Path
 import aiofiles
 import aiosmtplib
 
-from reversecore_mcp.core.exceptions import ValidationError
+from reversecore_mcp.core import json_utils
+from reversecore_mcp.core.exceptions import ReversecoreError, ValidationError
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.tools.report.email import (
     EmailConfig,
@@ -74,6 +75,57 @@ def resolve_report_path(output_dir: Path, report_id: str) -> Path | None:
 _EMAIL_ADDRESS_PATTERN = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\Z")
 
 __all__ = ["ReportTools"]
+
+# Built-in templates, shipped as package data
+_PACKAGED_TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+# Operators can mount their own templates here in a container
+_CONTAINER_TEMPLATE_DIR = Path("/app/templates/reports")
+# Names that earlier versions of the tool description advertised
+_TEMPLATE_ALIASES = {
+    "executive_summary": "executive_brief",
+    "ioc_report": "ioc_summary",
+    "quick_scan": "quick_triage",
+}
+_PLACEHOLDER_PATTERN = re.compile(r"\{\{(\w+)\}\}")
+# Placeholders that only a readable sample file can fill
+_SAMPLE_FIELDS = (
+    "FILENAME",
+    "FILEPATH",
+    "FILESIZE",
+    "FILESIZE_HR",
+    "MD5",
+    "SHA1",
+    "SHA256",
+    "FILE_CREATED",
+    "FILE_MODIFIED",
+    "FILE_TYPE",
+)
+_REPORT_ID_ATTEMPTS = 5
+
+
+def default_template_dir() -> Path:
+    """Return the mounted container templates if present, else the packaged ones."""
+    if any(_CONTAINER_TEMPLATE_DIR.glob("*.md")):
+        return _CONTAINER_TEMPLATE_DIR
+    return _PACKAGED_TEMPLATE_DIR
+
+
+def _resolve_sample(path: str) -> Path:
+    """Resolve a sample path as the tools that read it do: against the workspace."""
+    try:
+        return validate_file_path(path)
+    except ReversecoreError:
+        return Path(path).resolve()
+
+
+def _is_same_file(path: str, other: str | None) -> bool:
+    """Whether two sample paths name the same file."""
+    if other is None:
+        return False
+    try:
+        return _resolve_sample(path) == _resolve_sample(other)
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _format_utc_offset(offset: timedelta) -> str:
@@ -137,6 +189,9 @@ class ReportTools:
         self.current_session_id: str | None = None
         self.session_owners: dict[str, str] = {}
         self.current_sessions_by_owner: dict[str, str] = {}
+        # What a report without session_id means once the current session has ended
+        self.last_ended_session_id: str | None = None
+        self.last_ended_by_owner: dict[str, str] = {}
 
         # Email configuration
         self.email_config = email_config or EmailConfig()
@@ -312,10 +367,17 @@ class ReportTools:
 
         session.start()
 
+        warnings: list[str] = []
+
         # Auto-calculate sample hashes
         if sample_path:
             sample_info = await self._extract_sample_info(sample_path)
             session.findings["sample_info"] = sample_info
+            if "error" in sample_info:
+                warnings.append(
+                    f"Sample '{sample_info['filename']}' was not read: {sample_info['error']}. "
+                    "No hashes were recorded for this session."
+                )
 
             # Auto-add hashes to IOC
             for hash_type in ["md5", "sha1", "sha256"]:
@@ -348,6 +410,7 @@ class ReportTools:
             "severity": severity,
             "malware_family": malware_family,
             "message": f"Analysis session started. Use session_id '{session_id}' to track.",
+            "warnings": warnings,
         }
 
     def _resolve_session_id(
@@ -391,6 +454,11 @@ class ReportTools:
 
         session = self.sessions[sid]
         session.end(status)
+        session_owner = self.session_owners.get(sid)
+        if session_owner is None:
+            self.last_ended_session_id = sid
+        else:
+            self.last_ended_by_owner[session_owner] = sid
 
         if summary:
             session.findings["summary"] = summary
@@ -622,11 +690,23 @@ class ReportTools:
     ) -> dict:
         """
         Generate an analysis report.
-        If a session exists, session data is automatically included.
+
+        Session data comes from ``session_id``, else the current session, else the
+        most recently ended one if ``sample_path`` does not name another file.
+
+        ``output_format`` is "markdown" (alias "md") or "json". The Markdown report is
+        always stored; "json" additionally stores and returns its structured form.
         """
         sid = self._resolve_session_id(session_id, owner_id)
-        if owner_id is not None and session_id and sid is None:
+        if session_id and sid not in self.sessions:
             return {"success": False, "error": "No active session found"}
+
+        requested_format = output_format.strip().lower()
+        if requested_format not in ("markdown", "md", "json"):
+            return {
+                "success": False,
+                "error": f"Unsupported output_format: {output_format!r}. Use 'markdown' or 'json'.",
+            }
 
         # 타임스탬프 생성 (서버 시간 기준, 타임존 지정 가능)
         ts = self.get_timestamp_data(tz_name=timezone)
@@ -634,6 +714,9 @@ class ReportTools:
         # 템플릿 로드 (Prevent path traversal)
         template_type = Path(template_type).name
         template_path = self.template_dir / f"{template_type}.md"
+        if not template_path.exists() and template_type in _TEMPLATE_ALIASES:
+            template_type = _TEMPLATE_ALIASES[template_type]
+            template_path = self.template_dir / f"{template_type}.md"
         if not template_path.exists():
             available = [f.stem for f in self.template_dir.glob("*.md")]
             return {
@@ -647,7 +730,6 @@ class ReportTools:
 
         # Basic fields
         fields = {
-            "REPORT_ID": ts["report_id"],
             "DATE": ts["date"],
             "DATE_LONG": ts["date_long"],
             "DATE_SHORT": ts["date_short"],
@@ -675,7 +757,15 @@ class ReportTools:
         }
 
         # Merge session data
+        warnings: list[str] = []
+        if sid is None:
+            sid = self._ended_session_for_report(owner_id, sample_path, warnings)
         session = self.sessions.get(sid) if sid else None
+        if session is None and not sample_path:
+            warnings.append(
+                "No analysis session is attached to this report: it lists no IOCs, "
+                "MITRE techniques or notes."
+            )
 
         if session:
             fields.update(
@@ -696,11 +786,6 @@ class ReportTools:
                 }
             )
 
-            # 세션에서 샘플 정보 가져오기
-            if "sample_info" in session.findings:
-                sample_info = session.findings["sample_info"]
-                fields.update({k.upper(): str(v) for k, v in sample_info.items()})
-
             # IOC 블록 생성
             fields["IOCS_YAML"] = self._format_iocs_yaml(session.iocs)
             fields["IOCS_MARKDOWN"] = self._format_iocs_markdown(session.iocs)
@@ -717,9 +802,11 @@ class ReportTools:
             # 요약
             fields["SUMMARY"] = session.findings.get("summary", "_No summary provided._")
 
-        # 샘플 정보 (세션 없이 직접 지정한 경우)
-        elif sample_path:
+        # 샘플 정보: the session's readable sample wins over an explicitly passed path
+        sample_info = session.findings.get("sample_info") if session else None
+        if sample_path and (sample_info is None or "error" in sample_info):
             sample_info = await self._extract_sample_info(sample_path)
+        if sample_info:
             fields.update({k.upper(): str(v) for k, v in sample_info.items()})
 
         # 커스텀 필드
@@ -745,33 +832,116 @@ class ReportTools:
             "ANALYSIS_START": "N/A",
             "ANALYSIS_END": "N/A",
             "ANALYSIS_DURATION": "N/A",
+            **dict.fromkeys(_SAMPLE_FIELDS, "N/A"),
         }
 
         for key, default in default_values.items():
             if key not in fields:
                 fields[key] = default
 
-        # 템플릿 치환
-        report = template
-        for key, value in fields.items():
-            report = report.replace(f"{{{{{key}}}}}", value)
+        placeholders = set(_PLACEHOLDER_PATTERN.findall(template))
+        if sample_info and "error" in sample_info:
+            warnings.append(
+                f"Sample '{sample_info['filename']}' was not read: {sample_info['error']}. "
+                "Hash and file fields are N/A."
+            )
+        elif not sample_info and placeholders & set(_SAMPLE_FIELDS):
+            warnings.append(
+                "No sample file is attached to this report; hash and file fields are N/A."
+            )
+        unfilled = sorted(placeholders - set(fields) - {"REPORT_ID"})
+        if unfilled:
+            warnings.append(f"Unfilled template placeholders: {', '.join(unfilled)}")
 
-        # 리포트 저장
-        output_path = self.output_dir / f"{ts['report_id']}.md"
-        async with aiofiles.open(output_path, mode="w", encoding="utf-8") as f:
-            await f.write(report)
+        # 템플릿 치환 및 리포트 저장
+        written = await self._write_new_report(template, fields, ts["report_id"])
+        if written is None:
+            return {"success": False, "error": "Could not allocate an unused report ID"}
+        report_id, report, output_path = written
 
-        return {
+        content, content_path = report, output_path
+        if requested_format == "json":
+            from reversecore_mcp.tools.report.converter import markdown_to_json
+
+            content = json_utils.dumps(markdown_to_json(report, report_id), indent=2)
+            content_path = output_path.with_suffix(".json")
+            async with aiofiles.open(content_path, mode="x", encoding="utf-8") as f:
+                await f.write(content)
+
+        result = {
             "success": True,
-            "report_id": ts["report_id"],
-            "path": str(output_path),
+            "report_id": report_id,
+            "path": str(content_path),
             "template": template_type,
             "session_id": sid,
             "generated_at": ts["datetime_full"],
             "timezone": ts["timezone"],
-            "fields_filled": len(fields),
-            "report_content": report,  # 미리보기용
+            "fields_filled": len({"REPORT_ID", *fields}),
+            "output_format": "json" if requested_format == "json" else "markdown",
+            "warnings": warnings,
+            "report_content": content,  # 미리보기용
         }
+        if requested_format == "json":
+            result["markdown_path"] = str(output_path)
+        return result
+
+    def _ended_session_for_report(
+        self, owner_id: str | None, sample_path: str | None, warnings: list[str]
+    ) -> str | None:
+        """Choose the ended session a report without a session_id refers to.
+
+        Args:
+            owner_id: Caller identity; only that caller's sessions are considered.
+            sample_path: Sample the report was requested for, if any.
+            warnings: Receives a note on which session was used or left out.
+
+        Returns:
+            The session ID, or None if no ended session applies.
+        """
+        sid = (
+            self.last_ended_session_id
+            if owner_id is None
+            else self.last_ended_by_owner.get(owner_id)
+        )
+        session = self.sessions.get(sid) if sid else None
+        if session is None:
+            return None
+
+        if sample_path and not _is_same_file(sample_path, session.sample_path):
+            warnings.append(
+                f"Ended session {sid} was not included because it was not started for this "
+                f"sample. Pass session_id='{sid}' to include it."
+            )
+            return None
+
+        warnings.append(
+            f"No session is active; this report uses the most recently ended session {sid} "
+            f"(status: {session.status}). Pass session_id to choose another one."
+        )
+        return sid
+
+    async def _write_new_report(
+        self, template: str, fields: dict[str, str], timestamp_id: str
+    ) -> tuple[str, str, Path] | None:
+        """Render the template under a new report ID, never replacing an existing file.
+
+        Returns:
+            (report_id, report, path), or None if no unused ID was found.
+        """
+        for _ in range(_REPORT_ID_ATTEMPTS):
+            report_id = f"{timestamp_id}-{uuid.uuid4().hex[:8]}"
+            report = template
+            for key, value in {"REPORT_ID": report_id, **fields}.items():
+                report = report.replace(f"{{{{{key}}}}}", value)
+
+            output_path = self.output_dir / f"{report_id}.md"
+            try:
+                async with aiofiles.open(output_path, mode="x", encoding="utf-8") as f:
+                    await f.write(report)
+            except FileExistsError:
+                continue
+            return report_id, report, output_path
+        return None
 
     async def list_templates(self) -> dict:
         """List available templates"""
@@ -1043,16 +1213,18 @@ class ReportTools:
         file_size = 0
         first_chunk = b""
 
-        async with aiofiles.open(path, mode="rb") as f:
-            while chunk := await f.read(64 * 1024):  # 64KB chunks
-                if not first_chunk:
-                    first_chunk = chunk
-                file_size += len(chunk)
-                md5_hash.update(chunk)
-                sha1_hash.update(chunk)
-                sha256_hash.update(chunk)
-
-        stat = path.stat()
+        try:
+            async with aiofiles.open(path, mode="rb") as f:
+                while chunk := await f.read(64 * 1024):  # 64KB chunks
+                    if not first_chunk:
+                        first_chunk = chunk
+                    file_size += len(chunk)
+                    md5_hash.update(chunk)
+                    sha1_hash.update(chunk)
+                    sha256_hash.update(chunk)
+            stat = path.stat()
+        except OSError as exc:
+            return {"filename": path.name, "error": f"File could not be read: {exc.strerror}"}
 
         info = {
             "filename": path.name,
@@ -1211,11 +1383,7 @@ def get_report_tools(
                 # 이메일 설정 로드
                 email_config = EmailConfig.from_env()
 
-                # Resolve templates directory relative to package root if default
-                default_tmpl = Path(__file__).resolve().parents[3] / "templates" / "reports"
-                resolved_template_dir = template_dir or (
-                    default_tmpl if default_tmpl.exists() else Path("templates/reports")
-                )
+                resolved_template_dir = template_dir or default_template_dir()
 
                 # Output directory defaults to workspace reports directory
                 from reversecore_mcp.core.security import get_workspace_config

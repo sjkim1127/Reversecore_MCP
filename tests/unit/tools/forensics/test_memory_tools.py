@@ -42,9 +42,9 @@ def vol_pslist_json():
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_memory_list_symbols_success(tmp_dump):
-    """Happy path: vol --info returns symbol table information."""
+    """Happy path: isfinfo returns symbol table information."""
     mock_result = MagicMock()
-    mock_result.stdout = "Available symbols:\n  windows.ntkrnlmp\n  linux.vmlinux\n"
+    mock_result.stdout = '[{"URI": "file:///symbols/linux/vmlinux.json.xz", "__children": []}]'
     mock_result.stderr = ""
     mock_result.returncode = 0
 
@@ -140,7 +140,10 @@ async def test_memory_analyze_preserves_explicit_os_namespace(tmp_dump, plugin):
 
     assert result.status == "success"
     assert result.data["plugin"] == plugin
-    mock_run.assert_awaited_once_with(str(Path(tmp_dump)), plugin, None, global_args=None)
+    output_dir = mock_run.await_args.kwargs["global_args"][1]
+    mock_run.assert_awaited_once_with(
+        str(Path(tmp_dump)), plugin, None, global_args=["-o", output_dir]
+    )
 
 
 @pytest.mark.unit
@@ -478,11 +481,17 @@ async def test_memory_vol3_errors(tmp_dump):
     # Non-zero exit code with stdout (partial output warning)
     mock_res = MagicMock()
     mock_res.returncode = 1
-    mock_res.stdout = "[]"
+    mock_res.stdout = '[{"PID": 4}]'
     mock_res.stderr = "symbol pack warning"
     with patch("subprocess.run", return_value=mock_res):
         res = _run_vol3(tmp_dump, "windows.pslist")
-        assert res == {"rows": [], "plugin": "windows.pslist"}
+        assert res == {"rows": [{"PID": 4}], "plugin": "windows.pslist", "partial_output": True}
+
+    # A failed run with no rows found nothing out: it is an error, not an empty result
+    mock_res.stdout = "[]"
+    with patch("subprocess.run", return_value=mock_res):
+        with pytest.raises(RuntimeError, match="Volatility3 error"):
+            _run_vol3(tmp_dump, "windows.pslist")
 
     # Non-zero exit code without stdout (RuntimeError)
     mock_res = MagicMock()
@@ -500,8 +509,8 @@ async def test_memory_vol3_errors(tmp_dump):
     mock_res.stdout = "   "
     mock_res.stderr = ""
     with patch("subprocess.run", return_value=mock_res):
-        res = _run_vol3(tmp_dump, "windows.pslist")
-        assert res == {"rows": [], "plugin": "windows.pslist"}
+        with pytest.raises(RuntimeError, match="no output"):
+            _run_vol3(tmp_dump, "windows.pslist")
 
     # JSONDecodeError (fallback to raw output)
     mock_res = MagicMock()

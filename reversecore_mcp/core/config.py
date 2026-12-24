@@ -12,8 +12,13 @@ Environment Variables:
     LOG_FORMAT: Log format - "human" or "json" (default: human)
     REVERSECORE_STRUCTURED_ERRORS: Enable structured error responses (default: false)
     REVERSECORE_RATE_LIMIT: Rate limit per minute (default: 60)
+    REVERSECORE_MCP_RATE_LIMIT: Rate limit per minute for /mcp
+        (default: 10 times REVERSECORE_RATE_LIMIT)
+    MCP_ALLOWED_HOSTS: Comma-separated host names, besides loopback, accepted in the
+        Host header when no MCP_API_KEY is set
     REVERSECORE_LIEF_MAX_FILE_SIZE: Max file size for LIEF parsing (default: 1GB)
-    MCP_TRANSPORT: Transport mode - "stdio" or "http" (default: stdio)
+    MCP_TRANSPORT: Transport mode - "stdio", "http", "streamable-http" or "sse"
+        (default: stdio)
     REVERSECORE_DEFAULT_TOOL_TIMEOUT: Default timeout in seconds (default: 120)
     REVERSECORE_R2_POOL_SIZE: Radare2 connection pool size (default: 3)
     REVERSECORE_R2_POOL_TIMEOUT: Radare2 pool connection timeout (default: 30)
@@ -47,6 +52,8 @@ class TransportMode(str, Enum):
 
     STDIO = "stdio"
     HTTP = "http"
+    STREAMABLE_HTTP = "streamable-http"
+    SSE = "sse"
 
 
 class Settings(BaseSettings):
@@ -116,6 +123,13 @@ class Settings(BaseSettings):
         le=1000,
         description="Rate limit (requests per minute)",
     )
+    mcp_rate_limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=10_000,
+        alias="REVERSECORE_MCP_RATE_LIMIT",
+        description="Rate limit for /mcp (requests per minute); 10x rate_limit if unset",
+    )
 
     # File size limits
     max_output_size: int = Field(
@@ -172,6 +186,14 @@ class Settings(BaseSettings):
         alias="MCP_PORT",
         description="Port to bind HTTP server to",
     )
+    allowed_hosts: str = Field(
+        default="",
+        alias="MCP_ALLOWED_HOSTS",
+        description=(
+            "Comma-separated host names, besides loopback, accepted in the Host header "
+            "when no API key is configured"
+        ),
+    )
 
     file_retention_minutes: int = Field(
         default=1440,  # 24 hours
@@ -191,7 +213,7 @@ class Settings(BaseSettings):
     mcp_transport: TransportMode = Field(
         default=TransportMode.STDIO,
         alias="MCP_TRANSPORT",
-        description="MCP transport mode: 'stdio' or 'http'",
+        description="MCP transport mode: 'stdio', 'http', 'streamable-http' or 'sse'",
     )
 
     # Timeout configuration
@@ -377,6 +399,21 @@ class Settings(BaseSettings):
         if v not in valid_levels:
             raise ValueError(f"Invalid log level: {v}. Must be one of {valid_levels}")
         return v
+
+    @field_validator("sandbox_mode")
+    @classmethod
+    def validate_sandbox_mode(cls, v: str) -> str:
+        """Normalize the sandbox mode so that a typo stops the server at startup.
+
+        An empty value means ``auto``.
+        """
+        mode = v.strip().lower() or "auto"
+        valid_modes = ("auto", "host", "container", "disabled")
+        if mode not in valid_modes:
+            raise ValueError(
+                f"Invalid sandbox mode: {v!r}. Must be one of {', '.join(valid_modes)}"
+            )
+        return mode
 
     @field_validator("workspace", mode="before")
     @classmethod
@@ -568,6 +605,14 @@ class Config:
     @property
     def rate_limit(self) -> int:
         return self._settings.rate_limit
+
+    @property
+    def mcp_rate_limit(self) -> int:
+        return self._settings.mcp_rate_limit or self._settings.rate_limit * 10
+
+    @property
+    def allowed_hosts(self) -> tuple[str, ...]:
+        return tuple(h.strip() for h in self._settings.allowed_hosts.split(",") if h.strip())
 
     @property
     def lief_max_file_size(self) -> int:

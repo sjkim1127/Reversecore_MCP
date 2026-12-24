@@ -1,7 +1,7 @@
 """Process virtual memory dumper and runtime unpacker.
 
 Provides memory dumping of live processes or spawned binaries:
-- Inspects virtual memory segment mappings (/proc/<pid>/maps on Linux, vmmap fallback)
+- Inspects virtual memory segment mappings (/proc/<pid>/maps; Linux only)
 - Extracts executable (RX / RWX) code segments after runtime unpacking/decryption loops
 - Calculates entropy and SHA256 of extracted segments to verify unpacking status
 - Supports simultaneous network PCAP logging during unpacking execution
@@ -44,6 +44,51 @@ _MAX_SEGMENT_BYTES = 64 * 1024 * 1024
 _MAX_TOTAL_DUMP_BYTES = 512 * 1024 * 1024
 _MAX_SEGMENTS = 256
 _READ_CHUNK = 1024 * 1024
+
+_VALID_FILTERS = ("rwx", "rx", "all")
+# Executable or special mappings that the kernel adds to every process
+_KERNEL_MAPPINGS = frozenset(
+    {"[vdso]", "[vsyscall]", "[vvar]", "[sigpage]", "[vectors]", "[uprobes]"}
+)
+
+
+def _proc_maps_supported() -> bool:
+    """Whether this platform exposes process memory maps through /proc."""
+    return Path("/proc/self/maps").exists()
+
+
+def _read_proc_maps(pid: int) -> str:
+    """Return the raw memory map of a process."""
+    return Path(f"/proc/{pid}/maps").read_text(encoding="utf-8", errors="replace")
+
+
+def _matches_filter(segment: dict[str, Any], perm_filter: str) -> bool:
+    """Whether a mapping is selected by ``filter_permissions``."""
+    perms = segment["permissions"]
+    if segment["size_bytes"] <= 0 or "r" not in perms:
+        return False
+    if perm_filter == "rwx":
+        return "w" in perms and "x" in perms
+    if perm_filter == "rx":
+        return "x" in perms
+    return not any(tag in segment["pathname"] for tag in ("[vvar]", "[vdso]"))
+
+
+def _is_unpacked_candidate(permissions: str, pathname: str) -> bool:
+    """Executable memory that a loader would not produce from a file on disk.
+
+    Writable code, or code with no file behind it (anonymous, heap, stack, memfd or a
+    deleted file). Ordinary program and library text is file-backed and read-only.
+    """
+    if "x" not in permissions or pathname in _KERNEL_MAPPINGS:
+        return False
+    if "w" in permissions:
+        return True
+    return (
+        not pathname.startswith("/")
+        or pathname.startswith("/memfd:")
+        or pathname.endswith(" (deleted)")
+    )
 
 
 def _calculate_entropy(data: bytes) -> float:
@@ -154,6 +199,10 @@ async def dump_process_memory(
     producing clean binary dumps ready for Fission or decompiler restoration.
     Optionally logs real-time network packets to PCAP during the unpacking window.
 
+    Requires Linux ``/proc``. The tool returns an error, never a copy of the file on
+    disk, when no memory could be read: UNSUPPORTED_PLATFORM (the sample is not
+    executed), PROCESS_EXITED, NO_MATCHING_SEGMENTS or MEMORY_READ_FAILED.
+
     Args:
         file_path: Absolute or workspace-relative path to the target binary.
         arguments: Optional command-line arguments to pass to the binary.
@@ -174,6 +223,19 @@ async def dump_process_memory(
     validated_path = validate_file_path(file_path)
     if output_name:
         validate_output_name(output_name)
+    perm_filter = filter_permissions.strip().lower()
+    if perm_filter not in _VALID_FILTERS:
+        return failure(
+            "VALIDATION_ERROR",
+            f"Unknown filter_permissions '{filter_permissions}'. Use 'rwx', 'rx' or 'all'.",
+        )
+    if not _proc_maps_supported():
+        return failure(
+            "UNSUPPORTED_PLATFORM",
+            "Process memory can only be read through Linux /proc, which is not available "
+            "here. The sample was not executed and nothing was dumped.",
+            hint="Run the server on Linux, for example from its Docker image.",
+        )
     workspace = get_workspace_config().workspace.resolve()
     dump_dir = workspace / "dumps"
     dump_dir.mkdir(parents=True, exist_ok=True)
@@ -219,6 +281,7 @@ async def dump_process_memory(
         proc = await asyncio.create_subprocess_exec(
             str(exec_path),
             *args_list,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=str(workspace),
@@ -234,7 +297,8 @@ async def dump_process_memory(
 
     pid = proc.pid
     dumped_files: list[dict[str, Any]] = []
-    maps_summary: list[dict[str, Any]] = []
+    segments: list[dict[str, Any]] = []
+    matched: list[dict[str, Any]] = []
 
     try:
         # Wait for dynamic unpacking loop
@@ -247,100 +311,51 @@ async def dump_process_memory(
         except (ProcessLookupError, PermissionError):
             logger.debug(f"Could not SIGSTOP process {pid}; proceeding to memory extraction.")
 
-        # Check Linux /proc/<pid>/maps
-        proc_maps_file = Path(f"/proc/{pid}/maps")
-        perm_filter = filter_permissions.strip().lower()
+        try:
+            segments = _parse_proc_maps(_read_proc_maps(pid))
+        except OSError as exc:
+            logger.debug(f"Failed to read /proc/{pid}/maps: {exc}")
 
-        if proc_maps_file.exists():
-            try:
-                maps_content = proc_maps_file.read_text(encoding="utf-8", errors="replace")
-                all_segments = _parse_proc_maps(maps_content)
-            except Exception as exc:
-                logger.debug(f"Failed to read /proc/{pid}/maps: {exc}")
-                all_segments = []
+        matched = [seg for seg in segments if _matches_filter(seg, perm_filter)]
+        total_dumped = 0
+        for seg in matched:
+            if len(dumped_files) >= _MAX_SEGMENTS or total_dumped >= _MAX_TOTAL_DUMP_BYTES:
+                break
+            perms = seg["permissions"]
 
-            total_dumped = 0
-            # Filter target segments
-            for seg in all_segments:
-                if len(dumped_files) >= _MAX_SEGMENTS or total_dumped >= _MAX_TOTAL_DUMP_BYTES:
-                    break
-                perms = seg["permissions"]
-                include = False
-                if perm_filter == "rwx":
-                    include = "r" in perms and "w" in perms and "x" in perms
-                elif perm_filter == "rx":
-                    include = "r" in perms and "x" in perms
-                elif perm_filter == "all":
-                    include = "r" in perms and not any(
-                        tag in seg["pathname"] for tag in ("[vvar]", "[vdso]")
-                    )
-
-                if include and seg["size_bytes"] > 0:
-                    maps_summary.append(
-                        {
-                            "start": seg["start"],
-                            "end": seg["end"],
-                            "size_bytes": seg["size_bytes"],
-                            "permissions": perms,
-                            "pathname": seg["pathname"],
-                        }
-                    )
-
-                    # Read bytes from /proc/<pid>/mem
-                    budget = min(_MAX_SEGMENT_BYTES, _MAX_TOTAL_DUMP_BYTES - total_dumped)
-                    raw_bytes = await asyncio.to_thread(
-                        _dump_linux_segment, pid, seg["start_addr"], seg["size_bytes"], budget
-                    )
-                    if raw_bytes:
-                        total_dumped += len(raw_bytes)
-                        base_tag = output_name or f"{validated_path.stem}_dump"
-                        dump_filename = f"{base_tag}_{seg['start']}_{perms.replace('-', '')}.bin"
-                        dump_path = dump_dir / dump_filename
-                        entropy, sha = await asyncio.to_thread(_write_segment, dump_path, raw_bytes)
-
-                        dumped_files.append(
-                            {
-                                "file_name": dump_filename,
-                                "file_path": str(dump_path),
-                                "start_address": f"0x{seg['start']}",
-                                "end_address": f"0x{seg['end']}",
-                                "size_bytes": len(raw_bytes),
-                                "permissions": perms,
-                                "entropy": entropy,
-                                "sha256": sha,
-                                "is_rwx": "w" in perms and "x" in perms,
-                            }
-                        )
-
-        # Fallback if no segments could be extracted directly (e.g. macOS, Yama ptrace_scope, or container sandbox)
-        if not dumped_files:
-            logger.debug(
-                f"Direct memory mapping yielded 0 segments for pid {pid}. Creating fallback image dump."
+            # Read bytes from /proc/<pid>/mem
+            budget = min(_MAX_SEGMENT_BYTES, _MAX_TOTAL_DUMP_BYTES - total_dumped)
+            raw_bytes = await asyncio.to_thread(
+                _dump_linux_segment, pid, seg["start_addr"], seg["size_bytes"], budget
             )
-            with validated_path.open("rb") as handle:
-                raw_data = handle.read(_MAX_SEGMENT_BYTES)
+            if not raw_bytes:
+                continue
+            total_dumped += len(raw_bytes)
             base_tag = output_name or f"{validated_path.stem}_dump"
-            dump_filename = f"{base_tag}_snapshot.bin"
+            dump_filename = f"{base_tag}_{seg['start']}_{perms.replace('-', '')}.bin"
             dump_path = dump_dir / dump_filename
-            entropy, sha = await asyncio.to_thread(_write_segment, dump_path, raw_data)
+            entropy, sha = await asyncio.to_thread(_write_segment, dump_path, raw_bytes)
 
             dumped_files.append(
                 {
                     "file_name": dump_filename,
                     "file_path": str(dump_path),
-                    "start_address": "0x400000",
-                    "end_address": hex(0x400000 + len(raw_data)),
-                    "size_bytes": len(raw_data),
-                    "permissions": "r-xp",
+                    "start_address": f"0x{seg['start']}",
+                    "end_address": f"0x{seg['end']}",
+                    "size_bytes": len(raw_bytes),
+                    "permissions": perms,
+                    "pathname": seg["pathname"],
                     "entropy": entropy,
                     "sha256": sha,
-                    "is_rwx": False,
+                    "is_rwx": "w" in perms and "x" in perms,
                 }
             )
 
     finally:
         # Cleanly terminate and collect process
         if proc:
+            if proc.stdin:
+                proc.stdin.close()
             _kill_process_group(pid)
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)
@@ -351,9 +366,37 @@ async def dump_process_memory(
         if pcap_recorder:
             pcap_summary = pcap_recorder.stop()
 
+    if not dumped_files:
+        details: dict[str, Any] = {"filter_permissions": perm_filter, "pid": pid}
+        if pcap_summary:
+            details["pcap_capture"] = pcap_summary
+        # We end a live process with SIGKILL, so any other status means it left first
+        if not segments and proc.returncode != -signal.SIGKILL:
+            return failure(
+                "PROCESS_EXITED",
+                f"'{validated_path.name}' exited (code {proc.returncode}) before its memory "
+                "could be read. Nothing was dumped.",
+                hint="Lower wait_ms or pass arguments/input that keep the process running.",
+                **details,
+            )
+        if segments and not matched:
+            return failure(
+                "NO_MATCHING_SEGMENTS",
+                f"None of the {len(segments)} mapping(s) of '{validated_path.name}' matches "
+                f"filter_permissions='{perm_filter}'. Nothing was dumped.",
+                hint="Try filter_permissions='rx' or 'all', or a different wait_ms.",
+                **details,
+            )
+        return failure(
+            "MEMORY_READ_FAILED",
+            f"The memory of '{validated_path.name}' could not be read. Nothing was dumped.",
+            hint="Check ptrace permissions (Yama ptrace_scope, CAP_SYS_PTRACE).",
+            **details,
+        )
+
     # Assessment of unpacked state
     unpacked_candidates = [
-        f for f in dumped_files if f.get("is_rwx") or f.get("entropy", 0.0) < 6.8
+        f for f in dumped_files if _is_unpacked_candidate(f["permissions"], f["pathname"])
     ]
 
     report: dict[str, Any] = {
@@ -362,28 +405,30 @@ async def dump_process_memory(
         "pid": pid,
         "filter_permissions": perm_filter,
         "wait_ms": wait_ms,
+        "matched_segments": len(matched),
         "total_dumped_segments": len(dumped_files),
         "dumped_files": dumped_files,
         "unpacked_code_detected": len(unpacked_candidates) > 0,
         "fission_pipeline_ready": True,
-        "fission_recommended_command": (
-            f"fission decomp {dumped_files[0]['file_path']}"
-            if dumped_files
-            else "No segments dumped"
-        ),
+        "fission_recommended_command": f"fission decomp {dumped_files[0]['file_path']}",
     }
-
-    if pcap_summary:
-        report["pcap_capture"] = pcap_summary
 
     msg = (
         f"Dumped {len(dumped_files)} memory segment(s) from '{validated_path.name}'. "
         f"Unpacked code candidates: {len(unpacked_candidates)}."
     )
+    warnings: list[str] = []
+    if len(dumped_files) < len(matched):
+        warnings.append(
+            f"{len(matched) - len(dumped_files)} of {len(matched)} matching segment(s) were "
+            "not dumped (unreadable or over the dump limits)."
+        )
     if pcap_summary:
-        msg += f" Logged PCAP ({pcap_summary['total_packets']} pkts)."
+        report["pcap_capture"] = pcap_summary
+        if pcap_summary.get("capture_status") == "captured":
+            msg += f" Logged PCAP ({pcap_summary['total_packets']} pkts)."
+        else:
+            warnings.append(f"Network capture failed: {pcap_summary.get('permission_warning')}")
+            msg += " Network capture was not available."
 
-    return success(
-        data=report,
-        message=msg,
-    )
+    return success(data=report, message=msg, warnings=warnings)

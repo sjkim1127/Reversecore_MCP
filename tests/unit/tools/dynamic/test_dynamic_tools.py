@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
 from reversecore_mcp.core.result import ToolResult
+from reversecore_mcp.tools.dynamic import memory_dumper, network_capture
 from reversecore_mcp.tools.dynamic.memory_dumper import dump_process_memory
 from reversecore_mcp.tools.dynamic.network_capture import (
     _summarize_packets,
@@ -42,6 +45,41 @@ def mock_exec_binary(workspace_dir):
     sample.write_text(content)
     sample.chmod(0o755)
     return sample
+
+
+@pytest.fixture
+def proc_memory(monkeypatch):
+    """Real /proc on Linux; a stand-in elsewhere, where memory cannot be read."""
+    if memory_dumper._proc_maps_supported():
+        return
+    maps = "00400000-00401000 r-xp 00000000 08:01 11 /usr/bin/sample\n"
+    monkeypatch.setattr(memory_dumper, "_proc_maps_supported", lambda: True)
+    monkeypatch.setattr(memory_dumper, "_read_proc_maps", lambda pid: maps)
+    monkeypatch.setattr(memory_dumper, "_dump_linux_segment", lambda *a: b"\x90" * 64)
+
+
+class _IdleSniffer:
+    """A capture that starts and sees no traffic, without raw socket privileges."""
+
+    running = True
+    results: list = []
+
+    def __init__(self, **kwargs):
+        pass
+
+    def start(self):
+        pass
+
+    def stop(self):
+        self.running = False
+
+
+class _IdleScapy:
+    AsyncSniffer = _IdleSniffer
+
+    @staticmethod
+    def wrpcap(path, packets):
+        Path(path).write_bytes(b"pcap")
 
 
 @pytest.mark.asyncio
@@ -107,7 +145,7 @@ async def test_trace_execution_with_pcap_and_seccomp(mock_exec_binary, patched_w
 
 
 @pytest.mark.asyncio
-async def test_dump_process_memory_basic(mock_exec_binary, patched_workspace_config):
+async def test_dump_process_memory_basic(mock_exec_binary, patched_workspace_config, proc_memory):
     """Test dump_process_memory spawns, inspects, and creates dump segments."""
     res = await dump_process_memory(
         str(mock_exec_binary),
@@ -130,7 +168,9 @@ async def test_dump_process_memory_basic(mock_exec_binary, patched_workspace_con
 
 
 @pytest.mark.asyncio
-async def test_dump_process_memory_with_pcap(mock_exec_binary, patched_workspace_config):
+async def test_dump_process_memory_with_pcap(
+    mock_exec_binary, patched_workspace_config, proc_memory
+):
     """Test dump_process_memory with PCAP logging."""
     res = await dump_process_memory(
         str(mock_exec_binary),
@@ -155,8 +195,9 @@ async def test_dump_process_memory_invalid_path(patched_workspace_config):
 
 
 @pytest.mark.asyncio
-async def test_capture_network_traffic_basic(patched_workspace_config):
+async def test_capture_network_traffic_basic(patched_workspace_config, monkeypatch):
     """Test capture_network_traffic creates a PCAP file and returns summary."""
+    monkeypatch.setattr(network_capture, "_get_scapy", lambda: _IdleScapy)
     res = await capture_network_traffic(duration_seconds=1)
     assert isinstance(res, ToolResult)
     assert res.status == "success"
@@ -256,10 +297,20 @@ async def test_generate_api_hook_library_basic(patched_workspace_config):
     assert "fopen" in data["supported_apis"]
 
 
+@pytest.mark.skipif(
+    not (shutil.which("clang") or shutil.which("gcc")), reason="C compiler required"
+)
 @pytest.mark.asyncio
-async def test_trace_execution_with_api_hooking(mock_exec_binary, patched_workspace_config):
+async def test_trace_execution_with_api_hooking(workspace_dir, patched_workspace_config):
     """Test trace execution with api_hooking flag enabled."""
-    res = await trace_execution(str(mock_exec_binary), api_hooking=True, timeout=5)
+    # A locally built binary: system shells may be SIP-protected and never load the hook
+    source = workspace_dir / "prog.c"
+    source.write_text("int main(void) { return 0; }\n")
+    binary = workspace_dir / "prog"
+    compiler = shutil.which("clang") or shutil.which("gcc")
+    subprocess.run([compiler, str(source), "-o", str(binary)], check=True)
+
+    res = await trace_execution(str(binary), api_hooking=True, timeout=5)
     assert res.status == "success"
     data = res.data
     assert "api_activity" in data

@@ -50,49 +50,59 @@ class TriageBenchmarkRunner:
             resolved_path = target_path
 
         try:
-            if self.mock_mode or not resolved_path.exists():
+            if self.mock_mode:
                 return self._evaluate_mock(ground_truth, start_time)
+            if not resolved_path.exists():
+                return self._not_evaluated(
+                    ground_truth, resolved_path, start_time, "SKIPPED", "Fixture file not found"
+                )
 
             return await asyncio.wait_for(
                 self._evaluate_live(ground_truth, resolved_path, start_time),
                 timeout=float(self.timeout_seconds),
             )
         except asyncio.TimeoutError:
-            elapsed = round(time.perf_counter() - start_time, 3)
-            return TriageTargetResult(
-                target_id=ground_truth.target_id,
-                target_file=str(resolved_path),
-                status="TIMEOUT",
-                latency_seconds=elapsed,
-                format_matched=False,
-                arch_matched=False,
-                mitigations_accuracy_pct=0.0,
-                dangerous_apis_recall_pct=0.0,
-                cwe_candidates_found=[],
-                cwe_matched=False,
-                risk_level_predicted="UNKNOWN",
-                risk_level_matched=False,
-                estimated_tokens=0,
-                error_message=f"Timeout after {self.timeout_seconds}s",
+            return self._not_evaluated(
+                ground_truth,
+                resolved_path,
+                start_time,
+                "TIMEOUT",
+                f"Timeout after {self.timeout_seconds}s",
             )
         except Exception as exc:
-            elapsed = round(time.perf_counter() - start_time, 3)
-            return TriageTargetResult(
-                target_id=ground_truth.target_id,
-                target_file=str(resolved_path),
-                status="ERROR",
-                latency_seconds=elapsed,
-                format_matched=False,
-                arch_matched=False,
-                mitigations_accuracy_pct=0.0,
-                dangerous_apis_recall_pct=0.0,
-                cwe_candidates_found=[],
-                cwe_matched=False,
-                risk_level_predicted="UNKNOWN",
-                risk_level_matched=False,
-                estimated_tokens=0,
-                error_message=f"{type(exc).__name__}: {exc}",
+            return self._not_evaluated(
+                ground_truth,
+                resolved_path,
+                start_time,
+                "ERROR",
+                f"{type(exc).__name__}: {exc}",
             )
+
+    def _not_evaluated(
+        self,
+        ground_truth: TriageGroundTruth,
+        target_path: Path,
+        start_time: float,
+        status: str,
+        message: str,
+    ) -> TriageTargetResult:
+        """Result of a target that produced no output to score."""
+        return TriageTargetResult(
+            target_id=ground_truth.target_id,
+            target_file=str(target_path),
+            status=status,
+            latency_seconds=round(time.perf_counter() - start_time, 3),
+            format_matched=False,
+            arch_matched=False,
+            mitigations_accuracy_pct=0.0,
+            dangerous_apis_recall_pct=0.0,
+            cwe_candidates_found=[],
+            cwe_matched=False,
+            risk_level_predicted="UNKNOWN",
+            risk_level_matched=False,
+            estimated_tokens=0,
+            error_message=message,
+        )
 
     async def _evaluate_live(
         self,
@@ -105,18 +115,51 @@ class TriageBenchmarkRunner:
             triage_incident,
         )
 
-        output_data: dict[str, Any] = {}
         if ground_truth.category == "incident_pcap":
             res = await triage_incident(str(target_path), artifact_type="pcap")
-            if res.status == "success" and res.data:
-                output_data = res.data
         else:
             res = await analyze_binary(str(target_path), goal="triage")
-            if res.status == "success" and res.data:
-                output_data = res.data
+
+        if res.status != "success" or not res.data:
+            reason = getattr(res, "message", None) or "no data returned"
+            return self._not_evaluated(
+                ground_truth, target_path, start_time, "ERROR", f"Triage tool failed: {reason}"
+            )
 
         elapsed = round(time.perf_counter() - start_time, 3)
-        return self._score_output(ground_truth, target_path, output_data, elapsed)
+        result = self._score_output(
+            ground_truth, target_path, self._normalize_tool_output(res.data), elapsed
+        )
+        result.details["execution_mode"] = "live"
+        return result
+
+    @staticmethod
+    def _normalize_tool_output(data: dict[str, Any]) -> dict[str, Any]:
+        """Map the analyze_binary / triage_incident output onto the scored keys.
+
+        Values the tool did not report stay absent.
+        """
+        output = dict(data)
+        file_info = data.get("file")
+        if isinstance(file_info, dict):
+            output.setdefault("format", file_info.get("format", ""))
+            output.setdefault("architecture", file_info.get("architecture", ""))
+        if data.get("artifact_type"):
+            output.setdefault("format", data["artifact_type"])
+        if data.get("overall_severity"):
+            output.setdefault("risk_level", data["overall_severity"])
+
+        apis = [a for a in data.get("dangerous_apis", []) if isinstance(a, dict)]
+        if apis:
+            output.setdefault(
+                "dangerous_calls",
+                [
+                    {"function": a.get("matched_api") or a.get("function", ""), "cwe": a.get("cwe")}
+                    for a in apis
+                ],
+            )
+            output.setdefault("cwe_candidates", sorted({a["cwe"] for a in apis if a.get("cwe")}))
+        return output
 
     def _evaluate_mock(
         self,
@@ -137,6 +180,7 @@ class TriageBenchmarkRunner:
                 "overall_risk": ground_truth.expected_risk_level,
             },
         }
+        simulated_data["execution_mode"] = "mock"
         return self._score_output(
             ground_truth,
             Path(ground_truth.target_file),
@@ -172,7 +216,8 @@ class TriageBenchmarkRunner:
         if ground_truth.expected_mitigations:
             matches = 0
             for k, v in ground_truth.expected_mitigations.items():
-                if bool(pred_mitigations.get(k)) == bool(v):
+                # A mitigation the tool did not report matches nothing, "False" included
+                if k in pred_mitigations and bool(pred_mitigations[k]) == bool(v):
                     matches += 1
             mitig_acc = round((matches / len(ground_truth.expected_mitigations)) * 100.0, 1)
         else:
@@ -199,7 +244,7 @@ class TriageBenchmarkRunner:
 
         # 5. Risk Level Match
         risk_info = output.get("risk_assessment", {})
-        pred_risk = str(risk_info.get("overall_risk", output.get("risk_level", "MEDIUM"))).upper()
+        pred_risk = str(risk_info.get("overall_risk", output.get("risk_level", "UNKNOWN"))).upper()
         risk_matched = pred_risk == ground_truth.expected_risk_level.upper()
 
         # Token estimation (rule of thumb: ~4 chars per token)
@@ -239,38 +284,26 @@ class TriageBenchmarkRunner:
             results.append(res)
 
         total_targets = len(targets)
+        skipped_count = sum(1 for r in results if r.status == "SKIPPED")
+        simulated_count = sum(1 for r in results if r.details.get("execution_mode") == "mock")
+        # Rates and averages cover only targets that were actually evaluated or attempted
+        results_scored = [r for r in results if r.status != "SKIPPED"]
+        scored = len(results_scored)
         success_count = sum(1 for r in results if r.status == "SUCCESS")
         error_count = sum(1 for r in results if r.status in ("ERROR", "TIMEOUT"))
 
+        def mean(values: list[float]) -> float:
+            return round(sum(values) / scored, 1) if scored else 0.0
+
         avg_lat = (
-            round(sum(r.latency_seconds for r in results) / total_targets, 3)
-            if total_targets
-            else 0.0
+            round(sum(r.latency_seconds for r in results_scored) / scored, 3) if scored else 0.0
         )
-        avg_mitig = (
-            round(sum(r.mitigations_accuracy_pct for r in results) / total_targets, 1)
-            if total_targets
-            else 0.0
-        )
-        avg_api = (
-            round(sum(r.dangerous_apis_recall_pct for r in results) / total_targets, 1)
-            if total_targets
-            else 0.0
-        )
-        cwe_rate = (
-            round((sum(1 for r in results if r.cwe_matched) / total_targets) * 100.0, 1)
-            if total_targets
-            else 0.0
-        )
-        risk_rate = (
-            round((sum(1 for r in results if r.risk_level_matched) / total_targets) * 100.0, 1)
-            if total_targets
-            else 0.0
-        )
-        avg_tokens = (
-            sum(r.estimated_tokens for r in results) // total_targets if total_targets else 0
-        )
-        acc_pct = round((success_count / total_targets) * 100.0, 1) if total_targets else 0.0
+        avg_mitig = mean([r.mitigations_accuracy_pct for r in results_scored])
+        avg_api = mean([r.dangerous_apis_recall_pct for r in results_scored])
+        cwe_rate = mean([100.0 if r.cwe_matched else 0.0 for r in results_scored])
+        risk_rate = mean([100.0 if r.risk_level_matched else 0.0 for r in results_scored])
+        avg_tokens = sum(r.estimated_tokens for r in results_scored) // scored if scored else 0
+        acc_pct = round((success_count / scored) * 100.0, 1) if scored else 0.0
 
         total_duration = round(time.perf_counter() - start_time, 3)
 
@@ -287,4 +320,6 @@ class TriageBenchmarkRunner:
             avg_estimated_tokens=avg_tokens,
             target_results=results,
             total_duration_seconds=total_duration,
+            skipped_count=skipped_count,
+            simulated_count=simulated_count,
         )

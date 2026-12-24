@@ -12,8 +12,14 @@ from typing import Annotated, Any
 from pydantic import Field
 
 from reversecore_mcp.core.case_state import (
+    AnalysisPhase,
     CaseState,
+    HypothesisStatus,
+    TargetPriority,
+    TargetStatus,
+    case_lock,
     get_case_state_manager,
+    require_choice,
 )
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
@@ -26,6 +32,47 @@ from reversecore_mcp.core.next_tool_hints import NextToolHint
 from reversecore_mcp.core.result import ToolResult, failure, success
 
 logger = get_logger(__name__)
+
+_FUNCTION_KINDS = frozenset({"function", "diff", "patch"})
+
+
+def _require_field(operation: dict[str, Any], key: str, label: str) -> str:
+    """Return a required text field of a case operation."""
+    value = operation.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{label} requires a non-empty '{key}'.")
+    return value
+
+
+def _resume_hint(case_id: str, target: dict[str, Any], sample_path: str) -> NextToolHint:
+    """Suggest a call that inspects the top target of a resumed case."""
+    name = target.get("target", "")
+    kind = (target.get("kind") or "function").lower()
+    next_step = (target.get("expected_next_step") or "").lower()
+
+    if "taint" in next_step:
+        tool = "taint_trace"
+        args: dict[str, Any] = {"file_path": sample_path}
+    elif kind == "import":
+        tool = "analyze_xrefs"
+        args = {"file_path": sample_path, "address": name}
+    elif kind not in _FUNCTION_KINDS:
+        tool = "plan_next_analysis_targets"
+        args = {"case_id": case_id}
+    elif "disasm" in next_step or "disassem" in next_step:
+        tool = "Radare2_disassemble_function"
+        args = {"file_path": sample_path, "address": name}
+    else:
+        tool = "r2_decompile"
+        args = {"file_path": sample_path, "function_address": name}
+
+    return {
+        "tool": tool,
+        "reason": f"Inspect top priority target '{name}': {target.get('reason') or 'deep inspection'}",
+        "confidence": "high",
+        "suggested_args": args,
+        "priority": 1,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -79,6 +126,12 @@ async def create_case_state(
     ] = None,
 ) -> ToolResult:
     """Create a persistent machine-readable analysis case bound to sample SHA-256 integrity."""
+    for h in hypotheses or []:
+        _require_field(h, "title", "Each hypothesis")
+    for t in targets or []:
+        _require_field(t, "target", "Each target")
+        require_choice(t.get("priority", "medium"), TargetPriority, "target priority")
+
     manager = get_case_state_manager()
     case = await manager.create_case(
         sample_path=sample_path,
@@ -87,29 +140,25 @@ async def create_case_state(
         session_id=session_id,
     )
 
-    if hypotheses:
-        for h in hypotheses:
-            if isinstance(h, dict) and "title" in h:
-                case.add_hypothesis(
-                    title=h["title"],
-                    category=h.get("category", "general"),
-                    evidence_level=h.get("evidence_level", "possible"),
-                    evidence_refs=h.get("evidence_refs"),
-                    rationale=h.get("rationale", ""),
-                )
+    for h in hypotheses or []:
+        case.add_hypothesis(
+            title=h["title"],
+            category=h.get("category", "general"),
+            evidence_level=h.get("evidence_level", "possible"),
+            evidence_refs=h.get("evidence_refs"),
+            rationale=h.get("rationale", ""),
+        )
 
-    if targets:
-        for t in targets:
-            if isinstance(t, dict) and "target" in t:
-                case.add_target(
-                    target=t["target"],
-                    kind=t.get("kind", "function"),
-                    priority=t.get("priority", "medium"),
-                    reason=t.get("reason", ""),
-                    evidence_refs=t.get("evidence_refs"),
-                    expected_next_step=t.get("expected_next_step", ""),
-                    blockers=t.get("blockers"),
-                )
+    for t in targets or []:
+        case.add_target(
+            target=t["target"],
+            kind=t.get("kind", "function"),
+            priority=require_choice(t.get("priority", "medium"), TargetPriority, "target priority"),
+            reason=t.get("reason", ""),
+            evidence_refs=t.get("evidence_refs"),
+            expected_next_step=t.get("expected_next_step", ""),
+            blockers=t.get("blockers"),
+        )
 
     if hypotheses or targets:
         await manager.save_case(case)
@@ -283,99 +332,122 @@ async def update_case_state(
         ),
     ] = None,
 ) -> ToolResult:
-    """Incrementally update case state, phase, hypotheses, targets, blockers, or artifacts."""
+    """Incrementally update case state, phase, hypotheses, targets, blockers, or artifacts.
+
+    Nothing is saved when any requested operation is invalid.
+    """
     manager = get_case_state_manager()
-    case = await manager.get_case(case_id)
-    if not case:
-        raise CaseNotFoundError(case_id)
+    async with case_lock(case_id):
+        case = await manager.get_case(case_id)
+        if not case:
+            raise CaseNotFoundError(case_id)
 
-    # 1. Phase transition
-    if phase:
-        case.transition_phase(phase, force=force_phase)
+        # 1. Phase transition
+        if phase:
+            case.transition_phase(phase, force=force_phase)
 
-    # 2. Record step
-    if add_step and isinstance(add_step, dict):
-        case.record_step(
-            step_id=add_step.get("step_id", f"step_{len(case.completed_steps) + 1}"),
-            tool_name=add_step.get("tool_name", "unknown"),
-            summary=add_step.get("summary", ""),
-            phase=add_step.get("phase"),
-            output_summary=add_step.get("output_summary"),
-        )
+        # 2. Record step
+        if add_step:
+            case.record_step(
+                step_id=add_step.get("step_id", f"step_{len(case.completed_steps) + 1}"),
+                tool_name=add_step.get("tool_name", "unknown"),
+                summary=add_step.get("summary", ""),
+                phase=(
+                    require_choice(add_step["phase"], AnalysisPhase, "step phase")
+                    if add_step.get("phase")
+                    else None
+                ),
+                output_summary=add_step.get("output_summary"),
+            )
 
-    # 3. Add hypothesis
-    if add_hypothesis and isinstance(add_hypothesis, dict):
-        case.add_hypothesis(
-            title=add_hypothesis.get("title", "Untitled hypothesis"),
-            category=add_hypothesis.get("category", "general"),
-            evidence_level=add_hypothesis.get("evidence_level", "possible"),
-            evidence_refs=add_hypothesis.get("evidence_refs"),
-            rationale=add_hypothesis.get("rationale", ""),
-            hyp_id=add_hypothesis.get("hyp_id"),
-        )
+        # 3. Add hypothesis
+        if add_hypothesis:
+            case.add_hypothesis(
+                title=add_hypothesis.get("title", "Untitled hypothesis"),
+                category=add_hypothesis.get("category", "general"),
+                evidence_level=add_hypothesis.get("evidence_level", "possible"),
+                evidence_refs=add_hypothesis.get("evidence_refs"),
+                rationale=add_hypothesis.get("rationale", ""),
+                hyp_id=add_hypothesis.get("hyp_id"),
+            )
 
-    # 4. Update hypothesis
-    if update_hypothesis and isinstance(update_hypothesis, dict):
-        hyp_id = update_hypothesis.get("hyp_id")
-        if hyp_id:
-            case.update_hypothesis(
+        # 4. Update hypothesis
+        if update_hypothesis:
+            hyp_id = _require_field(update_hypothesis, "hyp_id", "update_hypothesis")
+            status = update_hypothesis.get("status")
+            if status is not None:
+                status = require_choice(status, HypothesisStatus, "hypothesis status")
+            updated = case.update_hypothesis(
                 hyp_id=hyp_id,
-                status=update_hypothesis.get("status"),
+                status=status,
                 evidence_refs=update_hypothesis.get("evidence_refs"),
                 contradictions=update_hypothesis.get("contradictions"),
                 rationale=update_hypothesis.get("rationale"),
                 evidence_level=update_hypothesis.get("evidence_level"),
             )
+            if updated is None:
+                raise ValidationError(f"Hypothesis '{hyp_id}' not found in case '{case_id}'.")
 
-    # 5. Add target
-    if add_target and isinstance(add_target, dict):
-        case.add_target(
-            target=add_target.get("target", "unknown"),
-            kind=add_target.get("kind", "function"),
-            priority=add_target.get("priority", "medium"),
-            reason=add_target.get("reason", ""),
-            evidence_refs=add_target.get("evidence_refs"),
-            expected_next_step=add_target.get("expected_next_step", ""),
-            blockers=add_target.get("blockers"),
-            target_id=add_target.get("target_id"),
-        )
-
-    # 6. Update target
-    if update_target and isinstance(update_target, dict):
-        target_name = update_target.get("target_id_or_name") or update_target.get("target")
-        status = update_target.get("status")
-        if target_name and status:
-            case.update_target_status(
-                target_id_or_name=target_name,
-                status=status,
-                reason=update_target.get("reason"),
+        # 5. Add target
+        if add_target:
+            case.add_target(
+                target=_require_field(add_target, "target", "add_target"),
+                kind=add_target.get("kind", "function"),
+                priority=require_choice(
+                    add_target.get("priority", "medium"), TargetPriority, "target priority"
+                ),
+                reason=add_target.get("reason", ""),
+                evidence_refs=add_target.get("evidence_refs"),
+                expected_next_step=add_target.get("expected_next_step", ""),
+                blockers=add_target.get("blockers"),
+                target_id=add_target.get("target_id"),
             )
 
-    # 7. Add blocker
-    if add_blocker and isinstance(add_blocker, dict):
-        case.add_blocker(
-            target=add_blocker.get("target", "unknown"),
-            reason=add_blocker.get("reason", "Blocked"),
-            blocked_by=add_blocker.get("blocked_by"),
-            suggested_resolution=add_blocker.get("suggested_resolution", ""),
-        )
+        # 6. Update target
+        if update_target:
+            key = "target_id_or_name" if update_target.get("target_id_or_name") else "target"
+            target_name = _require_field(update_target, key, "update_target")
+            status = require_choice(update_target.get("status"), TargetStatus, "target status")
+            if (
+                case.update_target_status(
+                    target_id_or_name=target_name,
+                    status=status,
+                    reason=update_target.get("reason"),
+                )
+                is None
+            ):
+                raise ValidationError(f"Target '{target_name}' not found in case '{case_id}'.")
 
-    # 8. Resolve blocker
-    if resolve_blocker:
-        case.resolve_blocker(resolve_blocker)
+        # 7. Add blocker
+        if add_blocker:
+            case.add_blocker(
+                target=_require_field(add_blocker, "target", "add_blocker"),
+                reason=add_blocker.get("reason", "Blocked"),
+                blocked_by=add_blocker.get("blocked_by"),
+                suggested_resolution=add_blocker.get("suggested_resolution", ""),
+            )
 
-    # 9. Add artifact
-    if add_artifact and isinstance(add_artifact, dict):
-        case.add_artifact(
-            name=add_artifact.get("name", "artifact"),
-            artifact_type=add_artifact.get("artifact_type", "report"),
-            path=add_artifact.get("path"),
-            uri=add_artifact.get("uri"),
-            sha256=add_artifact.get("sha256"),
-            metadata=add_artifact.get("metadata"),
-        )
+        # 8. Resolve blocker
+        if resolve_blocker:
+            known = any(resolve_blocker in (t.id, t.target) for t in case.next_targets)
+            if not case.resolve_blocker(resolve_blocker) and not known:
+                raise ValidationError(
+                    f"No target or blocker '{resolve_blocker}' in case '{case_id}'."
+                )
 
-    await manager.save_case(case)
+        # 9. Add artifact
+        if add_artifact:
+            case.add_artifact(
+                name=add_artifact.get("name", "artifact"),
+                artifact_type=add_artifact.get("artifact_type", "report"),
+                path=add_artifact.get("path"),
+                uri=add_artifact.get("uri"),
+                sha256=add_artifact.get("sha256"),
+                metadata=add_artifact.get("metadata"),
+            )
+
+        await manager.save_case(case)
+
     return success(
         {
             "case": case.to_summary_dict(),
@@ -419,26 +491,14 @@ async def resume_case_state(
     recommended_hints: list[NextToolHint] = []
     top_target = resume_payload.get("top_target")
     if top_target:
-        target_name = top_target.get("target", "")
-        next_step = (top_target.get("expected_next_step") or "").lower()
-        target_file = resume_payload["sample"]["path"]
-
-        tool_hint = "r2_decompile"
-        suggested_args: dict[str, Any] = {"file_path": target_file, "function_name": target_name}
-        if "disasm" in next_step:
-            tool_hint = "r2_disassemble"
-        elif "taint" in next_step:
-            tool_hint = "taint_trace"
-            suggested_args = {"file_path": target_file, "source_api": target_name}
-
         recommended_hints.append(
-            {
-                "tool": tool_hint,
-                "reason": f"Inspect top priority target '{target_name}': {top_target.get('reason') or 'deep inspection'}",
-                "confidence": "high",
-                "suggested_args": suggested_args,
-                "priority": 1,
-            }
+            _resume_hint(resume_payload["case_id"], top_target, resume_payload["sample"]["path"])
+        )
+
+    warnings = []
+    if not resume_payload["hash_verified"]:
+        warnings.append(
+            f"Sample hash was not verified: {resume_payload['hash_verification_note']}."
         )
 
     return success(
@@ -448,6 +508,7 @@ async def resume_case_state(
             "phase": resume_payload["phase"],
         },
         hints=recommended_hints,
+        warnings=warnings,
     )
 
 

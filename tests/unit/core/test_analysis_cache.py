@@ -350,7 +350,8 @@ async def test_failed_cache_import_closes_connection_and_rolls_back(tmp_path):
             side_effect=connect_with_tracking,
         ),
     ):
-        assert await analysis_cache.import_cache_data(payload) == 0
+        with pytest.raises(sqlite3.IntegrityError, match="injected import failure"):
+            await analysis_cache.import_cache_data(payload)
 
     assert len(connections) == 1
     assert connections[0].closed_by_test
@@ -699,8 +700,8 @@ async def test_cache_errors_during_set_and_export(patched_config):
         "reversecore_mcp.core.analysis_cache._init_sqlite_db",
         side_effect=Exception("DB init failed"),
     ):
-        exported = await analysis_cache.export_cache_by_hash("some_hash")
-        assert exported["entries"] == []
+        with pytest.raises(RuntimeError, match="DB init failed"):
+            await analysis_cache.export_cache_by_hash("some_hash")
 
     # SQLite error during import
     with patch(
@@ -708,19 +709,19 @@ async def test_cache_errors_during_set_and_export(patched_config):
         side_effect=Exception("DB init failed"),
     ):
         with patch("reversecore_mcp.core.analysis_cache.get_redis_client", return_value=None):
-            count = await analysis_cache.import_cache_data(
-                {
-                    "format": "rcpack",
-                    "version": "1.0",
-                    "file_hash": "a" * 64,
-                    "entries": [
-                        {
-                            "function_address": "0x1000",
-                            "decompiler": "ghidra",
-                            "status": "success",
-                            "data": _serialize_result(success("code")),
-                        }
-                    ],
-                }
-            )
-        assert count == 0
+            with pytest.raises(Exception, match="DB init failed"):
+                await analysis_cache.import_cache_data(
+                    {
+                        "format": "rcpack",
+                        "version": "1.0",
+                        "file_hash": "a" * 64,
+                        "entries": [
+                            {
+                                "function_address": "0x1000",
+                                "decompiler": "ghidra",
+                                "status": "success",
+                                "data": _serialize_result(success("code")),
+                            }
+                        ],
+                    }
+                )

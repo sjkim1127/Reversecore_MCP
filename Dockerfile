@@ -21,7 +21,7 @@
 # - FastMCP Advanced: Progress, Logging, Image Content, Dynamic Resources, Sampling
 
 ARG BASE_IMAGE=ghcr.io/sjkim1127/reversecore_mcp/base
-ARG BASE_TAG=yara4.3.1-r2-6.0.4-r2ghidra-v9
+ARG BASE_TAG=yara4.3.1-r2-6.0.4-r2ghidra-v10
 ARG BASE_REF=${BASE_IMAGE}:${BASE_TAG}
 FROM ${BASE_REF}
 
@@ -52,6 +52,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
         apt libapt-pkg6.0 curl libcurl3-gnutls libcurl4 libgraphite2-3 liblzma5 xz-utils libgd3 libssh2-1 libaom3 libpcre2-8-0 libde265-0 libssl3 openssl libexpat1 libsasl2-2 libsasl2-modules-db libbrotli1 \
         bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra libc-bin libc6 libpam-modules libpam-modules-bin libpam-runtime libpam0g libzstd1 zlib1g \
+        login passwd \
     && rm -rf /var/lib/apt/lists/* \
     && rm -rf /opt/venv/bin/uv /opt/venv/bin/uvx /opt/venv/lib/python3.12/site-packages/uv /opt/venv/lib/python3.12/site-packages/uv-*
 

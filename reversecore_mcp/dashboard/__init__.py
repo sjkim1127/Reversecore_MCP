@@ -9,7 +9,7 @@ SECURITY NOTES:
 - CSRF tokens required for state-changing operations
 """
 
-import html
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -20,9 +20,11 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from markupsafe import Markup, escape
 from starlette.concurrency import run_in_threadpool
 
 from reversecore_mcp.core.logging_config import get_logger
+from reversecore_mcp.core.r2_helpers import r2_address
 
 logger = get_logger(__name__)
 
@@ -30,6 +32,12 @@ logger = get_logger(__name__)
 DASHBOARD_DIR = Path(__file__).parent
 TEMPLATES_DIR = DASHBOARD_DIR / "templates"
 STATIC_DIR = DASHBOARD_DIR / "static"
+
+# Folder used by the HTTP upload endpoint, listed next to the workspace files
+_UPLOADS_DIR_NAME = "uploads"
+# How many indicators of each kind are copied into a generated report
+_REPORT_IOCS_PER_KIND = 5
+_HASH_KINDS = ("md5", "sha1", "sha256")
 
 # Create router
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -106,18 +114,60 @@ def _verify_csrf_token(session_id: str, token: str) -> bool:
     return secrets.compare_digest(expected.encode(), token.encode())
 
 
-def _sanitize_for_display(text: Any, max_length: int = 1000) -> str:
+def _sanitize_for_display(text: Any, max_length: int = 1000) -> Markup:
     """
     Sanitize binary-extracted text for safe display.
 
-    This is a defense-in-depth measure on top of Jinja2's auto-escaping.
+    This is a defense-in-depth measure on top of Jinja2's auto-escaping: the text
+    is escaped here and marked as such, so templates do not escape it again.
     """
     s = str(text) if not isinstance(text, str) else text
     # Truncate long strings
     if len(s) > max_length:
         s = s[:max_length] + "... [truncated]"
-    # HTML escape (Jinja2 does this, but we double-check for safety)
-    return str(html.escape(s))
+    return escape(s)
+
+
+def _list_workspace_files(workspace: Path) -> list[dict[str, Any]]:
+    """Return the files of the workspace and its uploads folder, newest first."""
+    uploads = workspace / _UPLOADS_DIR_NAME
+    folders = [(workspace, "")]
+    # A symlinked uploads folder is refused by the upload endpoint too.
+    if not uploads.is_symlink():
+        folders.append((uploads, f"{_UPLOADS_DIR_NAME}/"))
+
+    files: list[dict[str, Any]] = []
+    for folder, prefix in folders:
+        if not folder.is_dir():
+            continue
+        for f in folder.iterdir():
+            if f.is_file() and not f.name.startswith("."):
+                stat = f.stat()
+                name = prefix + f.name
+                files.append(
+                    {
+                        # Sanitize filename for display (defense in depth)
+                        "name": _sanitize_for_display(name, 255),
+                        "name_raw": name,  # For URL construction
+                        "size": stat.st_size,
+                        "modified": stat.st_mtime,
+                    }
+                )
+
+    files.sort(key=lambda x: cast(float, x["modified"]), reverse=True)
+    return files
+
+
+def _resolve_workspace_file(name: str) -> Path:
+    """Validate a file selected in the dashboard: ``name`` or ``uploads/name``."""
+    from reversecore_mcp.core.config import get_config
+    from reversecore_mcp.core.security import validate_file_path
+
+    *folders, leaf = name.split("/")
+    if folders not in ([], [_UPLOADS_DIR_NAME]) or leaf in ("", ".", ".."):
+        raise ValueError("Only workspace files and uploaded files can be selected")
+
+    return validate_file_path(str(get_config().workspace / name))
 
 
 def _analyze_file_sync(file_path: Path) -> tuple[list[dict[str, Any]], str]:
@@ -134,10 +184,11 @@ def _analyze_file_sync(file_path: Path) -> tuple[list[dict[str, Any]], str]:
         functions = []
         funcs_json = session.cmdj("aflj") or []
         for func in funcs_json[:50]:
+            address = r2_address(func)
             functions.append(
                 {
                     "name": _sanitize_for_display(func.get("name", "unknown"), 100),
-                    "offset": hex(func.get("offset", 0)),
+                    "offset": "unknown" if address is None else hex(address),
                     "size": func.get("size", 0),
                 }
             )
@@ -163,27 +214,8 @@ async def dashboard_index(request: Request):
     """Dashboard overview page."""
     from reversecore_mcp.core.config import get_config
 
-    settings = get_config()
-    workspace = settings.workspace
-
-    # Get list of files in workspace
-    files: list[dict[str, Any]] = []
-    if workspace.exists():
-        for f in workspace.iterdir():
-            if f.is_file() and not f.name.startswith("."):
-                stat = f.stat()
-                # Sanitize filename for display (defense in depth)
-                files.append(
-                    {
-                        "name": _sanitize_for_display(f.name, 255),
-                        "name_raw": f.name,  # For URL construction
-                        "size": stat.st_size,
-                        "modified": stat.st_mtime,
-                    }
-                )
-
-    # Sort by modified time (newest first)
-    files.sort(key=lambda x: x["modified"], reverse=True)
+    workspace = get_config().workspace
+    files = _list_workspace_files(workspace)
 
     return templates.TemplateResponse(
         request,
@@ -196,17 +228,11 @@ async def dashboard_index(request: Request):
     )
 
 
-@router.get("/analysis/{filename}", response_class=HTMLResponse)
+@router.get("/analysis/{filename:path}", response_class=HTMLResponse)
 async def dashboard_analysis(request: Request, filename: str):
     """Analysis page for a specific file."""
-    from reversecore_mcp.core.config import get_config
-    from reversecore_mcp.core.security import validate_file_path
-
-    settings = get_config()
-    file_path = settings.workspace / filename
-
     try:
-        validated_path = validate_file_path(str(file_path))
+        validated_path = _resolve_workspace_file(filename)
     except Exception as e:
         return templates.TemplateResponse(
             request,
@@ -217,6 +243,7 @@ async def dashboard_analysis(request: Request, filename: str):
     # Get basic file info
     file_info = {
         "name": _sanitize_for_display(validated_path.name, 255),
+        "name_raw": filename,
         "path": str(validated_path),
         "size": validated_path.stat().st_size,
     }
@@ -226,7 +253,7 @@ async def dashboard_analysis(request: Request, filename: str):
 
     except Exception as e:
         functions = []
-        disasm = f"Error: {_sanitize_for_display(str(e))}"
+        disasm = _sanitize_for_display(f"Error: {e}")
 
     return templates.TemplateResponse(
         request,
@@ -239,17 +266,11 @@ async def dashboard_analysis(request: Request, filename: str):
     )
 
 
-@router.get("/iocs/{filename}", response_class=HTMLResponse)
+@router.get("/iocs/{filename:path}", response_class=HTMLResponse)
 async def dashboard_iocs(request: Request, filename: str):
     """IOC extraction page."""
-    from reversecore_mcp.core.config import get_config
-    from reversecore_mcp.core.security import validate_file_path
-
-    settings = get_config()
-    file_path = settings.workspace / filename
-
     try:
-        validated_path = validate_file_path(str(file_path))
+        validated_path = _resolve_workspace_file(filename)
     except Exception as e:
         return templates.TemplateResponse(
             request,
@@ -257,22 +278,43 @@ async def dashboard_iocs(request: Request, filename: str):
             {"error": _sanitize_for_display(str(e))},
         )
 
-    # Extract IOCs
-    iocs: dict = {"urls": [], "ips": [], "emails": [], "strings": []}
+    iocs: dict[str, Any] = {}
 
     try:
         from reversecore_mcp.tools.malware.ioc_tools import extract_iocs
 
-        result = await run_in_threadpool(extract_iocs, str(validated_path))
+        # file_path= makes binaries go through string extraction first
+        result = await run_in_threadpool(extract_iocs, file_path=str(validated_path))
         if result.status == "success" and isinstance(result.data, dict):
-            raw_iocs = result.data
+            data = result.data
+
             # SECURITY: Sanitize all IOC values extracted from binary
-            iocs["urls"] = [_sanitize_for_display(u, 500) for u in raw_iocs.get("urls", [])]
-            iocs["ips"] = [_sanitize_for_display(ip, 50) for ip in raw_iocs.get("ips", [])]
-            iocs["emails"] = [_sanitize_for_display(e, 100) for e in raw_iocs.get("emails", [])]
-            iocs["strings"] = [
-                _sanitize_for_display(s, 200) for s in raw_iocs.get("strings", [])[:100]
-            ]
+            def _clean(values: list[str], max_length: int) -> list[Markup]:
+                return [_sanitize_for_display(v, max_length) for v in values]
+
+            iocs = {
+                "urls": _clean(data.get("urls", []), 500),
+                "ips": _clean(data.get("ipv4", []), 50),
+                "emails": _clean(data.get("emails", []), 100),
+                "hashes": _clean(
+                    [f"{kind.upper()}: {v}" for kind in _HASH_KINDS for v in data.get(kind, [])],
+                    100,
+                ),
+                "cves": _clean(data.get("cves", []), 50),
+                "registry_keys": _clean(data.get("registry_keys", []), 300),
+                "bitcoin_addresses": _clean(data.get("bitcoin_addresses", []), 100),
+                "mac_addresses": _clean(data.get("mac_addresses", []), 50),
+            }
+            metadata = result.metadata if isinstance(result.metadata, dict) else {}
+            if metadata.get("partial_analysis"):
+                iocs["partial"] = _sanitize_for_display(
+                    metadata.get("truncation_reason", "input truncated")
+                )
+        else:
+            # A failed extraction must not look like "nothing found"
+            iocs["error"] = _sanitize_for_display(
+                getattr(result, "message", "IOC extraction returned no data")
+            )
 
     except Exception as e:
         iocs["error"] = _sanitize_for_display(str(e))
@@ -282,6 +324,7 @@ async def dashboard_iocs(request: Request, filename: str):
         "iocs.html",
         {
             "filename": _sanitize_for_display(filename, 255),
+            "filename_raw": filename,
             "iocs": iocs,
         },
     )
@@ -305,13 +348,12 @@ async def dashboard_reports(request: Request):
     reports_res = await report_tools.list_reports()
     reports = reports_res.get("reports", [])
 
-    # 2. Get workspace files list for the creation dropdown
-    workspace_files = []
-    if settings.workspace.exists():
-        for f in settings.workspace.iterdir():
-            # Exclude directories, hidden files, and temp files
-            if f.is_file() and not f.name.startswith(".") and not f.suffix == ".tmp":
-                workspace_files.append(f.name)
+    # 2. Get workspace files list for the creation dropdown (temp files excluded)
+    workspace_files = [
+        f["name_raw"]
+        for f in _list_workspace_files(settings.workspace)
+        if not f["name_raw"].endswith(".tmp")
+    ]
 
     # Use a unique, server-issued session for create/delete CSRF tokens.
     session_id = _resolve_csrf_session_id(request)
@@ -368,9 +410,11 @@ async def dashboard_report_view(request: Request, report_id: str):
 
     md_content = report_res["content"]
     # Convert markdown to html body (styled in the template)
-    html_content = await run_in_threadpool(
-        markdown_to_html, md_content, title=f"Report {report_id}"
-    )
+    document = await run_in_threadpool(markdown_to_html, md_content, title=f"Report {report_id}")
+    # The converter returns a standalone document whose inline <style> the CSP
+    # blocks: embed its sanitized body only and style it from style.css.
+    body = re.search(r"<body>(.*)</body>", document, re.DOTALL)
+    html_content = body.group(1) if body else document
 
     return templates.TemplateResponse(
         request,
@@ -428,6 +472,48 @@ async def dashboard_report_download(report_id: str, format: str = "pdf"):
     )
 
 
+async def _add_extracted_iocs(report_tools: Any, path: Path, session_id: str) -> str:
+    """Add the indicators found in a file to a report session.
+
+    Returns:
+        A note for the report that states what was added, or why nothing was.
+    """
+    from reversecore_mcp.tools.malware.ioc_tools import extract_iocs
+
+    try:
+        result = await run_in_threadpool(extract_iocs, file_path=str(path))
+        if result.status != "success" or not isinstance(result.data, dict):
+            raise RuntimeError(getattr(result, "message", "no data returned"))
+    except Exception as e:
+        logger.warning(f"Failed to auto-extract IOCs for new report: {e}")
+        return f"Automatic IOC extraction failed, so no indicators are listed: {e}"
+
+    data = result.data
+    limit = _REPORT_IOCS_PER_KIND
+    entries = [("ips", ip) for ip in data.get("ipv4", [])[:limit]]
+    entries += [("urls", url) for url in data.get("urls", [])[:limit]]
+    # Hashes quoted inside the file, as opposed to the hashes of the file itself
+    entries += [
+        ("hashes", f"{kind.upper()} found in file content: {value}")
+        for kind in _HASH_KINDS
+        for value in data.get(kind, [])[:limit]
+    ]
+    for ioc_type, value in entries:
+        await report_tools.add_session_ioc(ioc_type, value, session_id)
+
+    if entries:
+        note = (
+            f"Auto-extracted {len(entries)} indicators of compromise from the file content "
+            f"(at most {limit} of each kind)."
+        )
+    else:
+        note = "Automatic IOC extraction found no indicators (IP, URL or hash) in the file."
+    metadata = result.metadata if isinstance(result.metadata, dict) else {}
+    if metadata.get("partial_analysis"):
+        note += " Only part of the file was analysed."
+    return note
+
+
 @router.post("/reports/create")
 async def dashboard_report_create(
     request: Request,
@@ -447,17 +533,12 @@ async def dashboard_report_create(
             {"error": "CSRF validation failed. Action rejected."},
         )
 
-    from reversecore_mcp.core.config import get_config
-    from reversecore_mcp.core.security import validate_file_path
-    from reversecore_mcp.tools.malware.ioc_tools import extract_iocs
     from reversecore_mcp.tools.report.report_mcp_tools import get_report_tools
 
-    settings = get_config()
     report_tools = get_report_tools()
-    file_path = settings.workspace / filename
 
     try:
-        validated_path = validate_file_path(str(file_path))
+        validated_path = _resolve_workspace_file(filename)
     except Exception as e:
         return templates.TemplateResponse(
             request,
@@ -477,44 +558,12 @@ async def dashboard_report_create(
 
         current_sid = session_res["session_id"]
 
-        # Enhance report by extracting IOCs from binary
-        try:
-            ioc_result = await run_in_threadpool(extract_iocs, str(validated_path))
-            if ioc_result.status == "success" and isinstance(ioc_result.data, dict):
-                raw_iocs = ioc_result.data
-
-                # Add extracted hashes to session IOCs
-                for h_type in ["md5", "sha1", "sha256"]:
-                    if h_type in raw_iocs.get("hashes", {}):
-                        await report_tools.add_session_ioc(
-                            "hashes",
-                            f"{h_type.upper()}: {raw_iocs['hashes'][h_type]}",
-                            current_sid,
-                        )
-
-                # Add network IOCs
-                for ip in raw_iocs.get("ips", [])[:5]:
-                    await report_tools.add_session_ioc("ips", ip, current_sid)
-                for domain in raw_iocs.get("domains", [])[:5]:
-                    await report_tools.add_session_ioc("domains", domain, current_sid)
-                for url in raw_iocs.get("urls", [])[:5]:
-                    await report_tools.add_session_ioc("urls", url, current_sid)
-
-        except Exception as ioc_err:
-            try:
-                logger.warning(f"Failed to auto-extract IOCs for new report: {ioc_err}")
-            except NameError:
-                print(f"Failed to auto-extract IOCs for new report: {ioc_err}")
-
-        # Add a note about auto-extraction
-        await report_tools.add_session_note(
-            "Auto-extracted static indicators of compromise and hashes.",
-            "general",
-            current_sid,
-        )
+        # Enhance report with indicators found in the file, and say how that went
+        note = await _add_extracted_iocs(report_tools, validated_path, current_sid)
+        await report_tools.add_session_note(note, "general", current_sid)
 
         # Generate report and write markdown file
-        await report_tools.create_report(
+        report_res = await report_tools.create_report(
             template_type="full_analysis",
             session_id=current_sid,
             analyst=analyst,
@@ -527,6 +576,8 @@ async def dashboard_report_create(
             status="completed",
             summary="Automated static analysis report generated.",
         )
+        if not report_res.get("success"):
+            raise RuntimeError(report_res.get("error", "Report was not written"))
 
     except Exception as e:
         return templates.TemplateResponse(
@@ -553,6 +604,7 @@ async def dashboard_report_delete(
             {"error": "CSRF validation failed. Action rejected."},
         )
 
+    from reversecore_mcp.tools.report.converter import report_copies
     from reversecore_mcp.tools.report.report_mcp_tools import get_report_tools
     from reversecore_mcp.tools.report.report_tools import resolve_report_path
 
@@ -569,6 +621,9 @@ async def dashboard_report_delete(
         report_path.resolve(strict=True).relative_to(report_tools.output_dir.resolve())
         if report_path.is_symlink():
             raise ValueError("Report path must not be a symbolic link")
+        # Copies first: a failure leaves the report listed, so it can be retried
+        for copy in report_copies(report_path):
+            copy.unlink(missing_ok=True)
         report_path.unlink()
     except Exception as e:
         return templates.TemplateResponse(
@@ -585,6 +640,28 @@ async def dashboard_report_delete(
 # =============================================================================
 
 
+def _process_memory_percent() -> float | None:
+    """Share of physical memory used by this server process, if it can be read."""
+    try:
+        import psutil
+
+        return float(round(psutil.Process().memory_percent(), 1))
+    except Exception as e:  # psutil is optional and may be denied access
+        logger.debug(f"Memory usage unavailable: {e}")
+        return None
+
+
+def _r2_pool_stats() -> dict[str, Any] | None:
+    """Statistics of the radare2 connection pool, if they can be read."""
+    try:
+        from reversecore_mcp.core.container import get_r2_pool
+
+        return dict(get_r2_pool().get_stats())
+    except Exception as e:
+        logger.debug(f"R2 pool statistics unavailable: {e}")
+        return None
+
+
 @router.get("/api/metrics-fragment", response_class=HTMLResponse)
 async def metrics_fragment(request: Request):
     """Return HTML fragment for system metrics."""
@@ -592,14 +669,9 @@ async def metrics_fragment(request: Request):
 
     raw_metrics = metrics_collector.get_metrics()
 
-    total_executions = 0
-    total_successes = 0
-    total_failures = 0
-
-    for _t, m in raw_metrics.get("tools", {}).items():
-        total_executions += m.get("executions", 0)
-        total_successes += m.get("successes", 0)
-        total_failures += m.get("failures", 0)
+    tool_metrics = raw_metrics.get("tools", {}).values()
+    total_calls = sum(m.get("calls", 0) for m in tool_metrics)
+    total_errors = sum(m.get("errors", 0) for m in tool_metrics)
 
     cache_metrics = raw_metrics.get("cache", {})
     total_cache_hits = sum(m.get("hits", 0) for m in cache_metrics.values())
@@ -607,16 +679,13 @@ async def metrics_fragment(request: Request):
 
     processed_metrics = {
         "requests": {
-            "total": total_executions,
-            "success": total_successes,
-            "failed": total_failures,
+            "total": total_calls,
+            "success": total_calls - total_errors,
+            "failed": total_errors,
         },
         "cache": {"hits": total_cache_hits, "misses": total_cache_misses},
-        "system": {
-            "memory_percent": 0,  # Placeholder or implement later
-            "cpu_percent": 0,
-        },
-        "r2_pool": {"cache_hits": 0, "cache_misses": 0},
+        "system": {"memory_percent": _process_memory_percent()},
+        "r2_pool": _r2_pool_stats(),
     }
 
     return templates.TemplateResponse(
@@ -631,24 +700,8 @@ async def files_fragment(request: Request):
     """Return HTML fragment for the file list."""
     from reversecore_mcp.core.config import get_config
 
-    settings = get_config()
-    workspace = settings.workspace
-
-    files = []
-    if workspace.exists():
-        for f in workspace.iterdir():
-            if f.is_file() and not f.name.startswith("."):
-                stat = f.stat()
-                files.append(
-                    {
-                        "name": _sanitize_for_display(f.name, 255),
-                        "name_raw": f.name,
-                        "size": stat.st_size,
-                        "modified": stat.st_mtime,
-                    }
-                )
-
-    files.sort(key=lambda x: cast(float, x["modified"]), reverse=True)
+    workspace = get_config().workspace
+    files = _list_workspace_files(workspace)
 
     return templates.TemplateResponse(
         request,

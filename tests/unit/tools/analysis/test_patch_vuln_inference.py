@@ -174,7 +174,7 @@ class TestAnalyzePatchDiffAuto:
         old = tmp_path / "old.bin"
         old.write_bytes(b"MZ" + b"\x00" * 100)
         new = tmp_path / "new.bin"
-        new.write_bytes(b"MZ" + b"\x00" * 100)
+        new.write_bytes(b"MZ" + b"\x01" * 100)
 
         mock_validate.side_effect = [old, new]
 
@@ -188,9 +188,11 @@ class TestAnalyzePatchDiffAuto:
             if call_count[0] == 1:  # similarity
                 return ("similarity: 0.950\n", 100)
             elif call_count[0] == 2:  # radiff2 -C
-                return ("0x401000 0x401000 modified func_strcpy_wrapper\n", 1000)
+                row = "sym.wrap  16 0x401000 | UNMATCH  (0.500000) | 0x401000  24 sym.wrap\n"
+                return (row, len(row))
             else:  # import checks
-                if "old" in " ".join(str(c) for c in cmd):
+                # Not a substring test: macOS temp paths contain "folders"
+                if str(cmd[-1]).endswith("old.bin"):
                     return ("strcpy\ngets\n", 100)
                 return ("strncpy\nfgets\n", 100)
 
@@ -198,8 +200,12 @@ class TestAnalyzePatchDiffAuto:
 
         result = await analyze_patch_diff_auto(str(old), str(new), auto_infer_vuln=False)
         assert result.status == "success"
-        # With similarity < 1.0 and some processing, we get a verdict
         assert result.data["similarity"] == pytest.approx(0.95, abs=0.01)
+        assert result.data["patch_verdict"] == "SECURITY_PATCH"
+        assert set(result.data["dangerous_api_changes"]["removed_dangerous_apis"]) == {
+            "strcpy",
+            "gets",
+        }
 
     @pytest.mark.asyncio
     @patch("reversecore_mcp.tools.analysis.patch_vuln_inference.explain_patch")
@@ -239,10 +245,10 @@ class TestAnalyzePatchDiffAuto:
         async def execute_diff(cmd, *args, **kwargs):
             if cmd[1] == "-s":
                 return "similarity: 0.950\n", 100
-            if cmd[1] == "-C":
+            if "-C" in cmd:
                 return (
-                    "0x401000 0x401000 modified func_copy\n"
-                    "0x402000 0x402000 modified func_clean\n"
+                    " func_copy  90 0x401000 | UNMATCH  (0.500000) | 0x401000 100 func_copy\n"
+                    "func_clean  90 0x402000 | UNMATCH  (0.600000) | 0x402000 100 func_clean\n"
                     "strcpy strncpy buffer size\n",
                     1000,
                 )

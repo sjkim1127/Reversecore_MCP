@@ -98,39 +98,25 @@ class TestResourceManager:
 
     @pytest.mark.asyncio
     async def test_cleanup_removes_old_tmp_files(self, tmp_path, monkeypatch):
-        """Test that cleanup removes old temporary files."""
-        # Setup workspace
+        """Cleanup removes old files the server created, never the user's own."""
         workspace = tmp_path / "workspace"
-        workspace.mkdir()
+        (workspace / "tmp").mkdir(parents=True)
 
-        # Create old temp files
-        old_tmp = workspace / "test.tmp"
-        old_tmp.write_text("old")
-
-        old_r2 = workspace / ".r2_cache"
-        old_r2.write_text("old")
-
-        # Set modification time to 25 hours ago
+        artifact = workspace / "tmp" / "strace_123_1700000000000.log"
+        user_files = [workspace / "test.tmp", workspace / ".r2_cache"]
         old_time = time.time() - (25 * 3600)
-        old_tmp.touch()
-        old_r2.touch()
+        for f in [artifact, *user_files]:
+            f.write_text("old")
+            os.utime(f, (old_time, old_time))
 
-        # Mock config
         mock_config = _create_mock_config(workspace)
-
         monkeypatch.setattr(config, "get_config", lambda: mock_config)
 
-        # Manually set old mtime using os
-        os.utime(old_tmp, (old_time, old_time))
-        os.utime(old_r2, (old_time, old_time))
-
-        # Run cleanup
         manager = ResourceManager()
         await manager.cleanup()
 
-        # Old files should be removed
-        assert not old_tmp.exists()
-        assert not old_r2.exists()
+        assert not artifact.exists()
+        assert all(f.exists() for f in user_files)
 
     @pytest.mark.asyncio
     async def test_cleanup_preserves_recent_files(self, tmp_path, monkeypatch):
@@ -262,37 +248,36 @@ class TestResourceManager:
 
     @pytest.mark.asyncio
     async def test_cleanup_patterns(self, tmp_path, monkeypatch):
-        """Test that all cleanup patterns are applied."""
-        # Setup workspace
+        """Every server-generated name pattern is applied, and only in its own directory."""
         workspace = tmp_path / "workspace"
-        workspace.mkdir()
+        (workspace / "tmp" / "report_cache").mkdir(parents=True)
 
-        # Create old files with different patterns
-        old_time = time.time() - (25 * 3600)
-
-        files = [
+        artifacts = [
+            workspace / "tmp" / "strace_1_1700000000000.log",
+            workspace / "tmp" / "hook_2_1700000000000.log",
+            workspace / "tmp" / "crypto_hook_3_1700000000000.log",
+            workspace / "tmp" / "sample_4_1700000000000000000",
+            workspace / "tmp" / "report_cache" / "MAR-20260101-120000.html",
+        ]
+        user_files = [
             workspace / "test1.tmp",
             workspace / ".r2_test",
             workspace / "cache.r2",
+            workspace / "tmp" / "notes.log",
         ]
-
-        for f in files:
+        old_time = time.time() - (25 * 3600)
+        for f in [*artifacts, *user_files]:
             f.write_text("old")
-            f.touch()
             os.utime(f, (old_time, old_time))
 
-        # Mock config
         mock_config = _create_mock_config(workspace)
-
         monkeypatch.setattr(config, "get_config", lambda: mock_config)
 
-        # Run cleanup
         manager = ResourceManager()
         await manager.cleanup()
 
-        # All old files should be removed
-        for f in files:
-            assert not f.exists()
+        assert [f for f in artifacts if f.exists()] == []
+        assert all(f.exists() for f in user_files)
 
     def test_global_instance(self):
         """Test that the global instance is accessible."""
@@ -359,25 +344,25 @@ class TestResourceManager:
     async def test_cleanup_handles_unlink_exception(self, tmp_path, monkeypatch):
         """Test that cleanup logs a warning if a temp file deletion throws an exception."""
         workspace = tmp_path / "workspace"
-        workspace.mkdir()
+        (workspace / "tmp").mkdir(parents=True)
 
-        old_tmp = workspace / "failed_delete.tmp"
-        old_tmp.write_text("old")
+        old_log = workspace / "tmp" / "strace_1_1700000000000.log"
+        old_log.write_text("old")
 
         # Set mtime to 25 hours ago
         old_time = time.time() - (25 * 3600)
-        old_tmp.touch()
-        os.utime(old_tmp, (old_time, old_time))
+        os.utime(old_log, (old_time, old_time))
 
         mock_config = _create_mock_config(workspace)
         monkeypatch.setattr(config, "get_config", lambda: mock_config)
 
         # Mock Path.unlink to raise OSError
-        with patch("pathlib.Path.unlink", side_effect=OSError("Permission denied")):
+        with patch("pathlib.Path.unlink", side_effect=OSError("Permission denied")) as unlink:
             manager = ResourceManager()
             # Should not raise exception
             await manager.cleanup()
-            assert old_tmp.exists()
+            unlink.assert_called_once()
+            assert old_log.exists()
 
     @pytest.mark.asyncio
     async def test_cleanup_handles_general_exception(self, monkeypatch):

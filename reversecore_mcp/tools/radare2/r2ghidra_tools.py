@@ -7,7 +7,7 @@ radare2 — no JDK or Ghidra installation required.
 
 Available tools (MCP-registered):
     r2_decompile             — Decompile a function via r2ghidra ``pdg``
-    r2_recover_structures    — Recover C struct layouts from memory access patterns
+    r2_recover_structures    — List a function's arguments and local variables
     r2_analyze_function      — Full function metadata (args, vars, calls, complexity)
     r2_get_call_graph        — Caller/callee graph for a function
     r2_simulate_patch        — Simulate a byte-level patch and re-analyse
@@ -16,6 +16,7 @@ Available tools (MCP-registered):
 import shutil
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.analysis_cache import (
@@ -35,6 +36,19 @@ from reversecore_mcp.core.extension_registry import get_extension_registry
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.next_tool_hints import build_decompile_hints, finalize_hints
+from reversecore_mcp.core.r2_helpers import (
+    analysis_is_skipped,
+    analysis_skipped_failure,
+    is_literal_address,
+    mapped_size,
+    maps_commands,
+    r2_address,
+    seek_commands,
+    split_maps_output,
+    split_seek_output,
+    symbol_not_found,
+    unmapped_address,
+)
 from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_command
 from reversecore_mcp.core.resilience import circuit_breaker
 from reversecore_mcp.core.result import (
@@ -51,6 +65,14 @@ from reversecore_mcp.core.validators import validate_address_format
 
 logger = get_logger(__name__)
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
+
+# Stored with inner cache entries. Older local entries may describe the wrong
+# function (unresolved symbol) or hold an unparsed, empty variable list.
+_CACHE_SCHEMA_KEY = "r2_cache_schema"
+_CACHE_SCHEMA = 2
+
+MAX_CALL_GRAPH_NODES = 500
+_GRAPH_MARKER = "RCMCP_CALL_GRAPH"
 
 
 # ---------------------------------------------------------------------------
@@ -69,7 +91,26 @@ def _validate_addr(address: str, param: str = "function_address") -> ToolResult 
         return failure("VALIDATION_ERROR", str(exc))
 
 
-@circuit_breaker(tool_name="r2ghidra", failure_threshold=3, recovery_timeout=45)
+def _is_usable_cache_entry(cached: ToolResult) -> bool:
+    """Reject local cache entries written under an older contract."""
+    if not isinstance(cached, ToolSuccess):
+        return True
+    metadata = cached.metadata or {}
+    if metadata.get("cache_provenance") in ("local", "legacy_unverified"):
+        return metadata.get(_CACHE_SCHEMA_KEY) == _CACHE_SCHEMA
+    return True  # Imported by the user (rcpack); its provenance is reported
+
+
+def _cache_entry(data: dict[str, Any]) -> ToolResult:
+    return success(data, meta={_CACHE_SCHEMA_KEY: _CACHE_SCHEMA})
+
+
+@circuit_breaker(
+    tool_name="r2ghidra",
+    failure_threshold=3,
+    recovery_timeout=45,
+    per_argument="validated_path",
+)
 async def _r2_run(
     validated_path,
     cmds: list[str],
@@ -100,7 +141,7 @@ async def _r2_run(
     "r2_decompile",
     ttl=86400,
     cache_kwargs=["function_address", "line_offset", "max_lines", "detail"],
-    cache_version=3,
+    cache_version=4,
 )
 async def r2_decompile(
     file_path: str,
@@ -144,28 +185,33 @@ async def r2_decompile(
     # Check cache first
     cached_res = await get_cached_decompile(validated, function_address, use_ghidra=True)
     pseudo_c: str | None = None
+    decompiler = "r2ghidra"
     meta: dict = {}
-    if cached_res is not None:
+    if cached_res is not None and _is_usable_cache_entry(cached_res):
         if isinstance(cached_res, ToolSuccess):
             if isinstance(cached_res.data, dict):
                 pseudo_c = cached_res.data.get("full_pseudo_c") or cached_res.data.get("pseudo_c")
+                decompiler = cached_res.data.get("decompiler") or decompiler
             elif isinstance(cached_res.data, str):
                 pseudo_c = cached_res.data
             if cached_res.metadata:
                 meta.update(cached_res.metadata)
+                meta.pop(_CACHE_SCHEMA_KEY, None)
         elif isinstance(cached_res, ToolError):
             return cached_res
 
     if pseudo_c is None:
-        cmds = [
-            f"s {function_address}",
-            "pdg",  # r2ghidra decompile command
-        ]
+        seek = seek_commands(function_address)
 
         try:
-            output, _ = await _r2_run(validated, cmds, timeout=timeout)
+            # pdg is the r2ghidra decompile command
+            output, _ = await _r2_run(validated, seek + ["pdg"], timeout=timeout)
+            resolved, output = split_seek_output(output, function_address)
         except Exception:
             output = ""
+        else:
+            if resolved is None:
+                return symbol_not_found(function_address)
 
         if (
             not output
@@ -173,12 +219,12 @@ async def r2_decompile(
             or "install the plugin with r2pm" in output.lower()
         ):
             # Fallback to radare2's built-in pdc decompiler
-            fallback_cmds = [
-                f"s {function_address}",
-                "pdc",
-            ]
+            decompiler = "pdc"
             try:
-                fallback_output, _ = await _r2_run(validated, fallback_cmds, timeout=timeout)
+                fallback_output, _ = await _r2_run(validated, seek + ["pdc"], timeout=timeout)
+                resolved, fallback_output = split_seek_output(fallback_output, function_address)
+                if resolved is None:
+                    return symbol_not_found(function_address)
                 if fallback_output and not fallback_output.strip().startswith("ERROR"):
                     output = fallback_output
                 else:
@@ -201,12 +247,12 @@ async def r2_decompile(
         pseudo_c = output.strip()
 
         # Cache the full unwindowed result in database cache for subsequent offset queries
-        full_cached_res = success(
+        full_cached_res = _cache_entry(
             {
                 "function": function_address,
                 "pseudo_c": pseudo_c,
                 "full_pseudo_c": pseudo_c,
-                "decompiler": "r2ghidra",
+                "decompiler": decompiler,
             }
         )
         await set_cached_decompile(validated, function_address, full_cached_res, use_ghidra=True)
@@ -282,6 +328,7 @@ async def r2_decompile(
             {
                 "function": function_address,
                 "signature": signature,
+                "decompiler": decompiler,
                 "detail_level": "summary",
                 "evidence_id": ev_id,
                 "parent_evidence_id": ev_id,
@@ -305,7 +352,7 @@ async def r2_decompile(
             "summary": summary_header,
             "pseudo_c": windowed_pseudo_c,
             "full_pseudo_c": pseudo_c,
-            "decompiler": "r2ghidra",
+            "decompiler": decompiler,
             "line_offset": start_line,
             "max_lines": effective_max,
             "total_lines": total_lines,
@@ -323,32 +370,75 @@ async def r2_decompile(
 # ---------------------------------------------------------------------------
 
 
+def _variable_record(item: dict[str, Any]) -> dict[str, Any]:
+    """Convert one radare2 variable record into a structure field."""
+    ref = item.get("ref")
+    record = {
+        "name": item.get("name", "unknown"),
+        "type": item.get("type", "unknown"),
+        # "ref" holds the location; older radare2 used "delta"
+        "offset": ref.get("offset", 0)
+        if isinstance(ref, dict)
+        else item.get("delta", item.get("offset", 0)),
+        "size": item.get("size", 0),
+        "source": "r2_afvf",
+    }
+    if isinstance(ref, str):
+        record["register"] = ref
+    elif isinstance(ref, dict) and "base" in ref:
+        record["base"] = ref["base"]
+    return record
+
+
+def _parse_function_variables(output: str) -> list[dict[str, Any]] | None:
+    """Parse ``afvj`` output, returning None if it holds no variable listing.
+
+    ``afvj`` prints ``{"reg": [...], "sp": [...], "bp": [...]}`` for a function
+    and ``{}`` where there is none. Older releases printed a flat list.
+    """
+    fields: list[dict[str, Any]] = []
+    recognised = False
+    for line in output.splitlines():
+        try:
+            parsed = json.loads(line.strip())
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and parsed.keys() & {"reg", "sp", "bp"}:
+            items = [item for group in ("bp", "sp", "reg") for item in parsed.get(group) or []]
+        elif isinstance(parsed, list):
+            items = parsed
+        else:
+            continue
+        recognised = True
+        fields.extend(
+            _variable_record(item) for item in items if isinstance(item, dict) and "name" in item
+        )
+    return fields if recognised else None
+
+
 @log_execution(tool_name="r2_recover_structures")
 @track_metrics("r2_recover_structures")
 @handle_tool_errors
-@cache_tool_result(
-    "r2_recover_structures",
-    ttl=86400,
-    cache_kwargs=["function_address"],
-    cache_version=2,
-)
 async def r2_recover_structures(
     file_path: str,
     function_address: str,
     timeout: int = DEFAULT_TIMEOUT,
 ) -> ToolResult:
-    """Recover C struct layouts from a function's memory access patterns.
+    """List a function's arguments and local variables.
 
-    Analyses local variables (``afvf``), function arguments (``afvj``), and
-    cross-references (``axtj``) to infer struct field offsets and types.
+    Reads radare2's variable analysis (``afvj``). The variables are not grouped
+    into C structures, and no struct layout is inferred from memory accesses.
 
     Args:
         file_path: Path to the binary (must be inside the workspace).
-        function_address: Function whose local variables / struct usage to analyse.
+        function_address: Function whose variables to list.
         timeout: Maximum execution time in seconds.
 
     Returns:
-        ToolResult with list of inferred structs and their fields.
+        ToolResult with ``field_count`` and ``structures``, a flat list with one
+        record per variable: ``name``, ``type``, ``offset`` (from ``base``; 0 for
+        register variables), ``size`` (0 when radare2 reports none), ``source``,
+        and ``register`` or ``base``.
 
     Example:
         >>> result = await r2_recover_structures("/workspace/game.exe", "0x4012a0")
@@ -360,50 +450,44 @@ async def r2_recover_structures(
 
     # Check cache first
     cached_res = await get_cached_decompile(validated, function_address, use_ghidra=False)
-    if cached_res is not None:
+    if cached_res is not None and _is_usable_cache_entry(cached_res):
         return cached_res
 
-    cmds = [
-        f"s {function_address}",
-        "afvfj",  # local vars as JSON
-        "afvj",  # function vars JSON
-        "afsj",  # function signature JSON
-    ]
+    if analysis_is_skipped(validated):
+        return analysis_skipped_failure()
+
+    cmds = seek_commands(function_address) + ["afvj"]  # function variables JSON
 
     output, _ = await _r2_run(validated, cmds, timeout=timeout)
+    resolved, output = split_seek_output(output, function_address)
+    if resolved is None:
+        return symbol_not_found(function_address)
 
-    # Parse JSON blocks from interleaved output
-    structures: list[dict] = []
-    for block in output.strip().split("\n"):
-        block = block.strip()
-        if not block:
-            continue
-        try:
-            parsed = json.loads(block)
-            if isinstance(parsed, list):
-                for item in parsed:
-                    if isinstance(item, dict) and "name" in item:
-                        structures.append(
-                            {
-                                "name": item.get("name", "unknown"),
-                                "type": item.get("type", "unknown"),
-                                "offset": item.get("delta", item.get("offset", 0)),
-                                "size": item.get("size", 0),
-                                "source": "r2_afvf",
-                            }
-                        )
-        except (json.JSONDecodeError, ValueError):
-            continue
+    structures = _parse_function_variables(output)
+    if structures is None:
+        if output.strip() == "null":
+            return success(
+                {
+                    "function": function_address,
+                    "structures": [],
+                    "field_count": 0,
+                    "analysis_status": "no_variable_data",
+                }
+            )
+        if output.strip() == "{}":
+            return failure("ANALYSIS_ERROR", f"No function found at '{function_address}'.")
+        return failure(
+            "ANALYSIS_ERROR",
+            f"Could not read the variables of '{function_address}' from radare2 output.",
+        )
 
-    res = success(
-        {
-            "function": function_address,
-            "structures": structures,
-            "field_count": len(structures),
-        }
-    )
-    await set_cached_decompile(validated, function_address, res, use_ghidra=False)
-    return res
+    data = {
+        "function": function_address,
+        "structures": structures,
+        "field_count": len(structures),
+    }
+    await set_cached_decompile(validated, function_address, _cache_entry(data), use_ghidra=False)
+    return success(data)
 
 
 # ---------------------------------------------------------------------------
@@ -444,12 +528,12 @@ async def r2_analyze_function(
     registry = get_extension_registry()
     await registry.execute_headless_scripts(ctx)
 
-    cmds = [
-        f"s {function_address}",
-        "afij",  # function info JSON
-    ]
+    cmds = seek_commands(function_address) + ["afij"]  # function info JSON
 
     output, _ = await _r2_run(validated, cmds, timeout=timeout)
+    resolved, output = split_seek_output(output, function_address)
+    if resolved is None:
+        return symbol_not_found(function_address)
 
     fn_info: dict = {}
     for line in output.strip().split("\n"):
@@ -476,7 +560,7 @@ async def r2_analyze_function(
 
     fn_result = {
         "name": fn_info.get("name", function_address),
-        "offset": fn_info.get("offset", 0),
+        "offset": r2_address(fn_info, 0),
         "size": fn_info.get("size", 0),
         "complexity": fn_info.get("cc", 0),
         "edges": fn_info.get("edges", 0),
@@ -500,6 +584,60 @@ async def r2_analyze_function(
 # ---------------------------------------------------------------------------
 
 
+def _load_json_list(output: str) -> list | None:
+    try:
+        parsed = json.loads(output.strip())
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _walk_call_graph(
+    graph: list, root: str, depth: int
+) -> tuple[set[str], list[dict[str, str]], bool]:
+    """Collect callees and callers of ``root`` up to ``depth`` calls away.
+
+    Args:
+        graph: ``agCj`` records, each naming a function and what it calls
+        root: Function to start from
+        depth: Maximum distance from the root in each direction
+
+    Returns:
+        Tuple of (node names, edges, whether the node limit cut the graph short)
+    """
+    callees: dict[str, list[str]] = {
+        str(entry["name"]): [str(name) for name in entry.get("imports") or []]
+        for entry in graph
+        if isinstance(entry, dict) and entry.get("name")
+    }
+    callers: dict[str, list[str]] = {}
+    for caller, targets in callees.items():
+        for target in targets:
+            callers.setdefault(target, []).append(caller)
+
+    nodes = {root}
+    edges: dict[tuple[str, str], None] = {}  # insertion-ordered set
+    truncated = False
+    for adjacency, outgoing in ((callees, True), (callers, False)):
+        frontier = [root]
+        seen = {root}
+        for _ in range(depth):
+            next_frontier: list[str] = []
+            for node in frontier:
+                for other in adjacency.get(node, []):
+                    if other not in nodes and len(nodes) >= MAX_CALL_GRAPH_NODES:
+                        truncated = True
+                        continue
+                    nodes.add(other)
+                    edges[(node, other) if outgoing else (other, node)] = None
+                    if other not in seen:
+                        seen.add(other)
+                        next_frontier.append(other)
+            frontier = next_frontier
+
+    return nodes, [{"from": src, "to": dst} for src, dst in edges], truncated
+
+
 @log_execution(tool_name="r2_get_call_graph")
 @track_metrics("r2_get_call_graph")
 @handle_tool_errors
@@ -511,8 +649,10 @@ async def r2_get_call_graph(
 ) -> ToolResult:
     """Generate a caller/callee call graph for a function.
 
-    Uses radare2's ``agCd`` (call-graph dot) and ``axtj`` (cross-reference JSON)
-    commands to build a structured graph.
+    Takes radare2's call graph of the whole binary (``agCj``), finds the function
+    containing ``function_address`` (``afij``) and follows its callees and callers
+    up to ``depth`` calls away. Calls that radare2 cannot resolve statically, such
+    as indirect calls, may be missing.
 
     Args:
         file_path: Path to the binary (must be inside the workspace).
@@ -521,7 +661,9 @@ async def r2_get_call_graph(
         timeout: Maximum execution time in seconds.
 
     Returns:
-        ToolResult with ``nodes`` and ``edges`` lists.
+        ToolResult with ``root`` (as requested), ``root_function``, ``depth``,
+        ``nodes``, ``edges`` (``from``/``to`` names), ``node_count``,
+        ``edge_count`` and ``truncated`` (the node limit cut the graph short).
 
     Example:
         >>> result = await r2_get_call_graph("/workspace/malware.elf", "main")
@@ -533,55 +675,45 @@ async def r2_get_call_graph(
         return failure("VALIDATION_ERROR", "depth must be an integer between 1 and 10")
     validated = validate_file_path(file_path)
 
-    cmds = [
-        f"s {function_address}",
-        "axtj",  # cross-references to current function (callers)
-        "axffj",  # calls made by current function (callees)
+    if analysis_is_skipped(validated):
+        return analysis_skipped_failure()
+
+    cmds = seek_commands(function_address) + [
+        "afij",  # the function containing the target
+        f"?e {_GRAPH_MARKER}",
+        "agCj",  # call graph of the whole binary
     ]
 
     output, _ = await _r2_run(validated, cmds, timeout=timeout)
+    resolved, output = split_seek_output(output, function_address)
+    if resolved is None:
+        return symbol_not_found(function_address)
 
-    nodes: set[str] = {function_address}
-    edges: list[dict] = []
+    info_output, _, graph_output = output.partition(_GRAPH_MARKER)
+    info = _load_json_list(info_output)
+    if not info or not isinstance(info[0], dict) or not info[0].get("name"):
+        return failure(
+            "ANALYSIS_ERROR",
+            f"No function found at '{function_address}'.",
+            hint="Verify the address is a valid function entry point.",
+        )
+    graph = _load_json_list(graph_output)
+    if graph is None:
+        return failure("ANALYSIS_ERROR", "Could not read the call graph from radare2 output.")
 
-    for line in output.strip().split("\n"):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            refs = json.loads(line)
-            if not isinstance(refs, list):
-                continue
-            for ref in refs:
-                if not isinstance(ref, dict):
-                    continue
-                src = ref.get("from", {})
-                dst = ref.get("to", ref.get("name", ""))
-                src_name = (
-                    src.get("name", str(src.get("offset", "")))
-                    if isinstance(src, dict)
-                    else str(src)
-                )
-                dst_name = (
-                    str(dst.get("name", str(dst.get("offset", dst))))
-                    if isinstance(dst, dict)
-                    else str(dst)
-                )
-                if src_name and dst_name:
-                    nodes.add(src_name)
-                    nodes.add(dst_name)
-                    edges.append({"from": src_name, "to": dst_name})
-        except (json.JSONDecodeError, ValueError):
-            continue
+    root = str(info[0]["name"])
+    nodes, edges, truncated = _walk_call_graph(graph, root, depth)
 
     return success(
         {
             "root": function_address,
+            "root_function": root,
             "depth": depth,
             "nodes": sorted(nodes),
             "edges": edges,
             "node_count": len(nodes),
             "edge_count": len(edges),
+            "truncated": truncated,
         }
     )
 
@@ -608,7 +740,8 @@ async def r2_simulate_patch(
 
     Args:
         file_path: Path to the binary (must be inside the workspace).
-        address: Target address (e.g. ``0x401020``).
+        address: Target address (e.g. ``0x401020``). Every patched byte must be
+            mapped by the binary.
         patch_bytes: Hex string of bytes to write (e.g. ``"9090"`` for 2 NOPs).
         timeout: Maximum execution time in seconds.
 
@@ -632,16 +765,26 @@ async def r2_simulate_patch(
     validated = validate_file_path(file_path)
 
     # Read original bytes first (read-only session)
+    byte_count = len(patch_bytes_clean) // 2
     read_cmds = [
-        f"s {address}",
-        f"px {len(patch_bytes_clean) // 2}",  # show original bytes
-        f"pd {len(patch_bytes_clean) // 2}",  # disassemble original
+        *seek_commands(address),
+        *maps_commands(),
+        f"px {byte_count}",  # show original bytes
+        f"pd {byte_count}",  # disassemble original
     ]
     original_output, _ = await _r2_run(validated, read_cmds, timeout=timeout)
+    resolved, original_output = split_seek_output(original_output, address)
+    if resolved is None:
+        return symbol_not_found(address)
+    listing, original_output = split_maps_output(original_output)
+    needed = max(byte_count, 1)
+    if mapped_size(listing, resolved, needed) < needed:
+        return unmapped_address(address, resolved)
 
     # Simulate the patch only on a separate, temporary copy.
     patch_cmds = [
-        f"s {address}",
+        # A verified name is patched at the address it resolved to
+        f"s {address}" if is_literal_address(address) else f"s {resolved:#x}",
         f"wx {patch_bytes_clean}",  # write patch bytes
         f"pd {max(1, len(patch_bytes_clean) // 4)}",  # disassemble patched region
         "pdg",  # r2ghidra decompile after patch
@@ -702,7 +845,7 @@ async def r2_simulate_patch(
         {
             "address": address,
             "patch_bytes": patch_bytes_clean,
-            "byte_count": len(patch_bytes_clean) // 2,
+            "byte_count": byte_count,
             "original_disasm": original_output.strip(),
             "patched_output": patched_output.strip(),
             "note": "Original file is NOT modified. Patch was applied to a temporary copy.",

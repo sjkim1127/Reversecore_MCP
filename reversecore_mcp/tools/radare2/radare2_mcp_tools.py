@@ -16,10 +16,13 @@ SECURITY PHILOSOPHY:
 from __future__ import annotations
 
 import asyncio
+import base64
+import functools
 import os
 import re
 import shutil
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastmcp import FastMCP
@@ -32,6 +35,19 @@ from reversecore_mcp.core.exceptions import ToolExecutionError, ValidationError
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.plugin import Plugin
+from reversecore_mcp.core.r2_helpers import (
+    calculate_dynamic_timeout,
+    is_literal_address,
+    mapped_size,
+    maps_commands,
+    r2_address,
+    safe_parse_json_output,
+    seek_commands,
+    split_maps_output,
+    split_seek_output,
+    symbol_not_found,
+    unmapped_address,
+)
 from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_command
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
@@ -45,6 +61,7 @@ from reversecore_mcp.tools.radare2.r2_session import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
     R2Session,
+    _arch_override_cmds,
     _filter_lines_by_regex_async,
     _filter_named_functions,
     _is_regex_filter_error,
@@ -61,6 +78,37 @@ logger = get_logger(__name__)
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
 RAW_COMMAND_TIMEOUT = min(DEFAULT_TIMEOUT, 30)
 RAW_COMMAND_OUTPUT_LIMIT = 1_000_000
+# radare2 silently drops command lines that outgrow its buffer (about 4 KiB).
+MAX_COMMENT_BYTES = 2048
+_ANALYSIS_DEPENDENT_COMMANDS = frozenset({"afl", "aflj", "axt"})
+# "<return type> <name>(<arguments>)"; group 1 is the name.
+_PROTOTYPE_PATTERN = re.compile(r"[^()]*?([A-Za-z_][A-Za-z0-9_.]*)\s*\(.*\)")
+# radare2 takes an asterisk written against the function name as part of the name
+_POINTER_BEFORE_NAME = re.compile(r"(\*+)\s*(?=[A-Za-z_][A-Za-z0-9_.]*\s*\()")
+# Names in a math expression; digits and letters inside a number are not names
+_EXPRESSION_NAME = re.compile(r"(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_.]*")
+
+
+def _reports_errors(
+    func: Callable[..., Awaitable[dict[str, Any]]],
+) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Return session failures as the tools' error response instead of raising."""
+
+    @functools.wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return await func(*args, **kwargs)
+        except (ToolExecutionError, ValidationError) as exc:
+            return {"status": "error", "message": str(exc)}
+
+    return wrapper
+
+
+def _no_function_error(address: str) -> ToolExecutionError:
+    return ToolExecutionError(
+        f"No function found at {address}. Radare2_disassemble shows raw instructions; "
+        "Radare2_analyze with a higher level may recover more functions."
+    )
 
 
 class Radare2ToolsPlugin(Plugin):
@@ -82,6 +130,33 @@ class Radare2ToolsPlugin(Plugin):
     def _touch_session(self, session_id: str) -> None:
         self._session_last_used[session_id] = time.monotonic()
 
+    def _command_timeout(self, session: R2Session) -> int:
+        file_path = getattr(session, "file_path", None)
+        if isinstance(file_path, str):
+            return calculate_dynamic_timeout(file_path, DEFAULT_TIMEOUT)
+        return DEFAULT_TIMEOUT
+
+    async def _with_session(
+        self, session: R2Session, call: Callable[[], Any], timeout: float, what: str
+    ) -> Any:
+        """Run blocking work on a session: serialized, off the event loop and bounded."""
+        lock = self._session_locks.setdefault(session.session_id, asyncio.Lock())
+        async with lock:
+            if not session.is_open:
+                raise ToolExecutionError("Radare2 session is closed")
+            self._touch_session(session.session_id)
+            try:
+                return await asyncio.wait_for(asyncio.to_thread(call), timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                # Cancelling to_thread does not stop its worker. Kill the
+                # owned r2pipe child so its blocking pipe read exits.
+                await asyncio.to_thread(session.terminate)
+                raise ToolExecutionError(
+                    f"{what} timed out after {timeout}s; session terminated"
+                ) from exc
+            finally:
+                self._touch_session(session.session_id)
+
     async def _run_session_cmd(
         self,
         session: R2Session,
@@ -91,61 +166,106 @@ class Radare2ToolsPlugin(Plugin):
         max_output_size: int | None = None,
     ) -> str:
         """Serialize commands per r2pipe process and keep blocking I/O off the event loop."""
-        lock = self._session_locks.setdefault(session.session_id, asyncio.Lock())
-        async with lock:
-            if not session.is_open:
-                raise ToolExecutionError("Radare2 session is closed")
-            self._touch_session(session.session_id)
-            try:
-                command_task = asyncio.to_thread(session.cmd, command)
-                if timeout is None:
-                    result = await command_task
+        if timeout is None:
+            timeout = self._command_timeout(session)
+        result: str = await self._with_session(
+            session, functools.partial(session.cmd, command), timeout, "Radare2 command"
+        )
+
+        if max_output_size is not None:
+            output_bytes = result.encode("utf-8", errors="replace")
+            if len(output_bytes) > max_output_size:
+                try:
+                    from reversecore_mcp.core.execution import persist_output_artifact
+
+                    _, rel_path = persist_output_artifact(
+                        f"r2_{session.session_id}_{command}",
+                        output_bytes,
+                        prefix="r2",
+                    )
+                    marker = f"\n[output truncated at {max_output_size} bytes. Full output preserved in {rel_path}. Use retrieve_truncated_output to read.]".encode()
+                except Exception:
+                    marker = b"\n[output truncated]"
+                if max_output_size >= len(marker):
+                    result = (
+                        output_bytes[: max(0, max_output_size - len(marker))] + marker
+                    ).decode("utf-8", errors="ignore")
                 else:
-                    try:
-                        result = await asyncio.wait_for(command_task, timeout=timeout)
-                    except asyncio.TimeoutError as exc:
-                        # Cancelling to_thread does not stop its worker. Kill the
-                        # owned r2pipe child so its blocking pipe read exits.
-                        await asyncio.to_thread(session.terminate)
-                        raise ToolExecutionError(
-                            f"Radare2 command timed out after {timeout}s; session terminated"
-                        ) from exc
-
-                if max_output_size is not None:
-                    output_bytes = result.encode("utf-8", errors="replace")
-                    if len(output_bytes) > max_output_size:
-                        try:
-                            from reversecore_mcp.core.execution import persist_output_artifact
-
-                            _, rel_path = persist_output_artifact(
-                                f"r2_{session.session_id}_{command}",
-                                output_bytes,
-                                prefix="r2",
-                            )
-                            marker = f"\n[output truncated at {max_output_size} bytes. Full output preserved in {rel_path}. Use retrieve_truncated_output to read.]".encode()
-                        except Exception:
-                            marker = b"\n[output truncated]"
-                        if max_output_size >= len(marker):
-                            result = (
-                                output_bytes[: max(0, max_output_size - len(marker))] + marker
-                            ).decode("utf-8", errors="ignore")
-                        else:
-                            result = output_bytes[:max_output_size].decode("utf-8", errors="ignore")
-                return result
-            finally:
-                self._touch_session(session.session_id)
+                    result = output_bytes[:max_output_size].decode("utf-8", errors="ignore")
+        return result
 
     async def _run_session_analyze(self, session: R2Session, level: int) -> Any:
         """Serialize blocking analysis for a session in a worker thread."""
-        lock = self._session_locks.setdefault(session.session_id, asyncio.Lock())
-        async with lock:
-            if not session.is_open:
-                raise ToolExecutionError("Radare2 session is closed")
-            self._touch_session(session.session_id)
+        # Deeper levels do far more work, so they get proportionally longer.
+        timeout = self._command_timeout(session) * max(1, level)
+        return await self._with_session(
+            session,
+            functools.partial(session.analyze, level),
+            timeout,
+            f"Radare2 analysis (level {level}; a lower level may finish)",
+        )
+
+    async def _functions_at(self, session: R2Session, address: str) -> list[dict[str, Any]]:
+        """Analyzed functions containing ``address``."""
+        raw = (await self._run_session_cmd(session, f"afij @ {address}")).strip()
+        if not raw:
+            return []
+        try:
+            records = json.loads(raw)
+        except Exception as exc:
+            raise ToolExecutionError(
+                f"Could not parse radare2 function data for {address}"
+            ) from exc
+        if not isinstance(records, list):
+            return []
+        return [record for record in records if isinstance(record, dict)]
+
+    async def _resolve_address(self, session: R2Session, address: str) -> str:
+        """Return the address a symbol or expression stands for, failing if unknown.
+
+        radare2 evaluates an unknown term to 0, so ``?v main+typo`` silently means
+        ``main``. A seek fails for such an expression, so seek and then return to
+        where the session was.
+        """
+        if is_literal_address(address) or address.lstrip("-").isdigit():
+            return address
+
+        def lookup() -> str:
+            previous = session.cmd("s").strip()
             try:
-                return await asyncio.to_thread(session.analyze, level)
+                return session.cmd(";".join(seek_commands(address)))
             finally:
-                self._touch_session(session.session_id)
+                if previous:
+                    session.cmd(f"s {previous}")
+
+        output = await self._with_session(
+            session, lookup, self._command_timeout(session), "Radare2 symbol lookup"
+        )
+        resolved, _ = split_seek_output(output, address)
+        if resolved is None:
+            raise ToolExecutionError(f"Cannot resolve symbol or expression: {address}")
+        return hex(resolved)
+
+    async def _flag_names(self, session: R2Session) -> set[str]:
+        """Names of every flag in the session."""
+        flags = safe_parse_json_output(await self._run_session_cmd(session, "fj"))
+        if not isinstance(flags, list):
+            raise ToolExecutionError("radare2 did not list its flags")
+        return {str(flag.get("name")) for flag in flags if isinstance(flag, dict)}
+
+    async def _function_start(self, session: R2Session, address: str) -> str:
+        """Resolve ``address`` to a function start, for commands that modify a function."""
+        target = await self._resolve_address(session, address)
+        functions = await self._functions_at(session, target)
+        if not functions:
+            raise _no_function_error(address)
+        value = (await self._run_session_cmd(session, f"?v {target}")).strip()
+        starts = [hex(start) for item in functions if (start := r2_address(item)) is not None]
+        if value.startswith("0x") and hex(int(value, 16)) in starts:
+            return hex(int(value, 16))
+        raise ToolExecutionError(
+            f"No function starts at {address}; it is inside the function at {', '.join(starts)}"
+        )
 
     async def _close_session_locked(self, session_id: str, *, wait: bool = True) -> bool:
         """Close and remove a session while the lifecycle lock is held."""
@@ -240,53 +360,75 @@ class Radare2ToolsPlugin(Plugin):
         except ValidationError as exc:
             raise ToolExecutionError(f"Invalid Radare2 file path: {file_path}") from exc
 
+        # Reject an unusable override before touching any radare2 process.
+        _arch_override_cmds(arch, bits)
+
         async with self._lock:
             # 2. Check existing session (double-checked locking pattern)
+            existing = None
             if file_path in self._file_to_session:
                 sid = self._file_to_session[file_path]
                 if sid in self._sessions:
-                    session = self._sessions[sid]
-                    if session.is_open:
+                    if self._sessions[sid].is_open:
+                        existing = self._sessions[sid]
                         self._session_locks.setdefault(sid, asyncio.Lock())
                         self._touch_session(sid)
-                        return session
-                    await self._close_session_locked(sid)
+                    else:
+                        await self._close_session_locked(sid)
 
-            await self._evict_stale_sessions_locked()
+            if existing is None:
+                return await self._open_session_locked(file_path, auto_analyze, arch, bits)
 
-            # 3. Create new session (blocking I/O wrapped in thread)
-            try:
-                # Validate file availability again inside lock
-                if not os.path.exists(file_path):
-                    raise ValueError(f"File not found: {file_path}")
+        if arch is not None or bits is not None:
+            await self._with_session(
+                existing,
+                functools.partial(existing.apply_arch, arch, bits),
+                self._command_timeout(existing),
+                "Radare2 architecture change",
+            )
+        return existing
 
-                # Use to_thread for blocking R2 spawning
-                session = await asyncio.to_thread(R2Session, file_path)
-                # IMPORTANT: R2Session(file_path) does NOT open the file automatically.
-                # We must explicitly open it, otherwise all Radare2_* tools will fail
-                # with is_open == False (and Radare2_open_file always returns R2_OPEN_FAILED).
-                opened = await asyncio.to_thread(session.open, file_path, arch, bits)
-                if not opened:
-                    raise ValueError(session.last_error or "Failed to open file with r2pipe")
+    async def _open_session_locked(
+        self,
+        file_path: str,
+        auto_analyze: bool,
+        arch: str | None,
+        bits: int | None,
+    ) -> R2Session:
+        """Create and register a session while the lifecycle lock is held."""
+        await self._evict_stale_sessions_locked()
 
-                # 4. Store session
-                self._sessions[session.session_id] = session
-                self._file_to_session[file_path] = session.session_id
-                self._session_locks[session.session_id] = asyncio.Lock()
-                self._touch_session(session.session_id)
+        # 3. Create new session (blocking I/O wrapped in thread)
+        try:
+            # Validate file availability again inside lock
+            if not os.path.exists(file_path):
+                raise ValueError(f"File not found: {file_path}")
 
-                # 5. Auto analyze if requested
-                if auto_analyze:
-                    # Async analysis call (assuming session.analyze is async or needs wrapping)
-                    # For now, R2Session methods are sync, so we wrap them
-                    await self._run_session_cmd(session, "aaa")
+            # Use to_thread for blocking R2 spawning
+            session = await asyncio.to_thread(R2Session, file_path)
+            # IMPORTANT: R2Session(file_path) does NOT open the file automatically.
+            # We must explicitly open it, otherwise all Radare2_* tools will fail
+            # with is_open == False (and Radare2_open_file always returns R2_OPEN_FAILED).
+            opened = await asyncio.to_thread(session.open, file_path, arch, bits)
+            if not opened:
+                raise ValueError(session.last_error or "Failed to open file with r2pipe")
 
-                return session
+            # 4. Store session
+            self._sessions[session.session_id] = session
+            self._file_to_session[file_path] = session.session_id
+            self._session_locks[session.session_id] = asyncio.Lock()
+            self._touch_session(session.session_id)
 
-            except Exception as e:
-                logger.error(f"Failed to create R2 session for {file_path}: {e}")
-                # Raise exception instead of returning dummy session that may also fail
-                raise ToolExecutionError(f"Cannot open file with radare2: {file_path}") from e
+            # 5. Auto analyze if requested
+            if auto_analyze:
+                await self._ensure_analyzed(session)
+
+            return session
+
+        except Exception as e:
+            logger.error(f"Failed to create R2 session for {file_path}: {e}")
+            # Raise exception instead of returning dummy session that may also fail
+            raise ToolExecutionError(f"Cannot open file with radare2: {file_path} ({e})") from e
 
     async def _ensure_analyzed(self, session: R2Session, level: int = 1) -> None:
         """
@@ -313,6 +455,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_open_file(
             file_path: str, arch: str | None = None, bits: int | None = None
         ) -> dict[str, Any]:
@@ -338,7 +481,7 @@ class Radare2ToolsPlugin(Plugin):
                     "error_code": "INVALID_PATH",
                 }
 
-            session = await self._get_or_create_session(abs_path)
+            session = await self._get_or_create_session(abs_path, arch=arch, bits=bits)
 
             if session.is_open:
                 return {
@@ -364,6 +507,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_close_file(file_path: str) -> dict[str, Any]:
             """
             Close the currently open radare2 session for a file.
@@ -401,6 +545,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_analyze(
             file_path: str,
             level: int = 2,
@@ -437,13 +582,20 @@ class Radare2ToolsPlugin(Plugin):
             await self._run_session_analyze(session, level)
             func_count = (await self._run_session_cmd(session, "aflc")).strip()
 
+            if not func_count.isdigit():
+                return {
+                    "status": "error",
+                    "message": "radare2 did not report a function count after analysis",
+                }
+
             return {
                 "status": "success",
                 "message": f"Analysis completed with level {level}",
-                "function_count": int(func_count) if func_count.isdigit() else 0,
+                "function_count": int(func_count),
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_run_command(
             file_path: str,
             command: str,
@@ -470,18 +622,19 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            try:
-                result = await self._run_session_cmd(
-                    session,
-                    command,
-                    timeout=RAW_COMMAND_TIMEOUT,
-                    max_output_size=RAW_COMMAND_OUTPUT_LIMIT,
-                )
-            except ToolExecutionError as e:
-                return {"status": "error", "message": str(e)}
+            if command.split()[0] in _ANALYSIS_DEPENDENT_COMMANDS:
+                await self._ensure_analyzed(session)
+
+            result = await self._run_session_cmd(
+                session,
+                command,
+                timeout=RAW_COMMAND_TIMEOUT,
+                max_output_size=RAW_COMMAND_OUTPUT_LIMIT,
+            )
             return {"status": "success", "output": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_calculate(
             file_path: str,
             expression: str,
@@ -509,7 +662,9 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            # Use validated expression
+            # radare2 evaluates a name it does not know as 0, so resolve every name first
+            for name in _EXPRESSION_NAME.findall(expression):
+                await self._resolve_address(session, name)
             result = (await self._run_session_cmd(session, f"?v {expression}")).strip()
             return {
                 "status": "success",
@@ -522,6 +677,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_functions(
             file_path: str,
             only_named: bool = False,
@@ -562,6 +718,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_functions_tree(
             file_path: str,
         ) -> dict[str, Any]:
@@ -578,10 +735,17 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            result = await self._run_session_cmd(session, "aflm")
-            return {"status": "success", "output": result.strip()}
+            await self._ensure_analyzed(session)
+            result = (await self._run_session_cmd(session, "aflm")).strip()
+            if not result:
+                return {
+                    "status": "error",
+                    "message": "radare2 analysis found no functions in this file",
+                }
+            return {"status": "success", "output": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_show_function_details(
             file_path: str,
             address: str | None = None,
@@ -607,14 +771,18 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
+            await self._ensure_analyzed(session)
+            command = "afi"
             if address:
-                result = await self._run_session_cmd(session, f"afi @ {address}")
-            else:
-                result = await self._run_session_cmd(session, "afi")
+                command = f"afi @ {await self._resolve_address(session, address)}"
+            result = await self._run_session_cmd(session, command)
+            if not result.strip():
+                raise _no_function_error(address or "the current address")
 
             return {"status": "success", "output": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_get_current_address(
             file_path: str,
         ) -> dict[str, Any]:
@@ -641,6 +809,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_get_function_prototype(
             file_path: str,
             address: str,
@@ -665,10 +834,15 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            result = (await self._run_session_cmd(session, f"afs @ {address}")).strip()
+            await self._ensure_analyzed(session)
+            target = await self._resolve_address(session, address)
+            result = (await self._run_session_cmd(session, f"afs @ {target}")).strip()
+            if not result:
+                raise _no_function_error(address)
             return {"status": "success", "prototype": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_set_function_prototype(
             file_path: str,
             address: str,
@@ -691,16 +865,36 @@ class Radare2ToolsPlugin(Plugin):
             except ValidationError as e:
                 return {"status": "error", "message": str(e)}
 
+            # radare2 reads "~" as a filter and "#" as a comment, truncating the command.
+            if "~" in prototype or "#" in prototype:
+                return {"status": "error", "message": "Prototype must not contain '~' or '#'"}
+
             # Sanitize prototype (remove dangerous chars)
-            safe_prototype = _sanitize_for_r2_cmd(prototype)
+            safe_prototype = _sanitize_for_r2_cmd(prototype).strip()
+            safe_prototype = _POINTER_BEFORE_NAME.sub(r"\1 ", safe_prototype)
             if not safe_prototype:
                 return {"status": "error", "message": "Invalid prototype"}
+
+            # radare2 renames the function to garbage when it cannot parse a declaration.
+            declaration = _PROTOTYPE_PATTERN.fullmatch(safe_prototype)
+            if declaration is None or safe_prototype.count("(") != safe_prototype.count(")"):
+                return {
+                    "status": "error",
+                    "message": "Prototype must be a C declaration such as 'int name(char *arg)'",
+                }
 
             session = await self._get_or_create_session(file_path)
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            await self._run_session_cmd(session, f"afs {safe_prototype} @ {address}")
+            await self._ensure_analyzed(session)
+            start = await self._function_start(session, address)
+            await self._run_session_cmd(session, f"afs {safe_prototype} @ {start}")
+            after = (await self._run_session_cmd(session, f"afs @ {start}")).strip()
+
+            name = re.escape(declaration.group(1))
+            if not re.search(rf"(?<![\w.*]){name}\s*\(", after):
+                return {"status": "error", "message": "radare2 did not apply the prototype"}
             return {"status": "success", "message": "Function prototype set"}
 
         # =====================================================================
@@ -708,6 +902,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_show_headers(
             file_path: str,
         ) -> dict[str, Any]:
@@ -734,6 +929,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_sections(
             file_path: str,
         ) -> dict[str, Any]:
@@ -760,6 +956,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_imports(
             file_path: str,
             filter: str | None = None,
@@ -790,6 +987,7 @@ class Radare2ToolsPlugin(Plugin):
             return {"status": "success", "imports": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_symbols(
             file_path: str,
             filter: str | None = None,
@@ -818,6 +1016,7 @@ class Radare2ToolsPlugin(Plugin):
             return {"status": "success", "symbols": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_entrypoints(
             file_path: str,
         ) -> dict[str, Any]:
@@ -838,6 +1037,7 @@ class Radare2ToolsPlugin(Plugin):
             return {"status": "success", "entrypoints": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_libraries(
             file_path: str,
         ) -> dict[str, Any]:
@@ -858,6 +1058,7 @@ class Radare2ToolsPlugin(Plugin):
             return {"status": "success", "libraries": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_strings(
             file_path: str,
             filter: str | None = None,
@@ -959,6 +1160,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_all_strings(
             file_path: str,
             filter: str | None = None,
@@ -1066,6 +1268,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_classes(
             file_path: str,
             filter: str | None = None,
@@ -1094,6 +1297,7 @@ class Radare2ToolsPlugin(Plugin):
             return {"status": "success", "classes": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_methods(
             file_path: str,
             classname: str,
@@ -1126,6 +1330,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_disassemble(
             file_path: str,
             address: str,
@@ -1163,7 +1368,10 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            result = await self._run_session_cmd(session, f"pd {num_instructions} @ {address}")
+            if not is_literal_address(address):
+                await self._ensure_analyzed(session)  # function names come from analysis
+            target = await self._resolve_address(session, address)
+            result = await self._run_session_cmd(session, f"pd {num_instructions} @ {target}")
 
             if detail == "summary":
                 lines = [line.strip() for line in result.splitlines() if line.strip()]
@@ -1218,6 +1426,7 @@ class Radare2ToolsPlugin(Plugin):
             return {"status": "success", "disassembly": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_disassemble_function(
             file_path: str,
             address: str,
@@ -1255,15 +1464,8 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            # Auto-resolve symbol names to addresses.
-            # If address looks like a symbol name (not a hex / decimal literal),
-            # attempt resolution via radare2's `?v` expression evaluator.
-            resolved_address = address
-            if not address.startswith("0x") and not address.lstrip("-").isdigit():
-                resolved = (await self._run_session_cmd(session, f"?v {address}")).strip()
-                if resolved and resolved.startswith("0x"):
-                    resolved_address = resolved
-                    logger.debug("Resolved symbol '%s' -> %s", address, resolved_address)
+            await self._ensure_analyzed(session)
+            resolved_address = await self._resolve_address(session, address)
 
             if page_size > MAX_PAGE_SIZE:
                 page_size = MAX_PAGE_SIZE
@@ -1283,7 +1485,7 @@ class Radare2ToolsPlugin(Plugin):
                 if ops:
                     instruction_tuples = []
                     for op in ops:
-                        addr_val = op.get("offset")
+                        addr_val = r2_address(op)
                         addr_str = (
                             hex(addr_val) if isinstance(addr_val, int) else str(addr_val or "")
                         )
@@ -1354,6 +1556,8 @@ class Radare2ToolsPlugin(Plugin):
                     }
 
             result = await self._run_session_cmd(session, f"pdf @ {resolved_address}")
+            if not result.strip():
+                raise _no_function_error(address)
 
             if detail == "summary":
                 lines = [line.strip() for line in result.splitlines() if line.strip()]
@@ -1420,6 +1624,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_decompile_function(
             file_path: str,
             address: str,
@@ -1457,7 +1662,11 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            result = await self._run_session_cmd(session, f"pdc @ {address}")
+            await self._ensure_analyzed(session)
+            target = await self._resolve_address(session, address)
+            result = await self._run_session_cmd(session, f"pdc @ {target}")
+            if not result.strip():
+                raise _no_function_error(address)
             lines = result.splitlines()
             total_lines = len(lines)
 
@@ -1549,6 +1758,7 @@ class Radare2ToolsPlugin(Plugin):
             }
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_list_decompilers(
             file_path: str,
         ) -> dict[str, Any]:
@@ -1569,6 +1779,7 @@ class Radare2ToolsPlugin(Plugin):
             return {"status": "success", "decompilers": result}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_use_decompiler(
             file_path: str,
             name: str,
@@ -1618,6 +1829,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_xrefs_to(
             file_path: str,
             address: str,
@@ -1633,7 +1845,10 @@ class Radare2ToolsPlugin(Plugin):
 
             Returns:
                 Structured list of xrefs with callers_by_function and xref_count.
-                xref_count=0 means NO callers exist (not an error).
+                xref_count=0 means static analysis recorded no direct reference to
+                the function; it does not prove that the function is unused.
+                An address outside every analyzed function with no references
+                is an error, because nothing can be concluded about it.
                 Each xref entry contains: from, type, opcode, ref.
             """
             # Validate address
@@ -1646,15 +1861,16 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
+            await self._ensure_analyzed(session)
+            target = await self._resolve_address(session, address)
+
             # Use JSON output (axtj) for structured, unambiguous results.
             # axt returns an empty string when no xrefs exist, making it
             # impossible to distinguish "no xrefs" from an error. axtj
             # returns [] in that case, which is unambiguous.
-            raw = (await self._run_session_cmd(session, f"axtj @ {address}")).strip()
+            raw = (await self._run_session_cmd(session, f"axtj @ {target}")).strip()
             try:
-                xrefs_list = json.loads(raw) if raw else []
-                if not isinstance(xrefs_list, list):
-                    xrefs_list = []
+                xrefs_list = json.loads(raw)
             except Exception as exc:
                 logger.debug(
                     "Failed to parse xref JSON for address %s — %s (raw=%.80s)",
@@ -1662,7 +1878,12 @@ class Radare2ToolsPlugin(Plugin):
                     exc,
                     raw,
                 )
-                xrefs_list = []
+                xrefs_list = None
+            if not isinstance(xrefs_list, list):
+                return {
+                    "status": "error",
+                    "message": f"radare2 returned no usable cross-reference data for {address}",
+                }
 
             # Group callers by function
             callers_by_function: dict[str, list[str]] = {}
@@ -1688,11 +1909,20 @@ class Radare2ToolsPlugin(Plugin):
 
             note = None
             if not xrefs_list:
+                if not await self._functions_at(session, target):
+                    return {
+                        "status": "error",
+                        "message": (
+                            f"radare2 recorded no cross-references to {address}, and it is not "
+                            "inside an analyzed function, so the result is inconclusive "
+                            "(data, unanalyzed code or a wrong address)"
+                        ),
+                    }
                 note = (
-                    f"No cross-references found to address {address}. "
-                    "This means no code in the binary directly calls or jumps to this address "
-                    "via a statically-visible instruction. The function may be invoked "
-                    "via indirect call, PLT, or is an orphan/dead-code export."
+                    f"No cross-references found to address {address}. Static analysis "
+                    "recorded no direct reference; this does not prove the code is unused, "
+                    "since it may be reached indirectly (pointers, vtables, callbacks, "
+                    "exports) or from code that was not analyzed."
                 )
 
             return {
@@ -1712,6 +1942,7 @@ class Radare2ToolsPlugin(Plugin):
         # =====================================================================
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_rename_function(
             file_path: str,
             address: str,
@@ -1739,10 +1970,19 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            await self._run_session_cmd(session, f"afn {name} @ {address}")
+            await self._ensure_analyzed(session)
+            start = await self._function_start(session, address)
+            await self._run_session_cmd(session, f"afn {name} @ {start}")
+            functions = await self._functions_at(session, start)
+            if not any(function.get("name") == name for function in functions):
+                return {
+                    "status": "error",
+                    "message": f"radare2 did not rename the function; '{name}' may be in use",
+                }
             return {"status": "success", "message": f"Function renamed to {name}"}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_rename_flag(
             file_path: str,
             address: str,
@@ -1773,12 +2013,26 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
+            # "fr" says nothing when it changes nothing, so check before and after.
+            flags = await self._flag_names(session)
+            if name not in flags:
+                return {"status": "error", "message": f"No flag is named '{name}'"}
+            if new_name != name and new_name in flags:
+                return {"status": "error", "message": f"A flag named '{new_name}' already exists"}
+
             result = await self._run_session_cmd(session, f"fr {name} {new_name} @ {address}")
             if result.strip():
                 return {"status": "error", "message": result}
+            flags = await self._flag_names(session)
+            if new_name not in flags or (new_name != name and name in flags):
+                return {
+                    "status": "error",
+                    "message": f"radare2 did not rename the flag '{name}' to '{new_name}'",
+                }
             return {"status": "success", "message": f"Flag renamed to {new_name}"}
 
         @mcp.tool()
+        @_reports_errors
         async def Radare2_set_comment(
             file_path: str,
             address: str,
@@ -1801,9 +2055,9 @@ class Radare2ToolsPlugin(Plugin):
             except ValidationError as e:
                 return {"status": "error", "message": str(e)}
 
-            # Sanitize message (remove dangerous chars but allow more characters for comments)
-            safe_message = _sanitize_for_r2_cmd(message)
-            if not safe_message:
+            # The text travels base64-encoded, so no character needs stripping. A NUL
+            # would end radare2's reply early when the comment is read back.
+            if not message.strip() or "\x00" in message:
                 return {
                     "status": "error",
                     "message": "Comment message is empty or invalid",
@@ -1813,7 +2067,22 @@ class Radare2ToolsPlugin(Plugin):
             if not session.is_open:
                 return {"status": "error", "message": "Failed to open file"}
 
-            await self._run_session_cmd(session, f"CC {safe_message} @ {address}")
+            target = await self._resolve_address(session, address)
+            existing = (await self._run_session_cmd(session, f"CC. @ {target}")).removesuffix("\n")
+            # CCu replaces the comment, so append to what is already there.
+            comment = f"{existing} {message}" if existing else message
+            payload = comment.encode("utf-8", errors="replace")
+            if len(payload) > MAX_COMMENT_BYTES:
+                return {
+                    "status": "error",
+                    "message": f"Comment would exceed {MAX_COMMENT_BYTES} bytes",
+                }
+
+            encoded = base64.b64encode(payload).decode("ascii")
+            await self._run_session_cmd(session, f"CCu base64:{encoded} @ {target}")
+            stored = await self._run_session_cmd(session, f"CC. @ {target}")
+            if stored.strip() != comment.strip():
+                return {"status": "error", "message": "radare2 did not store the comment"}
             return {"status": "success", "message": "Comment added"}
 
         # NOTE: Radare2_list_files and Radare2_run_javascript are REMOVED
@@ -1938,11 +2207,12 @@ async def emulate_machine_code(
 
     # 3. Build radare2 ESIL emulation command chain
     esil_cmds = [
-        f"s {start_address}",  # Seek to start address
+        *seek_commands(start_address),  # Seek, and report whether it worked
+        *maps_commands(),
         "aei",  # Initialize ESIL VM
         "aeim",  # Initialize ESIL memory (stack)
         "aeip",  # Initialize program counter to current seek
-        f"aes {instructions}",  # Step through N instructions
+        f"{instructions}aes",  # Step N times ("aes N" misbehaves before radare2 6.2)
         "ar",  # Show all registers
     ]
 
@@ -1956,7 +2226,15 @@ async def emulate_machine_code(
             base_timeout=timeout,
         )
 
-        # 5. Parse register state
+        # 5. Refuse to report registers for a start that is not the requested code
+        address, output = split_seek_output(output, start_address)
+        if address is None:
+            return symbol_not_found(start_address)
+        listing, output = split_maps_output(output)
+        if not mapped_size(listing, address, 1):
+            return unmapped_address(start_address, address)
+
+        # 6. Parse register state
         register_state = _parse_register_state(output)
 
         if not register_state:
@@ -1966,7 +2244,7 @@ async def emulate_machine_code(
                 hint="The binary may not be compatible with ESIL emulation, or the start address is invalid",
             )
 
-        # 6. Build result with metadata
+        # 7. Build result with metadata
         return success(
             register_state,
             bytes_read=bytes_read,

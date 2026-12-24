@@ -139,7 +139,9 @@ def _pure_python_pe_fallback(data: bytes) -> dict[str, Any] | None:
         return None
 
 
-def _pure_python_elf_fallback(data: bytes) -> dict[str, Any] | None:
+def _pure_python_elf_fallback(
+    data: bytes, *, measure_entropy: bool = True
+) -> dict[str, Any] | None:
     """Parse ELF binary headers and sections using standard library `struct`."""
     if len(data) < 52 or data[:4] != b"\x7fELF":
         return None
@@ -277,8 +279,9 @@ def _pure_python_elf_fallback(data: bytes) -> dict[str, Any] | None:
 
                 sec_entropy = 0.0
                 if sh_size > 0 and sh_offset < len(data) and sh_type != 8:  # SHT_NOBITS
-                    sec_slice = data[sh_offset : min(sh_offset + sh_size, len(data))]
-                    sec_entropy = calculate_shannon_entropy(sec_slice)
+                    if measure_entropy:
+                        sec_slice = data[sh_offset : min(sh_offset + sh_size, len(data))]
+                        sec_entropy = calculate_shannon_entropy(sec_slice)
                     if (sh_offset + sh_size) > max_extent:
                         max_extent = sh_offset + sh_size
 
@@ -327,7 +330,112 @@ def _pure_python_header_fallback(data: bytes) -> dict[str, Any] | None:
     return None
 
 
+# Thin Mach-O magics mapped to (struct byte order, is 64-bit)
+_MACHO_THIN_MAGICS: dict[bytes, tuple[str, bool]] = {
+    b"\xce\xfa\xed\xfe": ("<", False),
+    b"\xcf\xfa\xed\xfe": ("<", True),
+    b"\xfe\xed\xfa\xce": (">", False),
+    b"\xfe\xed\xfa\xcf": (">", True),
+}
+_MACHO_FAT_MAGIC = b"\xca\xfe\xba\xbe"
+_MACHO_FAT_MAGIC_64 = b"\xca\xfe\xba\xbf"
+# Java class files also start with 0xCAFEBABE; their version field reads as >= 45
+# where a universal binary stores its (small) architecture count.
+_MACHO_MAX_FAT_ARCHS = 30
+# linkedit_data_command: code signature, split info, function starts, data in code,
+# code signing DRs, optimization hints, exports trie, chained fixups
+_MACHO_LINKEDIT_DATA_COMMANDS = frozenset(
+    {0x1D, 0x1E, 0x26, 0x29, 0x2B, 0x2E, 0x80000033, 0x80000034}
+)
+
+
+def _macho_slice_extent(data: bytes) -> int:
+    """Return the end of the data a thin Mach-O's load commands refer to, else 0."""
+    layout = _MACHO_THIN_MAGICS.get(data[:4])
+    if layout is None:
+        return 0
+    endian, is_64 = layout
+    header_size = 32 if is_64 else 28
+    if len(data) < header_size:
+        return 0
+
+    ncmds, sizeofcmds = struct.unpack_from(endian + "II", data, 16)
+    extent = header_size + sizeofcmds
+    offset = header_size
+
+    for _ in range(ncmds):
+        if offset + 8 > len(data):
+            return 0
+        command, size = struct.unpack_from(endian + "II", data, offset)
+        if size < 8 or offset + size > len(data):
+            return 0
+        body = data[offset : offset + size]
+
+        if command in (0x1, 0x19):  # LC_SEGMENT / LC_SEGMENT_64
+            wide = command == 0x19
+            segment_size, section_size = (72, 80) if wide else (56, 68)
+            if size < segment_size:
+                return 0
+            fileoff, filesize = struct.unpack_from(
+                endian + ("QQ" if wide else "II"), body, 40 if wide else 32
+            )
+            extent = max(extent, fileoff + filesize)
+            # Object files keep relocations outside the segment's file range.
+            for start in range(segment_size, size - section_size + 1, section_size):
+                reloff, nreloc = struct.unpack_from(
+                    endian + "II", body, start + (56 if wide else 48)
+                )
+                if nreloc:
+                    extent = max(extent, reloff + nreloc * 8)
+        elif command == 0x2 and size >= 24:  # LC_SYMTAB
+            symoff, nsyms, stroff, strsize = struct.unpack_from(endian + "IIII", body, 8)
+            extent = max(extent, symoff + nsyms * (16 if is_64 else 12), stroff + strsize)
+        elif command in _MACHO_LINKEDIT_DATA_COMMANDS and size >= 16:
+            dataoff, datasize = struct.unpack_from(endian + "II", body, 8)
+            extent = max(extent, dataoff + datasize)
+
+        offset += size
+
+    return int(extent)
+
+
+def _macho_extent(data: bytes) -> int:
+    """Return the on-disk extent of a thin or universal Mach-O, else 0."""
+    magic = data[:4]
+    if magic not in (_MACHO_FAT_MAGIC, _MACHO_FAT_MAGIC_64):
+        return _macho_slice_extent(data)
+
+    if len(data) < 8:
+        return 0
+    count = struct.unpack_from(">I", data, 4)[0]
+    # fat_arch / fat_arch_64: cputype, cpusubtype, offset, size, align[, reserved]
+    entry = struct.Struct(">IIQQII" if magic == _MACHO_FAT_MAGIC_64 else ">IIIII")
+    table_end = 8 + count * entry.size
+    if not 0 < count < _MACHO_MAX_FAT_ARCHS or table_end > len(data):
+        return 0
+
+    extent = table_end
+    for index in range(count):
+        _, _, offset, size, *_ = entry.unpack_from(data, 8 + index * entry.size)
+        extent = max(extent, offset + size)
+    return int(extent)
+
+
+def _on_disk_extent(data: bytes) -> int:
+    """Return how much of an ELF or Mach-O file its own headers account for, else 0.
+
+    A section table alone is the wrong measure for these formats: it leaves out
+    Mach-O ``__LINKEDIT``, further universal slices and the ELF header tables, and
+    it counts sections that occupy no file bytes (ELF ``.bss``).
+    """
+    if data.startswith(b"\x7fELF"):
+        parsed = _pure_python_elf_fallback(data, measure_entropy=False)
+        return int(parsed["physical_extent"]) if parsed else 0
+    return _macho_extent(data)
+
+
 __all__ = [
+    "_on_disk_extent",
     "_pure_python_elf_fallback",
     "_pure_python_header_fallback",
     "_pure_python_pe_fallback",

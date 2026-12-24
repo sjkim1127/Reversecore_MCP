@@ -150,21 +150,29 @@ class TestExplainPatch:
                 "changes": [
                     {
                         "address": "0x401000",
+                        "address_a": "0x401000",
+                        "address_b": "0x401000",
                         "type": "code_change",
                         "description": "API change",
                     },
                     {
                         "address": "0x401080",
+                        "address_a": "0x401080",
+                        "address_b": "0x401080",
                         "type": "new_block",
                         "description": "added check",
                     },
                     {
                         "address": "0x401100",
+                        "address_a": "0x401100",
+                        "address_b": "0x401100",
                         "type": "code_change",
                         "description": "overflow check",
                     },
                     {
                         "address": "0x401200",
+                        "address_a": "0x401200",
+                        "address_b": "0x401200",
                         "type": "code_change",
                         "description": "logic removed",
                     },
@@ -271,7 +279,10 @@ class TestExplainPatch:
             "similarity": 0.9,
             "changes": [
                 {
-                    "address": "0x401000",
+                    "address": "0x401010",
+                    "address_a": "0x401000",
+                    "address_b": "0x401010",
+                    "function": "main",
                     "type": "code_change",
                     "description": "API change",
                 }
@@ -307,8 +318,10 @@ class TestExplainPatch:
 
         assert result.status == "success"
         assert mock_diff.call_args[1]["function_name"] == "main"
-        # Assert decompiled main function, not 0x401000
-        mock_decompile.assert_has_calls([call(str(file_a), "main"), call(str(file_b), "main")])
+        # Each binary is decompiled at its own address of the function
+        mock_decompile.assert_has_calls(
+            [call(str(file_a), "0x401000"), call(str(file_b), "0x401010")]
+        )
 
     @pytest.mark.asyncio
     async def test_diff_fails(self, tmp_path):
@@ -422,8 +435,18 @@ class TestExplainPatch:
         mock_diff_result.data = json.dumps(
             {
                 "changes": [
-                    {"address": "0x401000", "type": "code_change"},
-                    {"address": "0x401080", "type": "new_block"},
+                    {
+                        "address": "0x401000",
+                        "address_a": "0x401000",
+                        "address_b": "0x401000",
+                        "type": "code_change",
+                    },
+                    {
+                        "address": "0x401080",
+                        "address_a": "0x401080",
+                        "address_b": "0x401080",
+                        "type": "new_block",
+                    },
                 ]
             }
         )
@@ -630,9 +653,8 @@ class TestPatchExplainerStress:
 
         mock_diff_result = MagicMock()
         mock_diff_result.status = "success"
-        mock_diff_result.data = json.dumps(
-            {"changes": [{"address": "0x401000", "type": "code_change"}]}
-        )
+        change = dict.fromkeys(("address", "address_a", "address_b"), "0x401000")
+        mock_diff_result.data = json.dumps({"changes": [{**change, "type": "code_change"}]})
 
         # Mock decompile returning non-string pseudo_c
         from reversecore_mcp.core.result import success

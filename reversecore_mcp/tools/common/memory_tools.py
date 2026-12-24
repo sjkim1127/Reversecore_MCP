@@ -54,19 +54,22 @@ class MemoryToolsPlugin(Plugin):
 
             # Calculate hash if path provided
             binary_hash = None
+            hash_problem = None
             if binary_path:
                 try:
                     from reversecore_mcp.core.analysis_cache import calculate_file_sha256
                     from reversecore_mcp.core.security import validate_file_path
 
-                    path_obj = Path(binary_path)
-                    if path_obj.exists():
-                        validated_path = validate_file_path(binary_path, read_only=True)
-                        binary_hash = calculate_file_sha256(validated_path)
-                        if not binary_name:
-                            binary_name = validated_path.name
+                    # validate_file_path resolves workspace-relative paths; do not
+                    # pre-check existence against the process working directory.
+                    validated_path: Path = validate_file_path(binary_path, read_only=True)
+                    binary_hash = calculate_file_sha256(validated_path) or None
+                    if not binary_name:
+                        binary_name = validated_path.name
+                    if binary_hash is None:
+                        hash_problem = f"Could not read {validated_path}"
                 except Exception as e:
-                    logger.warning(f"Could not hash binary: {e}")
+                    hash_problem = str(e)
 
             session_id = await store.create_session(
                 name=name,
@@ -74,7 +77,7 @@ class MemoryToolsPlugin(Plugin):
                 binary_hash=binary_hash,
             )
 
-            return {
+            result: dict[str, Any] = {
                 "status": "success",
                 "session_id": session_id,
                 "name": name,
@@ -82,6 +85,13 @@ class MemoryToolsPlugin(Plugin):
                 "binary_hash": binary_hash,
                 "message": f"Analysis session '{name}' created. Use this session_id to save memories.",
             }
+            if hash_problem:
+                logger.warning(f"Could not hash binary: {hash_problem}")
+                result["warnings"] = [
+                    f"No binary hash was recorded for this session: {hash_problem}"
+                ]
+                result["message"] += " Warning: no binary hash was recorded."
+            return result
 
         @mcp.tool()
         async def save_memory_item(

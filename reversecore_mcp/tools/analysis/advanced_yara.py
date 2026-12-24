@@ -6,12 +6,17 @@ from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.exceptions import ValidationError
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.r2_helpers import _execute_r2_command
+from reversecore_mcp.core.r2_helpers import _execute_r2_command, r2_address
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
+from reversecore_mcp.tools.analysis.signature_tools import (
+    _escape_yara_meta,
+    _resolve_address,
+    _UnresolvedAddressError,
+    _yara_compile_error,
+)
 
-_HEX_PATTERN = re.compile(r"^[0-9a-fA-F]+$")
 _RULE_NAME_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*$")
 
 
@@ -138,9 +143,12 @@ async def generate_advanced_yara_rule(
     Generate an advanced YARA rule based on radare2 disassembly opcodes.
     This masks offsets in CALL/JMP instructions to reduce false positives.
 
+    The address must resolve to file-backed data. Disassembly stops at the first
+    invalid instruction or at the end of the mapped region.
+
     Args:
         file_path: Path to the binary
-        address: Start address
+        address: Start address or symbol name
         rule_name: Name of the generated YARA rule
         num_instructions: Number of instructions to process
         mask_operands: Whether to mask CALL/JMP operands
@@ -162,14 +170,16 @@ async def generate_advanced_yara_rule(
     if not isinstance(num_instructions, int) or num_instructions < 1 or num_instructions > 1000:
         return failure("VALIDATION_ERROR", "num_instructions must be between 1 and 1000")
 
-    r2_cmds = [f"s {address}", f"pij {num_instructions}"]
-
-    analysis_level = "-n" if (address.startswith("0x") or _HEX_PATTERN.match(address)) else "aaa"
+    # radare2 silently ignores a failed seek, so resolve the address first
+    try:
+        vaddr, available = await _resolve_address(validated_path, address, timeout)
+    except _UnresolvedAddressError as e:
+        return failure("ANALYSIS_ERROR", str(e))
 
     output, _ = await _execute_r2_command(
         validated_path,
-        r2_cmds,
-        analysis_level=analysis_level,
+        [f"s {hex(vaddr)}", f"pij {num_instructions}"],
+        analysis_level="-n",
         max_output_size=10_000_000,
         base_timeout=timeout,
     )
@@ -186,8 +196,17 @@ async def generate_advanced_yara_rule(
         return failure("NO_DATA", "No instructions found at the given address")
 
     masked_pattern = []
+    used: list[dict[str, Any]] = []
 
     for inst in instructions:
+        start = r2_address(inst)
+        if start is None:
+            start = vaddr
+        if inst.get("type") == "invalid" or inst.get("opcode") == "invalid":
+            break
+        if start + len(inst.get("bytes", "")) // 2 > vaddr + available:
+            break
+        used.append(inst)
         masked = _mask_instruction(inst, mask_operands)
         if masked:
             masked_pattern.append(masked)
@@ -196,6 +215,8 @@ async def generate_advanced_yara_rule(
         return failure("PROCESSING_ERROR", "Could not generate masked pattern from instructions")
 
     hex_string = " ".join(masked_pattern)
+    if set(hex_string.split()) in ({"00"}, {"ff"}):
+        return failure("NO_DATA", "The bytes at the address are only 0x00 or 0xFF padding")
     has_normalized_operands = any("??" in piece for piece in masked_pattern)
     actual_masked = bool(mask_operands and has_normalized_operands)
 
@@ -203,7 +224,7 @@ async def generate_advanced_yara_rule(
     yara_rule = f"""rule {rule_name}
 {{
     meta:
-        description = "Advanced rule generated from {validated_path.name} at {address}"
+        description = "Advanced rule generated from {_escape_yara_meta(validated_path.name)} at {address}"
         author = "Reversecore_MCP"
         masked = {"true" if actual_masked else "false"}
 
@@ -214,12 +235,15 @@ async def generate_advanced_yara_rule(
         $opcodes
 }}"""
 
+    if error := _yara_compile_error(yara_rule):
+        return failure("YARA_COMPILE_ERROR", f"Generated rule does not compile: {error}")
+
     return success(
         {
             "rule_name": rule_name,
             "yara_rule": yara_rule,
             "pattern": hex_string,
-            "instructions_processed": len(instructions),
+            "instructions_processed": len(used),
             "masked": actual_masked,
         }
     )

@@ -164,11 +164,11 @@ async def test_artifact_correlate_ioc_success(normalized_artifacts):
     mock_ioc_result = MagicMock()
     mock_ioc_result.status = "success"
     mock_ioc_result.data = {
-        "ips": ["192.168.1.100", "185.199.1.1"],
+        "ipv4": ["192.168.1.100", "185.199.1.1"],
         "urls": [],
-        "md5_hashes": [],
-        "sha1_hashes": [],
-        "sha256_hashes": [],
+        "md5": [],
+        "sha1": [],
+        "sha256": [],
     }
 
     with patch(
@@ -199,11 +199,11 @@ async def test_artifact_correlate_ioc_no_flags(normalized_artifacts):
     mock_ioc_result = MagicMock()
     mock_ioc_result.status = "success"
     mock_ioc_result.data = {
-        "ips": [],
+        "ipv4": [],
         "urls": [],
-        "md5_hashes": [],
-        "sha1_hashes": [],
-        "sha256_hashes": [],
+        "md5": [],
+        "sha1": [],
+        "sha256": [],
     }
 
     with patch(
@@ -657,11 +657,11 @@ async def test_artifact_correlate_domain_and_hash():
     mock_ioc_result = MagicMock()
     mock_ioc_result.status = "success"
     mock_ioc_result.data = {
-        "ips": [],
+        "ipv4": [],
         "urls": ["http://malicious.domain/evil"],
-        "md5_hashes": ["d41d8cd98f00b204e9800998ecf8427e"],
-        "sha1_hashes": [],
-        "sha256_hashes": [],
+        "md5": ["d41d8cd98f00b204e9800998ecf8427e"],
+        "sha1": [],
+        "sha256": [],
     }
 
     with patch(

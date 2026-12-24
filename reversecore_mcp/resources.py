@@ -1,7 +1,8 @@
 import asyncio
 import hashlib
+import re
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import wraps
 from pathlib import Path
 from typing import Any, TypeVar, cast
@@ -12,6 +13,8 @@ from reversecore_mcp.core import json_utils as json  # Use optimized JSON (3-5x 
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.metrics import track_metrics
+from reversecore_mcp.core.r2_helpers import r2_address
+from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
 
 # Import tools at module level for better performance
@@ -96,14 +99,11 @@ def _calculate_file_hashes(file_path: str) -> dict[str, str]:
     sha1 = hashlib.sha1(usedforsecurity=False)
     sha256 = hashlib.sha256(usedforsecurity=False)
 
-    try:
-        with open(file_path, "rb") as f:
-            while chunk := f.read(65536):
-                md5.update(chunk)
-                sha1.update(chunk)
-                sha256.update(chunk)
-    except Exception:
-        pass
+    with open(file_path, "rb") as f:
+        while chunk := f.read(65536):
+            md5.update(chunk)
+            sha1.update(chunk)
+            sha256.update(chunk)
 
     ssdeep_hash = "N/A"
     try:
@@ -181,8 +181,20 @@ def _get_docs_path() -> Path:
     return local_docs
 
 
-def _get_workspace_path(filename: str) -> str:
-    """Get validated full path to a file in the workspace with path traversal protection."""
+def _get_workspace_path(filename: str, *, must_exist: bool = False) -> str:
+    """Get validated full path to a file in the workspace with path traversal protection.
+
+    Args:
+        filename: File name relative to the workspace, or an absolute path inside it.
+        must_exist: Also require an existing regular file.
+
+    Returns:
+        The resolved path.
+
+    Raises:
+        ValidationError: If the path leaves the workspace, or ``must_exist`` is set
+            and there is no such file.
+    """
     from reversecore_mcp.core.exceptions import ValidationError
 
     config = get_config()
@@ -201,7 +213,144 @@ def _get_workspace_path(filename: str) -> str:
             f"Path traversal detected: '{filename}' resolves outside workspace directory {workspace}"
         )
 
+    if must_exist:
+        return str(validate_file_path(str(resolved_path)))
     return str(resolved_path)
+
+
+def _failure_reason(result: Any) -> str:
+    """One-line reason why a tool result is not usable."""
+    reason = getattr(result, "message", None) or getattr(result, "error", None) or "unknown error"
+    return " ".join(str(reason).split())[:300]
+
+
+async def _run_engine(call: Callable[[], Awaitable[Any]]) -> tuple[dict[str, Any], str | None]:
+    """Run one analysis engine and keep "it failed" distinct from "it found nothing".
+
+    Args:
+        call: Starts the engine and returns its tool result.
+
+    Returns:
+        The result data and None, or empty data and the reason for the failure.
+    """
+    try:
+        result = await call()
+    except Exception as e:
+        return {}, " ".join(str(e).split())[:300] or type(e).__name__
+    if result.status != "success":
+        return {}, _failure_reason(result)
+    if not isinstance(result.data, dict):
+        return {}, "the engine returned an unreadable result"
+    return result.data, None
+
+
+def _report_section(lines: list[str], error: str | None, nothing_found: str) -> str:
+    """Body of a report section: the findings, the failure, or a real negative."""
+    if error:
+        return f"Analysis failed: {error}"
+    return "\n".join(lines) or nothing_found
+
+
+def _mitigation_status(value: Any) -> str:
+    """Render a mitigation value from LIEF; ``None`` means LIEF could not tell."""
+    if value is None:
+        return "not determined"
+    if isinstance(value, bool):
+        return "✅ Enabled" if value else "❌ Disabled"
+    return str(value)
+
+
+def _capability_line(capability: Any) -> str:
+    """One report line for a capability listed by ``run_capa``."""
+    if not isinstance(capability, dict):
+        return f"- {capability}"
+    name = capability.get("name") or "unnamed capability"
+    namespace = capability.get("namespace")
+    return f"- {name} (`{namespace}`)" if namespace else f"- {name}"
+
+
+# LIEF describes ELF and Mach-O symbols as "0x0000001000: name (0x0010 bytes)"
+_LIEF_SYMBOL = re.compile(
+    r"^(?P<address>0x[0-9a-fA-F]+):\s*(?P<name>.*?)\s*\(0x[0-9a-fA-F]+ bytes\)$"
+)
+
+
+def _lief_symbols(data: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """Read imports or exports from LIEF output.
+
+    Args:
+        data: Parsed LIEF result.
+        kind: ``"imports"`` or ``"exports"``.
+
+    Returns:
+        Entries with a ``name`` and, when known, ``libname`` or ``address``.
+    """
+    # PE results are grouped under "imports"/"exports"
+    if kind == "imports" and data.get("imports"):
+        return [
+            {"libname": library.get("name", "unknown"), "name": name}
+            for library in data["imports"]
+            for name in library.get("functions", [])
+        ]
+    if kind == "exports" and data.get("exports"):
+        return list(data["exports"])
+
+    # ELF and Mach-O only have the flat lists
+    symbols: list[dict[str, Any]] = []
+    for text in data.get("imported_functions" if kind == "imports" else "exported_functions", []):
+        match = _LIEF_SYMBOL.match(str(text))
+        symbol: dict[str, Any] = {"name": match["name"] if match else str(text)}
+        if match and kind == "exports":
+            symbol["address"] = match["address"]
+        symbols.append(symbol)
+    return symbols
+
+
+async def _load_symbols(path: str, kind: str) -> tuple[list[dict[str, Any]], str, str | None]:
+    """Get imports or exports from radare2, falling back to LIEF.
+
+    Args:
+        path: Validated path of the binary.
+        kind: ``"imports"`` or ``"exports"``.
+
+    Returns:
+        The symbols, a note about their source, and an error. The error is set
+        when no symbols were found and no engine could confirm there are none.
+    """
+    r2_problem = ""
+    try:
+        result = await r2_analysis.run_radare2(path, "iij" if kind == "imports" else "iEj")
+        if result.status == "success":
+            parsed = json.loads(result.data if isinstance(result.data, str) else str(result.data))
+            if not isinstance(parsed, list):
+                raise ValueError("unexpected output")
+            if parsed:
+                return parsed, "", None
+        else:
+            r2_problem = f"radare2: {_failure_reason(result)}"
+    except Exception as e:
+        r2_problem = f"radare2: {' '.join(str(e).split())[:300]}"
+
+    # radare2 also answers [] for files it cannot parse, so LIEF has to confirm it
+    try:
+        lief_result = lief_tools.parse_binary_with_lief(path, format="json")
+        if lief_result.status != "success" or not isinstance(lief_result.data, dict):
+            lief_problem = f"LIEF: {_failure_reason(lief_result)}"
+        elif str(lief_result.data.get("_diagnostics", {}).get("parse_mode", "")).startswith(
+            "headers_only"
+        ):
+            lief_problem = "LIEF: only the headers of this large file were parsed"
+        else:
+            symbols = _lief_symbols(lief_result.data, kind)
+            source = "; ".join(
+                part for part in ("Listed by LIEF, may be truncated", r2_problem) if part
+            )
+            return symbols, f"\n*({source})*" if symbols else "", None
+    except Exception as e:
+        lief_problem = f"LIEF: {' '.join(str(e).split())[:300]}"
+
+    reasons = "; ".join(part for part in (r2_problem, lief_problem) if part)
+    return [], "", f"{reasons}. It is unknown whether the binary has any {kind}."
 
 
 def _register_resource(mcp: FastMCP, uri: str, mime_type: str | None = None) -> DecoratorType:
@@ -285,18 +434,12 @@ def register_resources(mcp: FastMCP):
             hashes = _calculate_file_hashes(path)
 
             lief_res = lief_tools.parse_binary_with_lief(path, format="json")
-            lief_data = (
-                lief_res.data
-                if lief_res.status == "success" and isinstance(lief_res.data, dict)
-                else {}
-            )
+            lief_ok = False
+            lief_data: dict[str, Any] = {}
+            if lief_res.status == "success" and isinstance(lief_res.data, dict):
+                lief_ok, lief_data = True, lief_res.data
 
-            packer_res = await die_tools.detect_packer(path)
-            packer_data = (
-                packer_res.data
-                if packer_res.status == "success" and isinstance(packer_res.data, dict)
-                else {}
-            )
+            packer_data, packer_error = await _run_engine(lambda: die_tools.detect_packer(path))
 
             format_name = lief_data.get("format", packer_data.get("file_type", "Unknown"))
             if isinstance(format_name, str):
@@ -305,20 +448,24 @@ def register_resources(mcp: FastMCP):
             arch = packer_data.get("arch", "Unknown")
             entry_point = lief_data.get("entry_point", "N/A")
             mitigations = lief_data.get("mitigations", {})
-            packer = packer_data.get("packer", "None detected")
-            compiler = packer_data.get("compiler", "Unknown")
-            sections_count = len(lief_data.get("sections", []))
+            packer = (
+                f"Unknown (packer detection failed: {packer_error})"
+                if packer_error
+                else packer_data.get("packer") or "None detected"
+            )
+            compiler = packer_data.get("compiler") or "Unknown"
+            sections_count = len(lief_data.get("sections", [])) if lief_ok else "Unknown"
 
             mitigations_lines = []
             if mitigations and isinstance(mitigations, dict):
                 for k, v in mitigations.items():
-                    val_str = (
-                        "✅ Enabled" if v is True else ("❌ Disabled" if v is False else str(v))
-                    )
-                    mitigations_lines.append(f"- **{k.upper()}**: {val_str}")
-            mitigations_table = (
-                "\n".join(mitigations_lines) if mitigations_lines else "- No mitigations identified"
-            )
+                    mitigations_lines.append(f"- **{k.upper()}**: {_mitigation_status(v)}")
+            if lief_ok:
+                mitigations_table = "\n".join(mitigations_lines) or "- No mitigations identified"
+            else:
+                mitigations_table = (
+                    f"- Not checked: LIEF parsing failed: {_failure_reason(lief_res)}"
+                )
 
             return f"""# 📋 Binary Metadata: {filename}
 
@@ -436,13 +583,18 @@ def register_resources(mcp: FastMCP):
                 return f"Error analyzing function {address}: {fn_res.message if hasattr(fn_res, 'message') else 'Unknown error'}"
 
             fn_data = fn_res.data if isinstance(fn_res.data, dict) else {}
-            struct_data = (
-                struct_res.data
-                if struct_res.status == "success" and isinstance(struct_res.data, dict)
-                else {}
-            )
+            struct_ok = False
+            struct_data: dict[str, Any] = {}
+            if struct_res.status == "success" and isinstance(struct_res.data, dict):
+                struct_ok, struct_data = True, struct_res.data
 
             fn_name = fn_data.get("name", address)
+            fn_address: Any = r2_address(fn_data)
+            # radare2 reports a number; a result enriched by a plugin may hold text.
+            if isinstance(fn_address, int):
+                address_text = f"0x{fn_address:x}"
+            else:
+                address_text = fn_address or address
             fn_size = fn_data.get("size", 0)
             cc = fn_data.get("complexity", 0)
             nbbs = fn_data.get("nbbs", 0)
@@ -463,6 +615,10 @@ def register_resources(mcp: FastMCP):
                 if var_rows
                 else "No local variables or structures recovered."
             )
+            structure_count: int | str = len(structures)
+            if not struct_ok:
+                var_table = f"Structure recovery failed: {_failure_reason(struct_res)}"
+                structure_count = "unknown"
 
             return f"""# 🧩 Function Context: {filename} @ {address}
 
@@ -473,14 +629,14 @@ def register_resources(mcp: FastMCP):
 
 ## Function Metrics
 - **Name**: `{fn_name}`
-- **Address / Offset**: `{fn_data.get("offset", address)}`
+- **Address / Offset**: `{address_text}`
 - **Size**: {fn_size} bytes
 - **Cyclomatic Complexity**: {cc}
 - **Basic Blocks (nbbs)**: {nbbs}
 - **Control Flow Edges**: {edges}
 - **Calling Convention**: `{calltype}`
 
-## Local Variables & Recovered Structures ({len(structures)})
+## Local Variables & Recovered Structures ({structure_count})
 {var_table}
 """
         except Exception as e:
@@ -547,70 +703,76 @@ def register_resources(mcp: FastMCP):
     async def get_signatures_report(filename: str) -> str:
         """Get consolidated threat signatures, YARA matches, CAPA capabilities, and Dormant Detector results"""
         try:
-            path = _get_workspace_path(filename)
+            path = _get_workspace_path(filename, must_exist=True)
 
             # 1. YARA match
+            yara_data, yara_error = await _run_engine(lambda: yara_tools.run_yara(file_path=path))
             yara_matches = []
-            try:
-                yara_res = await yara_tools.run_yara(file_path=path)
-                if yara_res.status == "success" and isinstance(yara_res.data, dict):
-                    matches = yara_res.data.get("matches", [])
-                    for m in matches:
-                        rule_name = m.get("rule", "unknown")
-                        tags = m.get("tags", [])
-                        yara_matches.append(
-                            f"- **{rule_name}** (tags: {', '.join(tags) if tags else 'none'})"
-                        )
-            except Exception:
-                pass
+            for m in yara_data.get("matches", []):
+                rule_name = m.get("rule", "unknown")
+                tags = m.get("tags", [])
+                yara_matches.append(
+                    f"- **{rule_name}** (tags: {', '.join(tags) if tags else 'none'})"
+                )
 
             # 2. CAPA capabilities
-            capa_capabilities = []
-            mitre_attack = []
-            try:
-                capa_res = await capa_tools.run_capa(
-                    file_path=path, output_format=CapaOutputFormat.SUMMARY
-                )
-                if capa_res.status == "success" and isinstance(capa_res.data, dict):
-                    caps = capa_res.data.get("capabilities", [])
-                    for c in caps[:20]:
-                        capa_capabilities.append(f"- {c}")
-                    mitre = capa_res.data.get("mitre_attack", [])
-                    for m in mitre[:20]:
-                        mitre_attack.append(f"- {m}")
-            except Exception:
-                pass
+            capa_data, capa_error = await _run_engine(
+                lambda: capa_tools.run_capa(file_path=path, output_format=CapaOutputFormat.SUMMARY)
+            )
+            capa_capabilities = [
+                _capability_line(c) for c in capa_data.get("capabilities", [])[:20]
+            ]
+            mitre_attack = [f"- {m}" for m in capa_data.get("mitre_attack", [])[:20]]
 
             # 3. Dormant detector
-            orphans = []
-            suspicious = []
-            try:
-                dd_res = await dormant_detector.dormant_detector(file_path=path)
-                if dd_res.status == "success" and isinstance(dd_res.data, dict):
-                    orphans = dd_res.data.get("orphan_functions", [])
-                    suspicious = dd_res.data.get("suspicious_logic", [])
-            except Exception:
-                pass
-
-            yara_section = (
-                "\n".join(yara_matches) if yara_matches else "No YARA signatures matched."
+            dd_data, dd_error = await _run_engine(
+                lambda: dormant_detector.dormant_detector(file_path=path)
             )
-            capa_section = (
-                "\n".join(capa_capabilities)
-                if capa_capabilities
-                else "No CAPA capabilities detected or CAPA unavailable."
-            )
-            mitre_section = (
-                "\n".join(mitre_attack) if mitre_attack else "No MITRE ATT&CK techniques mapped."
-            )
-            dormant_section = (
-                f"- Found {len(orphans)} unreferenced orphan function(s)\n- Found {len(suspicious)} suspicious magic value pattern(s)"
+            orphans = dd_data.get("orphan_functions", [])
+            suspicious = dd_data.get("suspicious_logic", [])
+            dormant_lines = (
+                [
+                    f"- Found {len(orphans)} unreferenced orphan function(s)",
+                    f"- Found {len(suspicious)} suspicious magic value pattern(s)",
+                ]
                 if (orphans or suspicious)
-                else "No dormant anomalies detected."
+                else []
+            )
+
+            yara_section = _report_section(yara_matches, yara_error, "No YARA signatures matched.")
+            capa_section = _report_section(
+                capa_capabilities, capa_error, "No CAPA capabilities detected."
+            )
+            # A packed sample or missing signatures makes a short list unreliable.
+            for note in capa_data.get("scan_diagnostics", {}).get("limitations", []):
+                capa_section += f"\n\n> **CAPA limitation**: {note}"
+            mitre_section = (
+                "Not available: CAPA analysis did not complete."
+                if capa_error
+                else "\n".join(mitre_attack) or "No MITRE ATT&CK techniques mapped."
+            )
+            dormant_section = _report_section(
+                dormant_lines, dd_error, "No dormant anomalies detected."
+            )
+
+            failed = [
+                name
+                for name, error in (
+                    ("YARA", yara_error),
+                    ("CAPA", capa_error),
+                    ("Dormant Detector", dd_error),
+                )
+                if error
+            ]
+            warning = (
+                f"\n> **INCOMPLETE**: {', '.join(failed)} did not complete. "
+                "A missing finding is not evidence that the file is clean.\n"
+                if failed
+                else ""
             )
 
             return f"""# 🛡️ Threat Signatures & Capabilities: {filename}
-
+{warning}
 ## YARA Rule Matches
 {yara_section}
 
@@ -631,25 +793,11 @@ def register_resources(mcp: FastMCP):
     async def get_imports(filename: str) -> str:
         """Get imported functions grouped by library with security risk categorization"""
         try:
-            path = _get_workspace_path(filename)
-            res = await r2_analysis.run_radare2(path, "iij")
-            imports = []
-            if res.status == "success":
-                try:
-                    imports = json.loads(res.data if isinstance(res.data, str) else str(res.data))
-                except Exception:
-                    imports = []
+            path = _get_workspace_path(filename, must_exist=True)
+            imports, source_note, error = await _load_symbols(path, "imports")
 
-            if not imports:
-                # Fallback to LIEF
-                lief_res = lief_tools.parse_binary_with_lief(path, format="json")
-                if lief_res.status == "success" and isinstance(lief_res.data, dict):
-                    lief_imports = lief_res.data.get("imports", [])
-                    for lib in lief_imports:
-                        lib_name = lib.get("name", "unknown")
-                        for func in lib.get("functions", []):
-                            imports.append({"libname": lib_name, "name": func})
-
+            if error:
+                return f"Error extracting imports for {filename}: {error}"
             if not imports:
                 return f"# 📥 Imports for {filename}\n\nNo imported functions found (statically linked or packed binary)."
 
@@ -689,7 +837,7 @@ def register_resources(mcp: FastMCP):
 
 ## Summary
 - **Total Imports**: {len(imports)}
-- **Sensitive / High-Risk APIs**: {sensitive_count}
+- **Sensitive / High-Risk APIs**: {sensitive_count}{source_note}
 
 {chr(10).join(sections)}
 """
@@ -701,20 +849,11 @@ def register_resources(mcp: FastMCP):
     async def get_exports(filename: str) -> str:
         """Get exported functions and symbols"""
         try:
-            path = _get_workspace_path(filename)
-            exports = []
-            res = await r2_analysis.run_radare2(path, "iEj")
-            if res.status == "success":
-                try:
-                    exports = json.loads(res.data if isinstance(res.data, str) else str(res.data))
-                except Exception:
-                    exports = []
+            path = _get_workspace_path(filename, must_exist=True)
+            exports, source_note, error = await _load_symbols(path, "exports")
 
-            if not exports:
-                lief_res = lief_tools.parse_binary_with_lief(path, format="json")
-                if lief_res.status == "success" and isinstance(lief_res.data, dict):
-                    exports = lief_res.data.get("exports", [])
-
+            if error:
+                return f"Error extracting exports for {filename}: {error}"
             if not exports:
                 return f"# 📤 Exports for {filename}\n\nNo exported symbols found in binary."
 
@@ -732,7 +871,7 @@ def register_resources(mcp: FastMCP):
             return f"""# 📤 Exported Symbols: {filename}
 
 ## Summary
-- **Total Exports**: {len(exports)}{note}
+- **Total Exports**: {len(exports)}{note}{source_note}
 
 {table}
 """
@@ -883,9 +1022,10 @@ def register_resources(mcp: FastMCP):
                     func_list = []
                     for func in functions[:50]:  # Limit to first 50 for readability
                         name = func.get("name", "unknown")
-                        offset = func.get("offset", 0)
+                        address = r2_address(func)
+                        location = "unknown address" if address is None else f"0x{address:x}"
                         size = func.get("size", 0)
-                        func_list.append(f"- `{name}` @ 0x{offset:x} (size: {size} bytes)")
+                        func_list.append(f"- `{name}` @ {location} (size: {size} bytes)")
 
                     total = len(functions)
                     shown = min(50, total)

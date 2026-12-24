@@ -53,6 +53,8 @@ def reconstruct_feature_mode(
     ───────────────────────────────────────────────────────────────────────────
     1. Call the automated reconstructor:
        `reconstruct_feature_code(file_path="{file_path or "sample.exe"}", address_or_symbol="{address_or_symbol or "main"}", target_language="{target_language}")`
+       To have the behaviour compared, use target_language="python" and pass
+       test_inputs, each an "a,b,c,d" string: test_inputs=["0x10", "1,2"]
     2. Refine the synthesized code:
        - Clean up decompiler artifacts (stack canary checks, segment registers)
        - Give variables descriptive domain names
@@ -65,7 +67,7 @@ def reconstruct_feature_mode(
        `emulate_machine_code(file_path="{file_path or "sample.exe"}", start_address="{address_or_symbol or "main"}")`
     2. Compare the output register states against the reconstructed implementation's outputs.
     3. Produce the final OBLIGATION LEDGER:
-       - Equivalence Status: [VERIFIED | STRUCTURALLY_EQUIVALENT | PARTIAL_HYPOTHESIS]
+       - Equivalence Status: [VERIFIED | MISMATCH | UNVERIFIED]
        - Observed Evidence: List of verified invariants
        - Residual Unknowns: Any unresolved dynamic behavior
     """

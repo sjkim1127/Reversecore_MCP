@@ -20,8 +20,8 @@
 [![CI/CD](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml/badge.svg)](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-3800%2B%20passed-brightgreen)](#testing)
-[![Coverage](https://img.shields.io/badge/coverage-86%25-green)](#testing)
+[![Tests](https://img.shields.io/badge/tests-5100%2B%20passed-brightgreen)](#testing)
+[![Coverage](https://img.shields.io/badge/coverage-90%25-green)](#testing)
 [![FastMCP](https://img.shields.io/badge/FastMCP-3.4.11-purple)](https://github.com/jlowin/fastmcp)
 [![PyPI](https://img.shields.io/pypi/v/reversecore-mcp)](https://pypi.org/project/reversecore-mcp/)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-blue)](https://github.com/sjkim1127/Reversecore_MCP/pkgs/container/reversecore_mcp)
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/sjkim1127/Reversecore_MCP/main/inst
 npx skills add sjkim1127/Reversecore_MCP
 ```
 
-> 💡 **LLMのコンテキストトークン消費を 92.0% 削減:** `pipx run reversecore-mcp setup --tiered` を実行すると、日常のコアセキュリティツール15個＋8個の専門サブエージェントルーターのみを公開しつつ、全196個のツールをオンデマンドで呼び出せます。
+> 💡 **LLMのコンテキストトークン消費を 92.2% 削減:** `pipx run reversecore-mcp setup --tiered` を実行すると、日常のコアセキュリティツール15個＋8個の専門サブエージェントルーターのみを公開しつつ、全196個のツールをオンデマンドで呼び出せます。
 
 > 🧬 **関連プロジェクト: [Fission](https://github.com/fission-systems/Fission)。** Reversecore MCP は既存の解析エンジン（radare2、r2ghidra、YARA、LIEF、Capstone など）を AI エージェントにつなぎます。同じ作者の Fission はその次の段階で、独自エンジン（SLEIGH コンパイラ、C への逆コンパイラ、p-code エミュレータ、ファザー）を備えた Rust 製バイナリ解析ツールキットです。`verify` コマンドは逆コンパイルした C を元の機械語と並べて実行して確かめます。すべてのコマンドがバージョン管理された JSON 契約で応答し、`fission_cli mcp` で独自の MCP サーバーを提供します。どちらか一方でも、両方でも使えます。
 
@@ -168,7 +168,7 @@ ASan/GDBクラッシュログや論理爆弾（Logic Bomb）が潜むパック�
 
 | 最適化レイヤー | 有効化の方法 | トークン削減効果と動作 |
 |---|---|---|
-| **1. Tiered Router モード** | `REVERSECORE_PROFILE=tiered`<br>*(または `reversecore-mcp setup --tiered`)* | **プロンプトトークンを 92.0% 削減。** 日常のコアツール15個＋ルーターツール3個（`call_expert_agent`, `search_tools`, `execute_domain_tool`）のみを公開し、8つの専門サブエージェント経由で全196個のツールをオンデマンド実行します。 |
+| **1. Tiered Router モード** | `REVERSECORE_PROFILE=tiered`<br>*(または `reversecore-mcp setup --tiered`)* | **プロンプトトークンを 92.2% 削減。** 日常のコアツール15個＋ルーターツール3個（`call_expert_agent`, `search_tools`, `execute_domain_tool`）のみを公開し、8つの専門サブエージェント経由で全196個のツールをオンデマンド実行します。 |
 | **2. Compact Schema プロファイル** | `REVERSECORE_SCHEMA_PROFILE=compact` | **`tools/list` ペイロードを約65%削減。** 冗長なdocstring例を省き、深い `anyOf`/`oneOf` を平坦化してスキーマ深度を最大10に制限します（サーバー側のPydantic検証は完全に維持）。 |
 | **3. Summary-First Paging** | `r2_decompile`, `Radare2_disassemble*`, `Radare2_list_strings` 等に `detail="summary"` を指定 | コンパクトな構造要約と `evidence_id` ハンドル（`ev_<12-hex>`）を返却します。`inspect_analysis_view(evidence_id, facet, offset, limit, filter_query)` で必要なページのみを取得できます。 |
 | **4. オンデマンドガイド検索** | 内蔵ツール: `search_guidance` & `read_guidance_section` | システムプロンプトに膨大なマニュアルを詰め込む代わりに、エージェントが必要な時だけ内蔵プレイブック（`playbook:target-routing` 等）を検索して参照します。 |
@@ -182,12 +182,12 @@ ASan/GDBクラッシュログや論理爆弾（Logic Bomb）が潜むパック�
 
 | プロファイル (`REVERSECORE_PROFILE`) | 公開ツール数 | スキーマサイズ | Full比トークン削減 | 推奨ユースケース |
 |---|:---:|:---:|:---:|---|
-| `tiered` | **18** | ~12.8 KB | **-92.0%** (~38,000 tokens) | ⚡ **対話型AIセキュリティ解析**（15コア＋8サブエージェントルーター） |
-| `full` | **196** | 161.2 KB | ベースライン (0%) | 全機能エンタープライズリバースエンジニアリングスイート |
-| `vuln-research` | **141** | 109.0 KB | **-32.4%** (~13,400 tokens) | ファジング、ASanクラッシュトリアージ、CVEハンティング |
-| `static` | **135** | 103.4 KB | **-35.9%** (~14,800 tokens) | 逆アセンブル、逆コンパイル(r2ghidra)、LIEF、モダンランタイム解析 |
-| `malware` | **110** | 106.2 KB | **-34.1%** (~14,100 tokens) | マルウェアトリアージ、YARAスキャン、難読化解除、耐解析検知 |
-| `forensics` | **84** | 62.7 KB | **-61.1%** (~25,200 tokens) | メモリフォレンジック(Volatility3)、PCAP解析(Scapy)、ディスク調査 |
+| `tiered` | **18** | ~13.0 KB | **-92.2%** (~39,200 tokens) | ⚡ **対話型AIセキュリティ解析**（15コア＋8サブエージェントルーター） |
+| `full` | **196** | 166.2 KB | ベースライン (0%) | 全機能エンタープライズリバースエンジニアリングスイート |
+| `vuln-research` | **141** | 112.7 KB | **-32.2%** (~13,700 tokens) | ファジング、ASanクラッシュトリアージ、CVEハンティング |
+| `static` | **135** | 106.9 KB | **-35.7%** (~15,200 tokens) | 逆アセンブル、逆コンパイル(r2ghidra)、LIEF、モダンランタイム解析 |
+| `malware` | **110** | 110.0 KB | **-33.8%** (~14,400 tokens) | マルウェアトリアージ、YARAスキャン、難読化解除、耐解析検知 |
+| `forensics` | **84** | 64.7 KB | **-61.1%** (~26,000 tokens) | メモリフォレンジック(Volatility3)、PCAP解析(Scapy)、ディスク調査 |
 
 ---
 

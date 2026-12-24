@@ -36,7 +36,9 @@ async def cve_synthesize_harness(
         timeout: Maximum execution timeout in seconds.
 
     Returns:
-        ToolResult with synthesized harness code and dictionary content.
+        ToolResult with synthesized harness code and dictionary content. ``signature_source``
+        is "declaration" when the call follows the target's declared parameters and
+        "assumed_default" when it is a guess; ``warnings`` says what to check.
     """
     return await synthesize_fuzz_harness_impl(
         header_or_binary_path=header_or_binary_path,
@@ -57,8 +59,9 @@ async def cve_fuzz_target(
 ) -> ToolResult:
     """Execute hybrid fuzzing campaign with Sanitizer tracking and angr concolic seed solver.
 
-    Runs target fuzzer binary with AddressSanitizer, detects coverage stalls, and uses angr
-    symbolic execution to solve magic byte constraints.
+    Before fuzzing, angr symbolic execution (time-limited, in its own process) tries to solve
+    magic byte constraints for extra seeds. ASan, UBSan and libFuzzer (deadly signal, timeout,
+    out-of-memory) findings are triaged; crash artifacts are never deleted.
 
     Args:
         target_binary_path: Path to compiled fuzzer binary in workspace.
@@ -69,7 +72,9 @@ async def cve_fuzz_target(
         timeout: Maximum execution timeout in seconds.
 
     Returns:
-        ToolResult with fuzzing statistics, crash count, and triaged crash summaries.
+        ToolResult with fuzzing statistics, crash count, triaged crash summaries,
+        ``concolic_solving`` status and ``unlinked_diagnostics`` (UBSan reports that no crash
+        input accounts for).
     """
     return await run_hybrid_fuzz_impl(
         target_binary_path=target_binary_path,
@@ -86,13 +91,16 @@ async def cve_triage_crash(
     crash_log_or_text: str,
     timeout: int | None = None,
 ) -> ToolResult:
-    """Triage AddressSanitizer/UBSan crash log and compute CWE and CVSS v3.1 rating.
+    """Triage AddressSanitizer/UBSan/libFuzzer crash log; CWE and CVSS v3.1 when mapped.
 
     Extracts bug class (heap-buffer-overflow, UAF, double-free), faulting PC, memory access type,
     allocation/free/crash callstacks, and calculates CVSS score and vector.
 
+    UBSan ``runtime error`` diagnostics and libFuzzer findings are recognized but carry no
+    CWE or CVSS rating.
+
     Args:
-        crash_log_or_text: Raw ASan log text or path to crash log file.
+        crash_log_or_text: Raw ASan/UBSan/libFuzzer log text or path to crash log file.
         timeout: Maximum execution timeout in seconds.
 
     Returns:
@@ -123,7 +131,8 @@ async def cve_minimize_poc(
         timeout: Maximum execution timeout in seconds.
 
     Returns:
-        ToolResult with minimized payload bytes and standalone PoC scripts.
+        ToolResult with minimized payload bytes and standalone PoC scripts, or
+        CRASH_NOT_REPRODUCED when the input does not crash the target.
     """
     return await minimize_poc_impl(
         binary_path=binary_path,

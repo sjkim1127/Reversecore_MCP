@@ -3,10 +3,16 @@ CAPA integration for capability detection.
 
 CAPA (by Mandiant FLARE) identifies capabilities in executable files,
 providing high-level behavioral information like encryption, file deletion, etc.
+
+The flare-capa package ships without rules. Point ``REVERSECORE_CAPA_RULES_PATH``
+at a capa-rules checkout; ``REVERSECORE_CAPA_SIGNATURES_PATH`` optionally adds
+FLIRT signatures for identifying statically linked library code.
 """
 
 import asyncio
+import os
 from enum import Enum
+from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import Field
@@ -19,6 +25,11 @@ from reversecore_mcp.core.result import ToolResult, ToolSuccess, failure, succes
 from reversecore_mcp.core.security import validate_file_path
 
 logger = get_logger(__name__)
+
+_RULES_ENV = "REVERSECORE_CAPA_RULES_PATH"
+_SIGNATURES_ENV = "REVERSECORE_CAPA_SIGNATURES_PATH"
+# Input formats that capa can extract features from. Mach-O is not one of them.
+_SUPPORTED_FORMATS = ("pe", "dotnet", "elf", "sc32", "sc64")
 
 
 class CapaOutputFormat(str, Enum):
@@ -39,13 +50,55 @@ def _is_capa_available() -> bool:
         return False
 
 
+def _rules_directory() -> Path:
+    """Return the configured rules directory, or the one bundled next to capa."""
+    configured = os.environ.get(_RULES_ENV)
+    if configured:
+        return Path(configured)
+
+    import capa.main
+
+    return Path(capa.main.get_default_root()) / "rules"
+
+
+def _load_rules(rules_path: Path) -> Any:
+    """Load a capa RuleSet from a directory of rules."""
+    import capa.rules
+    import capa.rules.cache  # noqa: F401 - get_rules() needs it but does not import it
+
+    return capa.rules.get_rules([rules_path])
+
+
+def _signature_files() -> list[Path]:
+    """Return the configured FLIRT signature files (none unless configured)."""
+    configured = os.environ.get(_SIGNATURES_ENV)
+    if not configured:
+        return []
+
+    import capa.loader
+
+    return list(capa.loader.get_signatures(Path(configured)))
+
+
+def _format_address(address: Any) -> str:
+    """Render a capa address (virtual address, .NET token or file scope)."""
+    if isinstance(address, int):
+        return hex(address)
+    token = getattr(address, "token", None)
+    if token is not None:
+        return f"token({hex(int(token))})+{hex(address.offset)}"
+    return str(address)
+
+
 @log_execution()
-@circuit_breaker(tool_name="capa", failure_threshold=3, recovery_timeout=45)
+@circuit_breaker(
+    tool_name="capa", failure_threshold=3, recovery_timeout=45, per_argument="file_path"
+)
 async def run_capa(
     file_path: Annotated[
         str,
         Field(
-            description="Path to the binary file to analyze (supports PE, ELF, Mach-O, shellcode). Must reside within the allowed workspace.",
+            description="Path to the binary file to analyze (supports PE, .NET, ELF, and .sc32/.sc64 shellcode; not Mach-O). Must reside within the allowed workspace.",
             min_length=1,
         ),
     ],
@@ -65,8 +118,10 @@ async def run_capa(
     - "communicate via HTTP"
     - "create persistence via registry"
 
-    Supported binary formats: PE, ELF, Mach-O, and raw shellcode.
-    Analysis engine: Mandiant CAPA with vivisect backend.
+    Supported binary formats: PE, .NET, ELF, and raw shellcode named *.sc32 / *.sc64.
+    Mach-O is not supported by capa.
+    Analysis engine: Mandiant CAPA with the vivisect (or .NET) backend.
+    Requires a capa-rules directory, set through REVERSECORE_CAPA_RULES_PATH.
     Execution behavior: Disassembly of functions can be CPU-intensive on binaries >50MB.
 
     Args:
@@ -112,44 +167,103 @@ async def run_capa(
         )
 
     try:
+        import capa.capabilities.common
+        import capa.exceptions
+        import capa.helpers
         import capa.loader
-        import capa.main
-        import capa.rules
+        from capa.features.common import OS_AUTO
 
-        # Get default rules path
-        rules_path = capa.main.get_default_root()
+        rules_path = _rules_directory()
+        if not rules_path.is_dir():
+            return failure(
+                error_code="CAPA_RULES_NOT_FOUND",
+                message=(
+                    f"No CAPA rules directory at '{rules_path}'. flare-capa ships without rules: "
+                    f"download a capa-rules release matching the installed capa version and set "
+                    f"{_RULES_ENV} to its directory."
+                ),
+                retryable=False,
+            )
+
+        try:
+            input_format = await asyncio.to_thread(capa.helpers.get_auto_format, validated_path)
+        except capa.exceptions.UnsupportedFormatError:
+            input_format = None
+        if input_format not in _SUPPORTED_FORMATS:
+            return failure(
+                error_code="CAPA_UNSUPPORTED_FORMAT",
+                message=(
+                    "CAPA cannot analyze this file type. It supports PE, .NET, ELF and "
+                    ".sc32/.sc64 shellcode; Mach-O is not supported."
+                ),
+                retryable=False,
+            )
 
         # Load rules
         try:
-            rules, _ = capa.rules.get_rules([rules_path])
+            rules = await asyncio.to_thread(_load_rules, rules_path)
         except Exception as e:
-            # Falls back to no rules if default path fails
             logger.warning(f"Failed to load CAPA rules: {e}")
             return failure(
                 error_code="CAPA_RULES_LOAD_FAILED",
-                message=f"Failed to load CAPA rules. Run: capa --update-rules\nError: {e}",
+                message=f"Failed to load CAPA rules from '{rules_path}': {e}",
             )
 
-        # Analyze the file
         try:
-            extractor = capa.loader.get_extractor(
-                str(validated_path),
-                "auto",  # Auto-detect format
-                capa.main.BACKEND_VIV,  # Use vivisect backend
-                [],  # No signatures
-                False,  # Disable progress
+            sigpaths = _signature_files()
+        except OSError as e:
+            return failure(
+                error_code="CAPA_SIGNATURES_LOAD_FAILED",
+                message=f"Failed to load CAPA signatures ({_SIGNATURES_ENV}): {e}",
+            )
+
+        # Analyze the file off the event loop: disassembly is CPU bound
+        backend = (
+            capa.loader.BACKEND_DOTNET if input_format == "dotnet" else capa.loader.BACKEND_VIV
+        )
+        try:
+            extractor = await asyncio.to_thread(
+                capa.loader.get_extractor,
+                validated_path,
+                input_format,
+                OS_AUTO,
+                backend,
+                sigpaths,
+                disable_progress=True,
             )
         except Exception as e:
-            logger.error(f"CAPA failed to load file: {e}")
+            reason = str(e) or type(e).__name__
+            logger.error(f"CAPA failed to load file: {reason}")
             return failure(
                 error_code="CAPA_LOAD_FILE_FAILED",
-                message=f"CAPA cannot analyze this file: {e}",
+                message=f"CAPA cannot analyze this file: {reason}",
             )
 
-        # Get capabilities asynchronously to prevent event loop blocking
-        capabilities, counts = await asyncio.to_thread(
-            capa.main.find_capabilities, rules, extractor
+        found = await asyncio.to_thread(
+            capa.capabilities.common.find_capabilities, rules, extractor, disable_progress=True
         )
+
+        # Library and internal rules support other rules; capa itself does not
+        # report them as capabilities. Limitation rules say the result is unreliable.
+        capabilities: dict[str, Any] = {}
+        limitations: list[str] = []
+        for rule_name, matches in found.matches.items():
+            meta = rules[rule_name].meta
+            namespace = meta.get("namespace", "")
+            if namespace.startswith("internal/limitation"):
+                limitations.append(
+                    f"CAPA limitation rule matched: {rule_name}. Results are likely incomplete."
+                )
+            if meta.get("lib") or meta.get("capa/subscope-rule"):
+                continue
+            if namespace.startswith("internal/"):
+                continue
+            capabilities[rule_name] = matches
+        if not sigpaths:
+            limitations.append(
+                f"No FLIRT signatures configured ({_SIGNATURES_ENV}): statically linked "
+                "library code is analyzed as program code."
+            )
 
         # Format results
         result: dict[str, Any] = {
@@ -165,24 +279,17 @@ async def run_capa(
         for rule_name, matches in capabilities.items():
             rule = rules[rule_name]
 
+            scopes = rule.meta.get("scopes")
             capability: dict[str, Any] = {
                 "name": rule_name,
                 "namespace": rule.meta.get("namespace", ""),
                 "description": rule.meta.get("description", ""),
-                "scope": rule.meta.get("scope", "function"),
+                "scope": scopes.get("static") if isinstance(scopes, dict) else None,
                 "match_count": len(matches),
             }
 
             if fmt_val == "detailed":
-                locations = []
-                for m in matches:
-                    if hasattr(m, "address"):
-                        locations.append(hex(m.address))
-                    elif isinstance(m, int):
-                        locations.append(hex(m))
-                    else:
-                        locations.append(str(m))
-                capability["matches"] = locations
+                capability["matches"] = [_format_address(address) for address, _ in matches]
                 if "authors" in rule.meta:
                     capability["authors"] = rule.meta["authors"]
                 if "examples" in rule.meta:
@@ -238,6 +345,7 @@ async def run_capa(
             "high_risk_count": high_risk_count,
             "mitre_techniques_found": len(result["mitre_attack"]),
             "mbc_behaviors_found": len(result.get("mbc", [])),
+            "limitations": limitations,
             "empty_reason": (
                 "CAPA found no capabilities. Possible causes: "
                 "(1) binary is genuinely simple/benign, "
@@ -273,7 +381,7 @@ async def run_capa_quick(
     file_path: Annotated[
         str,
         Field(
-            description="Path to the binary file to analyze (supports PE, ELF, Mach-O, shellcode). Must reside within workspace.",
+            description="Path to the binary file to analyze (supports PE, .NET, ELF, and .sc32/.sc64 shellcode; not Mach-O). Must reside within workspace.",
             min_length=1,
         ),
     ],
@@ -321,6 +429,7 @@ async def run_capa_quick(
             "high_risk_capabilities": filtered_caps,
             "mitre_attack": result.data["mitre_attack"],
             "total_filtered": len(filtered_caps),
+            "limitations": result.data.get("scan_diagnostics", {}).get("limitations", []),
         },
         message=f"{len(filtered_caps)} high-risk capabilities detected",
     )

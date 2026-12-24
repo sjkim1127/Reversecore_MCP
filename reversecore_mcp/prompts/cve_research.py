@@ -49,7 +49,7 @@ def taint_analysis_mode(filename: str = "target_binary") -> str:
 
     If verified_paths is not empty:
         → Run: generate_poc_exploit(file_path="{filename}",
-                   vulnerability_class=<vuln_type>,
+                   vulnerability_class=<vuln_type>,  # buffer_overflow, format_string or command_injection
                    concrete_input=<concrete_input from taint result>)
 
         → If buffer_overflow: run build_rop_chain(file_path="{filename}",
@@ -61,7 +61,7 @@ def taint_analysis_mode(filename: str = "target_binary") -> str:
     - Binary is statically linked (no PLT imports) → use vulnerability_hunter()
     - Custom wrapper names (not in default TAINT_SOURCES/TAINT_SINKS)
       → Specify custom sources/sinks:
-        taint_trace(sources=["custom_read"], sinks=["custom_copy"])
+        taint_trace(file_path="{filename}", sources=["custom_read"], sinks=["custom_copy"])
     - Binary is stripped → use Radare2_analyze + r2_recover_structures first
 
     ═══════════════════════════════════════════════════════════════════════════
@@ -105,8 +105,7 @@ def heap_exploit_mode(filename: str = "target_binary") -> str:
             file_path="{filename}",
             crash_file="<path to crash input or empty>",
             overflow_size=<estimated bytes, e.g. 64>,
-            has_use_after_free=False,
-            has_double_free=False,
+            # There are no UAF / double-free switches: both are inferred from crash_file.
             glibc_version="2.35",      # check with: strings binary | grep GLIBC
         )
 
@@ -115,7 +114,8 @@ def heap_exploit_mode(filename: str = "target_binary") -> str:
     - applicable_techniques: Ranked list of heap exploitation techniques
     - top_technique: Best technique for this binary + difficulty
     - grooming_pseudocode: Ready-to-adapt heap grooming strategy
-    - exploit_difficulty: easy / medium / hard
+    - exploit_difficulty: easy / medium / hard / unknown
+      (unknown = not enough could be determined; do not read it as hard or safe)
     - rop_available: Whether gadgets exist for ROP chain
 
     ─────────────────────────────────────────────────────────────────────────
@@ -149,16 +149,13 @@ def heap_exploit_mode(filename: str = "target_binary") -> str:
     A) ROP chain setup:
         build_rop_chain(
             file_path="{filename}",
-            objective="shell",   # or: ret2libc, leak_libc, write_what_where
+            objective="shell",   # or: ret2libc (needs libc_path), leak_libc
         )
 
     B) POC generation:
-        generate_poc_exploit(
-            file_path="{filename}",
-            vulnerability_class="heap_overflow",
-            concrete_input="<input>",
-            crash_offset=0,
-        )
+        generate_poc_exploit() has templates for buffer_overflow, format_string and
+        command_injection only. For heap bugs, build the PoC from the
+        grooming_pseudocode returned by analyze_heap_exploit().
 
     C) Verify mitigations in full:
         parse_binary_with_lief("{filename}")
@@ -191,7 +188,7 @@ def fuzzing_mode(filename: str = "target_binary") -> str:
     ═══════════════════════════════════════════════════════════════════════════
 
     STEP 1 — CHECK PREREQUISITES:
-        - afl-fuzz must be installed: run_command("which afl-fuzz")
+        - afl-fuzz must be installed: run_fuzzing_campaign() returns DEPENDENCY_ERROR otherwise
         - Binary must accept stdin or file input
         - Create initial seed corpus (small valid inputs)
 
@@ -274,10 +271,10 @@ def patch_diff_auto_mode(
     STEP 1 — AUTO INFERENCE (does everything, recommended):
 
         analyze_patch_diff_auto(
-            file_path_a="{original_binary}",
-            file_path_b="{patched_binary}",
+            file_path_old="{original_binary}",
+            file_path_new="{patched_binary}",
             auto_infer_vuln=True,    # pattern-match security patch indicators
-            top_n_functions=5,       # analyze top 5 most-changed functions
+            top_functions=5,         # analyze top 5 most-changed functions
         )
 
     Returns:
@@ -344,7 +341,7 @@ def patch_diff_auto_mode(
 
         generate_poc_exploit(
             file_path="{original_binary}",
-            vulnerability_class=<top_vuln.vuln_class>,
+            vulnerability_class=<top_vuln.vuln_class>,  # buffer_overflow, format_string or command_injection
             concrete_input="<test input>",
         )
 
@@ -436,7 +433,7 @@ def cve_discovery_pipeline_mode(filename: str = "target_binary") -> str:
         analyze_heap_exploit(
             file_path="{filename}",
             overflow_size=64,
-            has_double_free=False,
+            crash_file="<path to crashing input>",  # UAF / double-free are inferred from it
         )
 
     ═══════════════════════════════════════════════════════════════════════════
@@ -477,8 +474,8 @@ def cve_discovery_pipeline_mode(filename: str = "target_binary") -> str:
     ═══════════════════════════════════════════════════════════════════════════
 
     When CONFIRMED findings exist, generate the report:
-        start_report_session(binary_name="{filename}")
-        add_ioc(ioc_type="hash", value="<SHA256>", confidence="high")
+        start_report_session(sample_path="{filename}")
+        add_ioc(ioc_type="hashes", value="<SHA256>")
         add_mitre_technique("T1203", "Exploitation for Client Execution", "Execution")
         set_severity("critical")
         add_analysis_note(
@@ -489,5 +486,5 @@ def cve_discovery_pipeline_mode(filename: str = "target_binary") -> str:
         )
         create_analysis_report(template_type="full_analysis", classification="TLP:RED")
 
-    Begin with autonomous_vuln_hunt(enable_taint=True) for the fastest path to findings.
+    Begin with autonomous_vuln_hunt(file_path="{filename}", enable_taint=True) for the fastest path to findings.
     """

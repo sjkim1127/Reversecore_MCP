@@ -1976,24 +1976,28 @@ class TestE2EBoundaryCornerCasesTier2:
             parse_benchmark_args(["--timeout", "not_an_int"])
 
     @pytest.mark.asyncio
-    async def test_t2_f8_02_cli_negative_cvss_tolerance(self):
+    async def test_t2_f8_02_cli_negative_cvss_tolerance(self, tmp_path):
         """T2-F8-02: Negative CVSS tolerance returns exit code 1."""
-        args = parse_benchmark_args(["--mock", "--cvss-tolerance", "-0.5"])
+        args = parse_benchmark_args(
+            ["--mock", "--cvss-tolerance", "-0.5", "--output-dir", str(tmp_path)]
+        )
         code = await async_benchmark_main(args)
         assert code == 1
 
     @pytest.mark.asyncio
-    async def test_t2_f8_03_cli_target_filter_yields_zero(self):
+    async def test_t2_f8_03_cli_target_filter_yields_zero(self, tmp_path):
         """T2-F8-03: Filter matching 0 targets returns exit code 1."""
-        args = parse_benchmark_args(["--mock", "--target", "non_existent_target_id"])
+        args = parse_benchmark_args(
+            ["--mock", "--target", "non_existent_target_id", "--output-dir", str(tmp_path)]
+        )
         code = await async_benchmark_main(args)
         assert code == 1
 
     @pytest.mark.asyncio
-    async def test_t2_f8_04_cli_fail_under_tpr_exit_code_2(self):
+    async def test_t2_f8_04_cli_fail_under_tpr_exit_code_2(self, tmp_path):
         """T2-F8-04: TPR falling below fail-under threshold returns exit code 2."""
         # Force 1 target run in mock with threshold 100.0, but inject a failure
-        args = parse_benchmark_args(["--fail-under-tpr", "99.0"])
+        args = parse_benchmark_args(["--fail-under-tpr", "99.0", "--output-dir", str(tmp_path)])
         with patch.object(
             BenchmarkRunner,
             "run_suite",
@@ -2008,9 +2012,11 @@ class TestE2EBoundaryCornerCasesTier2:
             assert code == 2
 
     @pytest.mark.asyncio
-    async def test_t2_f8_05_cli_missing_corpus_dir_exit_code_1(self):
+    async def test_t2_f8_05_cli_missing_corpus_dir_exit_code_1(self, tmp_path):
         """T2-F8-05: Non-existent corpus directory returns exit code 1."""
-        args = parse_benchmark_args(["--corpus-dir", "/non/existent/corpus/path/12345"])
+        args = parse_benchmark_args(
+            ["--corpus-dir", "/non/existent/corpus/path/12345", "--output-dir", str(tmp_path)]
+        )
         code = await async_benchmark_main(args)
         assert code == 1
 

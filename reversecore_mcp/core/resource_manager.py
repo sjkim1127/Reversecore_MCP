@@ -7,14 +7,106 @@ to prevent resource exhaustion over time.
 
 import asyncio
 import os
+import re
+import shutil
+import stat
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from os import waitpid
+from pathlib import Path
 
 from reversecore_mcp.core import config
 from reversecore_mcp.core.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+# The workspace defaults to the current directory, so it usually holds the user's
+# own files. Cleanup therefore deletes only names the server generates itself.
+UPLOAD_PREFIX = "rcmcp_"
+_UPLOAD_PATTERN = re.compile(rf"{UPLOAD_PREFIX}[0-9a-f]{{8}}_.*")
+_TMP_ARTIFACT_PATTERN = re.compile(
+    # sandbox_tracer and dynamic_extractor logs: <kind>_<pid>_<epoch ms>.log
+    r"(?:strace|hook|crypto_hook)_\d+_\d{13}\.log"
+    # memory_dumper's executable copy: <sample stem>_<pid>_<epoch ns>
+    r"|.+_\d+_\d{19}"
+)
+# Report converter output, named after a server-generated report ID.
+_REPORT_CACHE_PATTERN = re.compile(r"MAR-\d{8}-\d{6}(?:-[0-9a-f]{8})?\.(?:html|pdf|json)")
+_EXTRACTION_DIR_PATTERN = "binwalk_extract_*"
+
+
+def _real_directory(workspace: Path, *parts: str) -> Path | None:
+    """Return a workspace subdirectory, unless it is missing or reached by a symlink."""
+    directory = workspace
+    for part in parts:
+        directory = directory / part
+        if directory.is_symlink() or not directory.is_dir():
+            return None
+    return directory
+
+
+def remove_stale_server_artifacts(
+    workspace: Path,
+    max_age_seconds: float,
+    *,
+    include_uploads: bool = False,
+    in_use: Callable[[Path], bool] | None = None,
+) -> int:
+    """Delete expired files and directories that the server itself created.
+
+    Args:
+        workspace: Workspace root. No file directly inside it is ever removed.
+        max_age_seconds: Only entries modified longer ago than this are removed.
+        include_uploads: Also expire files stored by the HTTP upload endpoint.
+        in_use: Returns True for a file that must be kept; its mtime is refreshed.
+
+    Returns:
+        Number of files and directories removed.
+    """
+    cutoff = time.time() - max_age_seconds
+    removed = 0
+
+    locations: list[tuple[tuple[str, ...], re.Pattern[str]]] = [
+        (("tmp",), _TMP_ARTIFACT_PATTERN),
+        (("tmp", "report_cache"), _REPORT_CACHE_PATTERN),
+    ]
+    if include_uploads:
+        locations.append((("uploads",), _UPLOAD_PATTERN))
+
+    for parts, pattern in locations:
+        directory = _real_directory(workspace, *parts)
+        if directory is None:
+            continue
+        for entry in directory.iterdir():
+            if not pattern.fullmatch(entry.name):
+                continue
+            try:
+                info = entry.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff:
+                    continue
+                if in_use is not None and in_use(entry):
+                    os.utime(entry, None)
+                    continue
+                entry.unlink()
+                removed += 1
+            except OSError as e:
+                logger.warning(f"Failed to delete temp file {entry}: {e}")
+
+    for name in ("tmp", ".cache"):
+        directory = _real_directory(workspace, name)
+        if directory is None:
+            continue
+        for entry in directory.glob(_EXTRACTION_DIR_PATTERN):
+            try:
+                info = entry.lstat()
+                if stat.S_ISDIR(info.st_mode) and info.st_mtime <= cutoff:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed += 1
+            except OSError as e:
+                logger.warning(f"Failed to delete temp dir {entry}: {e}")
+
+    return removed
 
 
 class ResourceManager:
@@ -125,55 +217,12 @@ class ResourceManager:
         # For now, we just log.
         # binary_cache.clear() # Too aggressive?
 
-        # 2. Clean up temporary files
+        # 2. Clean up temporary files the server created
         try:
             cfg = config.get_config()
-            workspace = cfg.workspace
-
-            # Use the configured retention period for temporary outputs.
-            now = time.time()
-            max_age = cfg.file_retention_minutes * 60
-
-            cleaned_count = 0
-
-            # OPTIMIZATION: Use itertools.chain to avoid multiple glob calls and iterations
-            # This combines all temp file patterns into a single iterable for better performance
-            from itertools import chain
-
-            # Combine all patterns into a single iterable
-            temp_files = chain(
-                workspace.glob("*.tmp"), workspace.glob(".r2_*"), workspace.glob("*.r2")
+            cleaned_count = remove_stale_server_artifacts(
+                cfg.workspace, cfg.file_retention_minutes * 60
             )
-
-            # PERFORMANCE NOTE: For very large numbers of temp files (>1000),
-            # consider using batch deletion with os.unlink_many() or parallel deletion
-            # However, this is a rare case and the current implementation is sufficient
-            for temp_file in temp_files:
-                try:
-                    if temp_file.is_file():
-                        mtime = temp_file.stat().st_mtime
-                        if now - mtime > max_age:
-                            temp_file.unlink()
-                            cleaned_count += 1
-                except Exception as e:
-                    logger.warning(f"Failed to delete temp file {temp_file}: {e}")
-
-            # Clean up stale temporary directories in workspace / "tmp"
-            import shutil
-
-            for temp_root in (workspace / "tmp", workspace / ".cache"):
-                if not temp_root.exists() or not temp_root.is_dir() or temp_root.is_symlink():
-                    continue
-                for temp_dir in temp_root.glob("binwalk_extract_*"):
-                    try:
-                        if temp_dir.is_dir() and not temp_dir.is_symlink():
-                            mtime = temp_dir.stat().st_mtime
-                            if now - mtime > max_age:
-                                shutil.rmtree(temp_dir, ignore_errors=True)
-                                cleaned_count += 1
-                    except Exception as e:
-                        logger.warning(f"Failed to delete temp dir {temp_dir}: {e}")
-
             if cleaned_count > 0:
                 logger.info(f"Cleaned up {cleaned_count} stale temporary files")
 

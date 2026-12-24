@@ -685,7 +685,7 @@ class TestThreatSignaturesAndDormantAdversarial:
         ):
             result = await sig_func("clean.exe")
             assert "No YARA signatures matched." in result
-            assert "No CAPA capabilities detected or CAPA unavailable." in result
+            assert "No CAPA capabilities detected." in result
             assert "No MITRE ATT&CK techniques mapped." in result
             assert "No dormant anomalies detected." in result
 
@@ -713,12 +713,16 @@ class TestThreatSignaturesAndDormantAdversarial:
                 side_effect=TimeoutError("Radare2 timeout"),
             ),
         ):
-            # Must NOT raise exception; must gracefully output fallback sections
+            # Must NOT raise; a crashed engine is reported as failed, never as a clean result
             result = await sig_func("clean.exe")
             assert "# 🛡️ Threat Signatures & Capabilities: clean.exe" in result
-            assert "No YARA signatures matched." in result
-            assert "No CAPA capabilities detected or CAPA unavailable." in result
-            assert "No dormant anomalies detected." in result
+            assert "INCOMPLETE" in result
+            assert "Analysis failed: YARA engine crashed" in result
+            assert "Analysis failed: capa binary missing" in result
+            assert "Analysis failed: Radare2 timeout" in result
+            assert "No YARA signatures matched." not in result
+            assert "No CAPA capabilities detected" not in result
+            assert "No dormant anomalies detected." not in result
 
     @pytest.mark.asyncio
     async def test_signatures_capa_500_items_bounded(self, mock_mcp):

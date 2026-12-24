@@ -159,7 +159,7 @@ class TestStringDecryptor:
             if "pdfj" in cmd:
                 return pdf_json
             if "pxj" in cmd:
-                return px_json if "aes 500" in cmd else "[]"
+                return px_json if "500aes" in cmd else "[]"
             return "{}"
 
         with patch(
@@ -176,6 +176,6 @@ class TestStringDecryptor:
         )
         emulation_commands = [cmd for cmd in commands if "aei;" in cmd]
         assert len(emulation_commands) == 1
-        assert "aes 500" in emulation_commands[0]
+        assert "500aes" in emulation_commands[0]
         assert f"pxj 128 @ {stack_register}" in emulation_commands[0]
         assert not any(cmd.strip().startswith("pxj") for cmd in commands)

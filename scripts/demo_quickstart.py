@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Interactive & Automated Showcase Demo Runner for Reversecore MCP v3.2.1.
+"""Interactive & Automated Showcase Demo Runner for Reversecore MCP v3.3.0.
 
 Demonstrates Progressive Tool Disclosure (Tiered Mode) and Layer-1 Meta-Tools:
 1. Context footprint reduction: 189 tools -> 18 tools (-91.6% schema reduction).
@@ -44,7 +44,7 @@ def print_banner() -> None:
         " |  _ <  __/\\ V /  __/ |  \\__ \\  __/ (_| (_) | | |  __/    | |  | | |___|  __/",
         " |_| \\_\\___| \\_/ \\___|_|  |___/\\___|\\___\\___/|_|  \\___|    |_|  |_|\\____|_|",
         "",
-        "     Progressive Tool Disclosure & Multi-Agent Architecture v3.2.1",
+        "     Progressive Tool Disclosure & Multi-Agent Architecture v3.3.0",
         f"================================================================================{RESET}",
     ]
     print("\n" + "\n".join(lines) + "\n")

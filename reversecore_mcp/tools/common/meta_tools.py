@@ -15,23 +15,32 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Awaitable, Container, Iterable
 from pathlib import Path
 from typing import Any
 
-from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.execution import execute_subprocess_async
 from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
-from reversecore_mcp.core.r2_helpers import execute_r2_command
-from reversecore_mcp.core.result import ToolResult, success
+from reversecore_mcp.core.r2_helpers import (
+    LARGE_FILE_MB,
+    analysis_is_skipped,
+    execute_r2_command,
+    r2_address,
+    safe_parse_json_output,
+    seek_commands,
+    split_seek_output,
+)
+from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
 
 logger = get_logger(__name__)
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
+_R2_LIST_OUTPUT_LIMIT = 10_000_000
 
 # Well-known dangerous C/C++ APIs and CWE mapping
 _DANGEROUS_CALLS: dict[str, dict[str, str]] = {
@@ -71,6 +80,74 @@ _ANTI_ANALYSIS_APIS: set[str] = {
     "rdtsc",
 }
 
+# Other names of the calls listed above. A name that is neither there nor here
+# (fgets, snprintf, strcpy_s, __strcpy_chk) is a different function.
+_API_ALIASES: dict[str, str] = {
+    "lstrcpy": "strcpy",
+    "lstrcpyA": "strcpy",
+    "lstrcpyW": "strcpy",
+    "lstrcat": "strcat",
+    "lstrcatA": "strcat",
+    "lstrcatW": "strcat",
+    "IO_gets": "gets",
+    "getws": "gets",
+    "wsprintf": "sprintf",
+    "wsprintfA": "sprintf",
+    "wsprintfW": "sprintf",
+    "wvsprintfA": "vsprintf",
+    "wvsprintfW": "vsprintf",
+    # MSVC's C runtime compiles the printf and scanf families into these
+    "stdio_common_vsprintf": "vsprintf",
+    "stdio_common_vswprintf": "vsprintf",
+    "stdio_common_vsscanf": "scanf",
+    "stdio_common_vfscanf": "scanf",
+    "stdio_common_vswscanf": "scanf",
+    "stdio_common_vfwscanf": "scanf",
+    # glibc keeps these two even when the destination size is unknown
+    "sprintf_chk": "sprintf",
+    "vsprintf_chk": "vsprintf",
+    "wsystem": "system",
+    "wpopen": "popen",
+    "fscanf": "scanf",
+    "sscanf": "scanf",
+    "vscanf": "scanf",
+    "vfscanf": "scanf",
+    "vsscanf": "scanf",
+    "wscanf": "scanf",
+    "fwscanf": "scanf",
+    "swscanf": "scanf",
+    "VirtualProtectEx": "VirtualProtect",
+    "pkey_mprotect": "mprotect",
+    "rdtscp": "rdtsc",
+}
+_SYMBOL_PREFIX_PATTERN = re.compile(r"^(?:(?:sym|imp|reloc|loc|dbg|fcn)\.)+")
+_PE_LIBRARY_PATTERN = re.compile(r"^.*?\.(?:dll|drv|ocx|sys|exe)_", re.IGNORECASE)
+
+
+def _api_name(symbol: str) -> str:
+    """Reduce a symbol to the name of the library function it refers to.
+
+    Removes radare2 flag prefixes, the DLL prefix of PE imports, import thunk
+    and leading underscores, symbol versions and glibc's C99/C23 scanf prefix.
+    """
+    name = _SYMBOL_PREFIX_PATTERN.sub("", symbol)
+    name = _PE_LIBRARY_PATTERN.sub("", name)
+    name = name.split("@", 1)[0].split("$", 1)[0]
+    name = name.removeprefix("__imp_").lstrip("_")
+    name = re.sub(r"^isoc(?:99|23)_", "", name)
+    return _API_ALIASES.get(name, name)
+
+
+def _match_apis(symbols: Iterable[str], apis: Container[str]) -> dict[str, str]:
+    """Map each of ``apis`` that ``symbols`` refer to onto the first such symbol."""
+    found: dict[str, str] = {}
+    for symbol in symbols:
+        name = _api_name(symbol)
+        if name in apis:
+            found.setdefault(name, symbol)
+    return found
+
+
 # Suspicious string regex patterns
 _IP_PATTERN = re.compile(
     r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b"
@@ -90,6 +167,265 @@ def _calculate_hashes(path: Path) -> dict[str, str]:
             md5.update(chunk)
             sha256.update(chunk)
     return {"md5": md5.hexdigest(), "sha256": sha256.hexdigest()}
+
+
+# =============================================================================
+# Security mitigations
+# =============================================================================
+# A value of None means "could not be determined". It is never read as "absent".
+_MITIGATION_KEYS = ("nx", "pie", "canary", "relro", "aslr", "authenticode")
+_PE_COOKIE_SYMBOLS = ("__security_check_cookie", "__GSHandlerCheck", "__stack_chk_fail")
+
+
+def _symbol_names(binary: Any, attribute: str) -> list[str]:
+    return [str(getattr(item, "name", item)) for item in getattr(binary, attribute, [])]
+
+
+def _elf_binds_now(binary: Any) -> bool:
+    for entry in binary.dynamic_entries:
+        tag = str(entry.tag).rsplit(".", 1)[-1]
+        if tag == "BIND_NOW":
+            return True
+        if tag == "FLAGS" and entry.value & 0x8:  # DF_BIND_NOW
+            return True
+        if tag == "FLAGS_1" and entry.value & 0x1:  # DF_1_NOW
+            return True
+    return False
+
+
+def _elf_mitigations(binary: Any) -> dict[str, Any]:
+    result: dict[str, Any] = dict.fromkeys(_MITIGATION_KEYS)
+    result["authenticode"] = False
+    segments = list(binary.segments)
+    if segments:  # object files have no program headers to judge these by
+        shared_object = str(binary.header.file_type).endswith("DYN")
+        result["nx"] = bool(binary.has_nx)
+        result["pie"] = result["aslr"] = shared_object or bool(binary.is_pie)
+        if not any(str(segment.type).endswith("GNU_RELRO") for segment in segments):
+            result["relro"] = "none"
+        else:
+            result["relro"] = "full" if _elf_binds_now(binary) else "partial"
+
+    imports = _symbol_names(binary, "imported_functions")
+    if any("__stack_chk_fail" in n for n in imports + _symbol_names(binary, "symbols")):
+        result["canary"] = True
+    elif (imports and list(binary.libraries)) or binary.has_section(".symtab"):
+        # A stripped static binary has neither, so absence proves nothing there.
+        result["canary"] = False
+    return result
+
+
+def _pe_mitigations(binary: Any) -> dict[str, Any]:
+    result: dict[str, Any] = dict.fromkeys(_MITIGATION_KEYS)
+    characteristics = binary.optional_header.dll_characteristics
+    result["nx"] = bool(characteristics & 0x0100)  # NX_COMPAT
+    result["aslr"] = result["pie"] = bool(characteristics & 0x0040)  # DYNAMIC_BASE
+    result["authenticode"] = bool(binary.has_signatures)
+    result["relro"] = "not_applicable"
+
+    names = _symbol_names(binary, "imported_functions") + _symbol_names(binary, "symbols")
+    if any(cookie in name for name in names for cookie in _PE_COOKIE_SYMBOLS):
+        result["canary"] = True
+    elif binary.has_configuration:
+        # The MSVC cookie is linked statically; the load config points to it.
+        result["canary"] = bool(binary.load_configuration.security_cookie)
+    return result
+
+
+def _macho_slice_mitigations(binary: Any) -> dict[str, Any]:
+    import lief
+
+    result: dict[str, Any] = dict.fromkeys(_MITIGATION_KEYS)
+    result["authenticode"] = False
+    result["relro"] = "not_applicable"
+    header = binary.header
+    file_type = str(header.file_type).rsplit(".", 1)[-1]
+    if file_type != "OBJECT":
+        result["nx"] = not header.has(lief.MachO.Header.FLAGS.ALLOW_STACK_EXECUTION)
+        position_independent = file_type in ("DYLIB", "BUNDLE", "DYLINKER", "KEXT_BUNDLE")
+        result["pie"] = position_independent or header.has(lief.MachO.Header.FLAGS.PIE)
+        result["aslr"] = result["pie"]
+
+    imports = _symbol_names(binary, "imported_functions")
+    if any("__stack_chk_fail" in n for n in imports + _symbol_names(binary, "symbols")):
+        result["canary"] = True
+    elif imports:
+        result["canary"] = False
+    return result
+
+
+def _weakest(values: list[Any]) -> Any:
+    """Combine one mitigation across the slices of a universal binary."""
+    if False in values:
+        return False
+    if None in values:
+        return None
+    return values[0]
+
+
+def _detect_mitigations(path: str, parsed: Any) -> dict[str, Any]:
+    """Read the security mitigations of a LIEF-parsed binary.
+
+    Returns:
+        A dict over ``_MITIGATION_KEYS``; None marks what could not be determined.
+    """
+    fmt = _binary_format(parsed)
+    if fmt == "ELF":
+        return _elf_mitigations(parsed)
+    if fmt == "PE":
+        return _pe_mitigations(parsed)
+    if fmt == "MACHO":
+        import lief
+
+        # The FatBinary owns its slices: iterating a temporary one segfaults.
+        fat = lief.MachO.parse(path)
+        slices = [_macho_slice_mitigations(fat.at(i)) for i in range(fat.size)] if fat else []
+        if slices:
+            return {key: _weakest([s[key] for s in slices]) for key in _MITIGATION_KEYS}
+    return dict.fromkeys(_MITIGATION_KEYS)
+
+
+# =============================================================================
+# Analysis steps: each one records why it produced nothing
+# =============================================================================
+# Header attribute that holds the CPU type in each format LIEF can parse
+_ARCHITECTURE_ATTRIBUTES = {"ELF": "machine_type", "PE": "machine", "MACHO": "cpu_type"}
+
+
+def _step_error(step: str, error_code: str, message: str) -> dict[str, str]:
+    return {"step": step, "error_code": error_code, "message": message}
+
+
+def _skipped_step(step: str) -> dict[str, str]:
+    return {
+        "step": step,
+        "reason": f"The file is at least {LARGE_FILE_MB} MB, so radare2 analysis is skipped.",
+    }
+
+
+def _enum_name(value: Any) -> str:
+    return str(value).rsplit(".", 1)[-1]
+
+
+def _binary_format(parsed: Any) -> str:
+    return _enum_name(getattr(parsed, "format", "")).upper()
+
+
+def _parse_headers(path: str, failed_steps: list[dict[str, str]]) -> Any:
+    """Parse a PE, ELF or Mach-O with LIEF; None (with the reason recorded) otherwise."""
+    try:
+        import lief
+
+        parsed = lief.parse(path)
+    except Exception as exc:
+        failed_steps.append(_step_error("parse_headers", type(exc).__name__, str(exc)))
+        return None
+    if _binary_format(parsed) in _ARCHITECTURE_ATTRIBUTES:
+        return parsed
+    failed_steps.append(
+        _step_error(
+            "parse_headers",
+            "UNSUPPORTED_FORMAT",
+            "LIEF does not recognize a PE, ELF or Mach-O, so headers, sections, mitigations "
+            "and imports were not analyzed. fcn.* functions may be radare2 disassembling "
+            "raw data.",
+        )
+    )
+    return None
+
+
+def _header_summary(parsed: Any) -> dict[str, Any]:
+    fmt = _binary_format(parsed)
+    header = parsed.abstract.header
+    architecture = _enum_name(header.architecture)
+    if architecture in ("UNKNOWN", "NONE"):
+        architecture = _enum_name(getattr(parsed.header, _ARCHITECTURE_ATTRIBUTES[fmt]))
+    return {
+        "format": fmt,
+        "architecture": architecture,
+        "bitness": 64 if header.is_64 else 32 if header.is_32 else 0,
+        "endianness": _enum_name(header.endianness),
+        "entrypoint": hex(parsed.entrypoint),
+    }
+
+
+def _section_summaries(parsed: Any) -> list[dict[str, Any]]:
+    from reversecore_mcp.tools.analysis.lief_tools import _extract_sections
+
+    return [
+        {
+            "name": section["name"],
+            "size": section["size"],
+            "entropy": section["entropy"],
+            "executable": section["is_executable"],
+        }
+        for section in _extract_sections(parsed)
+    ]
+
+
+async def _r2_records(
+    step: str,
+    path: Path,
+    command: str,
+    analysis_level: str,
+    timeout: int,
+    failed_steps: list[dict[str, str]],
+) -> list[dict[str, Any]] | None:
+    """Run a radare2 JSON list command; None (with the reason recorded) if it gave no list."""
+    try:
+        output, bytes_read = await execute_r2_command(
+            path,
+            [command],
+            analysis_level=analysis_level,
+            max_output_size=_R2_LIST_OUTPUT_LIMIT,
+            base_timeout=timeout,
+        )
+    except Exception as exc:
+        failed_steps.append(_step_error(step, type(exc).__name__, str(exc)))
+        return None
+    records = safe_parse_json_output(output)
+    if isinstance(records, list) and bytes_read <= _R2_LIST_OUTPUT_LIMIT:
+        return [record for record in records if isinstance(record, dict)]
+    failed_steps.append(
+        _step_error(step, "UNPARSED_OUTPUT", f"radare2 '{command}' returned no complete JSON list.")
+    )
+    return None
+
+
+async def _code_preview(
+    path: Path, target: str, timeout: int, failed_steps: list[dict[str, str]]
+) -> str | None:
+    """Pseudo-C of ``target``, or its disassembly when the decompiler gives nothing."""
+    errors: list[str] = []
+    try:
+        output, _ = await execute_r2_command(
+            path, ["pdgj @ " + target], analysis_level="aa", base_timeout=min(timeout, 25)
+        )
+        # Without r2ghidra, pdgj prints an installation message instead of JSON
+        decompiled = safe_parse_json_output(output)
+        code = decompiled.get("code") if isinstance(decompiled, dict) else None
+        if isinstance(code, str) and code.strip():
+            return "\n".join(code.strip().splitlines()[:35])
+    except Exception as exc:
+        errors.append(str(exc))
+    try:
+        output, _ = await execute_r2_command(
+            path, ["pdf @" + target], analysis_level="aa", base_timeout=min(timeout, 15)
+        )
+        lines = output.strip().splitlines()[:25]
+        if lines:
+            return "\n".join([f"/* Disassembly fallback for {target} */", *lines])
+    except Exception as exc:
+        errors.append(str(exc))
+    failed_steps.append(
+        _step_error(
+            "decompile",
+            "NO_OUTPUT",
+            f"Neither the decompiler nor the disassembler produced output for '{target}'. "
+            + "; ".join(errors),
+        )
+    )
+    return None
 
 
 # =============================================================================
@@ -118,21 +454,27 @@ async def analyze_binary(
 
     Returns:
         ToolResult containing unified binary report and recommended follow-up tools.
+        ``analysis_status`` is 'partial' when a step failed or was skipped (see
+        ``failed_steps`` and ``skipped_steps``); values that could not be
+        determined are null, never zero or empty. An error is returned when the
+        format is not recognized and neither strings nor named functions were found.
     """
     validated_path = validate_file_path(file_path)
     file_stat = validated_path.stat()
     file_size = file_stat.st_size
     hashes = _calculate_hashes(validated_path)
+    failed_steps: list[dict[str, str]] = []
+    skipped_steps: list[dict[str, str]] = []
 
     # 1. Run file CLI inspection
-    file_type_str = "application/octet-stream"
+    file_type_str: str | None = None
     try:
         out, _ = await execute_subprocess_async(
             ["file", str(validated_path)], timeout=min(timeout, 15)
         )
         file_type_str = out.strip()
     except Exception as exc:
-        logger.debug(f"file utility check failed: {exc}")
+        failed_steps.append(_step_error("file_type", type(exc).__name__, str(exc)))
 
     # 2. LIEF / Header metadata
     binary_info: dict[str, Any] = {
@@ -145,312 +487,231 @@ async def analyze_binary(
         "architecture": "UNKNOWN",
         "bitness": 0,
         "endianness": "UNKNOWN",
-        "entrypoint": "0x0",
+        "entrypoint": None,
     }
-    sections_summary: list[dict[str, Any]] = []
-    high_entropy_sections: list[dict[str, Any]] = []
-    mitigations: dict[str, Any] = {
-        "nx": False,
-        "pie": False,
-        "canary": False,
-        "relro": "none",
-        "aslr": False,
-        "authenticode": False,
-    }
-    imported_libraries: list[str] = []
-    imported_functions: list[str] = []
+    sections_summary: list[dict[str, Any]] | None = None
+    mitigations: dict[str, Any] = dict.fromkeys(_MITIGATION_KEYS)
+    imported_libraries: list[str] | None = None
+    imported_functions: list[str] | None = None
 
-    try:
-        import lief
-
-        parsed = lief.parse(str(validated_path))
-        if parsed is not None:
-            fmt_str = str(getattr(parsed, "format", "")).split(".")[-1].upper()
-            binary_info["format"] = fmt_str
-            binary_info["entrypoint"] = hex(getattr(parsed, "entrypoint", 0))
-
-            header = getattr(parsed, "header", None)
-            if header is not None:
-                arch_str = str(getattr(header, "architecture", "UNKNOWN")).split(".")[-1]
-                binary_info["architecture"] = arch_str
-
-            # Parse sections and entropy
-            if hasattr(parsed, "sections"):
-                for sec in parsed.sections:
-                    sec_name = getattr(sec, "name", "")
-                    sec_size = getattr(sec, "size", 0)
-                    sec_entropy = getattr(sec, "entropy", 0.0)
-                    is_exec = False
-                    if hasattr(sec, "has_characteristic"):
-                        try:
-                            char_enum = getattr(lief.PE, "SECTION_CHARACTERISTICS", None)
-                            if char_enum is not None:
-                                is_exec = bool(sec.has_characteristic(char_enum.MEM_EXECUTE))
-                        except Exception:
-                            pass
-                    elif hasattr(sec, "flags"):
-                        is_exec = bool(int(sec.flags) & 0x4)
-
-                    sec_data = {
-                        "name": sec_name,
-                        "size": sec_size,
-                        "entropy": round(float(sec_entropy), 3),
-                        "executable": is_exec,
-                    }
-                    sections_summary.append(sec_data)
-                    if sec_entropy >= 7.0:
-                        high_entropy_sections.append(sec_data)
-
-            # Security mitigations
-            if fmt_str == "ELF":
-                mitigations["nx"] = bool(getattr(parsed, "has_nx", False))
-                mitigations["pie"] = bool(getattr(parsed, "is_pie", False))
-                # RELRO & Canary detection
-                for sec in getattr(parsed, "sections", []):
-                    if getattr(sec, "name", "") == ".dynamic":
-                        mitigations["relro"] = "partial"
-                for imp in getattr(parsed, "imported_functions", []):
-                    if "__stack_chk_fail" in str(imp):
-                        mitigations["canary"] = True
-            elif fmt_str == "PE":
-                optional_hdr = getattr(parsed, "optional_header", None)
-                if optional_hdr is not None:
-                    dll_char = getattr(optional_hdr, "dll_characteristics", 0)
-                    mitigations["nx"] = bool(
-                        dll_char & 0x0100
-                    )  # IMAGE_DLLCHARACTERISTICS_NX_COMPAT
-                    mitigations["aslr"] = bool(
-                        dll_char & 0x0040
-                    )  # IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE
-                    mitigations["pie"] = mitigations["aslr"]
-                mitigations["authenticode"] = bool(getattr(parsed, "has_signatures", False))
-                for imp in getattr(parsed, "imported_functions", []):
-                    if "__security_check_cookie" in str(imp) or "__GSHandlerCheck" in str(imp):
-                        mitigations["canary"] = True
-
-            # Libraries & imports
-            if hasattr(parsed, "libraries"):
-                imported_libraries = [str(lib) for lib in parsed.libraries][:15]
-            if hasattr(parsed, "imported_functions"):
-                imported_functions = [str(fn) for fn in parsed.imported_functions][:50]
-    except Exception as exc:
-        logger.debug(f"LIEF parsing skipped or failed: {exc}")
+    parsed = _parse_headers(str(validated_path), failed_steps)
+    if parsed is not None:
+        try:
+            binary_info.update(_header_summary(parsed))
+        except Exception as exc:
+            failed_steps.append(_step_error("read_header", type(exc).__name__, str(exc)))
+        try:
+            sections_summary = _section_summaries(parsed)
+        except Exception as exc:
+            failed_steps.append(_step_error("read_sections", type(exc).__name__, str(exc)))
+        try:
+            mitigations = _detect_mitigations(str(validated_path), parsed)
+        except Exception as exc:
+            failed_steps.append(_step_error("detect_mitigations", type(exc).__name__, str(exc)))
+        try:
+            imported_libraries = _symbol_names(parsed, "libraries")
+            imported_functions = _symbol_names(parsed, "imported_functions")
+        except Exception as exc:
+            failed_steps.append(_step_error("read_imports", type(exc).__name__, str(exc)))
 
     # 3. Radare2 Fast Inspection & Strings
-    r2_functions: list[dict[str, Any]] = []
-    suspicious_strings: dict[str, list[str]] = {
-        "ips": [],
-        "urls": [],
-        "commands": [],
-        "interesting": [],
-    }
-    dangerous_found: list[dict[str, Any]] = []
-    anti_analysis_found: list[str] = []
-    decompilation_snippet: str | None = None
-
-    try:
-        # Query functions: aflj
-        funcs_out, _ = await execute_r2_command(
-            validated_path,
-            ["aflj"],
-            analysis_level="aa",
-            base_timeout=min(timeout, 30),
-        )
-        try:
-            parsed_funcs = json.loads(funcs_out.strip()) if funcs_out.strip() else []
-            if isinstance(parsed_funcs, list):
-                for fn in parsed_funcs[:25]:
-                    r2_functions.append(
-                        {
-                            "name": fn.get("name", ""),
-                            "offset": hex(fn.get("offset", 0)),
-                            "size": fn.get("size", 0),
-                            "nargs": fn.get("nargs", 0),
-                        }
-                    )
-        except Exception:
-            pass
-
-        # Query strings: izj
-        str_out, _ = await execute_r2_command(
-            validated_path,
-            ["izj"],
-            analysis_level="-n",
-            base_timeout=min(timeout, 20),
-        )
-        try:
-            parsed_strs = json.loads(str_out.strip()) if str_out.strip() else []
-            if isinstance(parsed_strs, list):
-                seen_ips: set[str] = set()
-                seen_urls: set[str] = set()
-                for item in parsed_strs:
-                    s_val = item.get("string", "")
-                    if not s_val or len(s_val) < 4:
-                        continue
-                    # Match IPs
-                    for ip in _IP_PATTERN.findall(s_val):
-                        if (
-                            ip not in seen_ips
-                            and not ip.startswith("0.")
-                            and not ip.startswith("127.")
-                        ):
-                            seen_ips.add(ip)
-                            suspicious_strings["ips"].append(ip)
-                    # Match URLs
-                    for url in _URL_PATTERN.findall(s_val):
-                        if url not in seen_urls:
-                            seen_urls.add(url)
-                            suspicious_strings["urls"].append(url)
-                    # Match commands
-                    if _CMD_PATTERN.search(s_val):
-                        suspicious_strings["commands"].append(s_val[:120])
-        except Exception:
-            pass
-
-        # Check dangerous calls in imported or r2 functions
-        all_syms = set(imported_functions + [f["name"] for f in r2_functions])
-        for call_name, meta in _DANGEROUS_CALLS.items():
-            for sym in all_syms:
-                if call_name in sym:
-                    dangerous_found.append(
-                        {
-                            "function": sym,
-                            "matched_api": call_name,
-                            "cwe": meta["cwe"],
-                            "severity": meta["severity"],
-                            "description": meta["desc"],
-                        }
-                    )
-                    break
-
-        for api in _ANTI_ANALYSIS_APIS:
-            for sym in all_syms:
-                if api in sym:
-                    anti_analysis_found.append(sym)
-                    break
-
-        # 4. Decompile entrypoint / main if requested
+    functions: list[dict[str, Any]] | None = None
+    if analysis_is_skipped(validated_path):
+        skipped_steps.append(_skipped_step("list_functions"))
         if decompile:
-            target_fn = "main"
-            fn_names = [f["name"] for f in r2_functions]
-            for candidate in ("main", "sym.main", "_main", "entry0"):
-                if candidate in fn_names:
-                    target_fn = candidate
-                    break
+            skipped_steps.append(_skipped_step("decompile"))
+    else:
+        functions = await _r2_records(
+            "list_functions", validated_path, "aflj", "aa", min(timeout, 30), failed_steps
+        )
+    # radare2's izj finds nothing in a file it loads as raw bytes; izzj scans all of it
+    strings = await _r2_records(
+        "list_strings",
+        validated_path,
+        "izj" if parsed is not None else "izzj",
+        "-n",
+        min(timeout, 20),
+        failed_steps,
+    )
 
-            decomp_out, _ = await execute_r2_command(
-                validated_path,
-                ["pdgj " + target_fn],
-                analysis_level="aa",
-                base_timeout=min(timeout, 25),
-            )
-            clean_decomp = decomp_out.strip()
-            if clean_decomp and not clean_decomp.startswith("Cannot"):
-                lines = clean_decomp.splitlines()[:35]
-                decompilation_snippet = "\n".join(lines)
-            else:
-                # Fallback to disassembly
-                disasm_out, _ = await execute_r2_command(
-                    validated_path,
-                    ["pdf @" + target_fn],
-                    analysis_level="aa",
-                    base_timeout=min(timeout, 15),
-                )
-                disasm_lines = disasm_out.strip().splitlines()[:25]
-                if disasm_lines:
-                    decompilation_snippet = (
-                        "/* Disassembly fallback for "
-                        + target_fn
-                        + " */\n"
-                        + "\n".join(disasm_lines)
-                    )
+    # For an unrecognized file, auto-named functions alone are no analysis result
+    if (
+        binary_info["format"] == "UNKNOWN"
+        and not strings
+        and all(fn.get("name", "").startswith("fcn.") for fn in functions or [])
+    ):
+        return failure(
+            "ANALYSIS_FAILED" if functions is None and strings is None else "UNSUPPORTED_FORMAT",
+            f"'{validated_path.name}' could not be analyzed: its headers were not parsed and "
+            "radare2 reported no strings and no named functions.",
+            hint="Identify the file with run_file, or look for embedded files with run_binwalk.",
+            failed_steps=failed_steps,
+        )
 
-    except Exception as exc:
-        logger.debug(f"Radare2 inspection step skipped or failed: {exc}")
+    function_names = [fn.get("name", "") for fn in functions or []]
+    target_fn = "entry0"  # radare2 always flags the entry point
+    for candidate in ("main", "sym.main", "_main"):
+        if candidate in function_names:
+            target_fn = candidate
+            break
+    sample_functions = (
+        None
+        if functions is None
+        else [
+            {
+                "name": fn.get("name", ""),
+                "offset": hex(r2_address(fn, 0) or 0),
+                "size": fn.get("size", 0),
+                "nargs": fn.get("nargs", 0),
+            }
+            for fn in functions[:15]
+        ]
+    )
 
-    # Limit lists
-    suspicious_strings["ips"] = suspicious_strings["ips"][:10]
-    suspicious_strings["urls"] = suspicious_strings["urls"][:10]
-    suspicious_strings["commands"] = suspicious_strings["commands"][:10]
+    suspicious_strings: dict[str, list[str]] | None = None
+    if strings is not None:
+        ips: dict[str, None] = {}
+        urls: dict[str, None] = {}
+        commands: list[str] = []
+        for item in strings:
+            s_val = item.get("string", "")
+            if not s_val or len(s_val) < 4:
+                continue
+            for ip in _IP_PATTERN.findall(s_val):
+                if not ip.startswith(("0.", "127.")):
+                    ips[ip] = None
+            urls.update(dict.fromkeys(_URL_PATTERN.findall(s_val)))
+            if _CMD_PATTERN.search(s_val):
+                commands.append(s_val[:120])
+        suspicious_strings = {
+            "ips": list(ips)[:10],
+            "urls": list(urls)[:10],
+            "commands": commands[:10],
+            "interesting": [],
+        }
+
+    # Check dangerous calls in all imported and all radare2 functions
+    symbols = list(dict.fromkeys([*(imported_functions or []), *function_names]))
+    sources = sum(source is not None for source in (imported_functions, functions))
+    dangerous_api_scan = ("failed", "partial", "completed")[sources]
+    matched = _match_apis(symbols, _DANGEROUS_CALLS)
+    dangerous_found: list[dict[str, Any]] = [
+        {
+            "function": matched[api],
+            "matched_api": api,
+            "cwe": meta["cwe"],
+            "severity": meta["severity"],
+            "description": meta["desc"],
+        }
+        for api, meta in _DANGEROUS_CALLS.items()
+        if api in matched
+    ]
+    anti_analysis = _match_apis(symbols, _ANTI_ANALYSIS_APIS)
+    anti_analysis_found = [anti_analysis[api] for api in sorted(anti_analysis)]
+
+    # 4. Decompile entrypoint / main if requested
+    decompilation_snippet: str | None = None
+    if decompile and not analysis_is_skipped(validated_path):
+        decompilation_snippet = await _code_preview(
+            validated_path, target_fn, timeout, failed_steps
+        )
 
     # Goal-oriented synthesis & recommendations
     goal_norm = goal.strip().lower()
     recommended_tools: list[dict[str, Any]] = []
+    high_entropy_sections = (
+        None
+        if sections_summary is None
+        else [s for s in sections_summary if (s["entropy"] or 0.0) >= 7.0]
+    )
+    # A count of zero only means something if everything was looked at
+    total_functions = None if functions is None else len(functions)
+    total_sections = None if sections_summary is None else len(sections_summary)
+    high_entropy_count = len(high_entropy_sections or []) if sections_summary else None
+    dangerous_count = (
+        len(dangerous_found) if dangerous_found or dangerous_api_scan == "completed" else None
+    )
 
+    assessment: dict[str, Any]
     if goal_norm == "malware":
-        packing_suspected = len(high_entropy_sections) > 0
         assessment = {
-            "packing_suspected": packing_suspected,
-            "high_entropy_sections_count": len(high_entropy_sections),
-            "anti_analysis_detected": len(anti_analysis_found) > 0,
+            "packing_suspected": None if high_entropy_count is None else high_entropy_count > 0,
+            "high_entropy_sections_count": high_entropy_count,
+            "anti_analysis_detected": (
+                bool(anti_analysis_found)
+                if anti_analysis_found or dangerous_api_scan == "completed"
+                else None
+            ),
             "evasion_apis": anti_analysis_found,
             "extracted_iocs": {
-                "ips": suspicious_strings["ips"],
-                "urls": suspicious_strings["urls"],
+                key: None if suspicious_strings is None else suspicious_strings[key]
+                for key in ("ips", "urls")
             },
         }
         recommended_tools = [
             {"tool": "run_yara", "arguments": {"file_path": str(validated_path)}},
             {"tool": "detect_packer", "arguments": {"file_path": str(validated_path)}},
             {"tool": "extract_iocs", "arguments": {"file_path": str(validated_path)}},
-            {
-                "tool": "call_expert_agent",
-                "arguments": {
-                    "agent_name": "malware_analyst",
-                    "task": "deep malware analysis",
-                    "file_path": str(validated_path),
-                },
-            },
+            {"tool": "run_capa", "arguments": {"file_path": str(validated_path)}},
         ]
     elif goal_norm == "vuln":
         assessment = {
-            "dangerous_functions_count": len(dangerous_found),
+            "dangerous_functions_count": dangerous_count,
             "dangerous_functions": dangerous_found,
             "mitigations": mitigations,
             "exploitability_factors": {
-                "no_nx": not mitigations["nx"],
-                "no_pie": not mitigations["pie"],
-                "no_canary": not mitigations["canary"],
+                f"no_{key}": None if mitigations[key] is None else not mitigations[key]
+                for key in ("nx", "pie", "canary")
             },
         }
         recommended_tools = [
             {"tool": "vulnerability_hunter", "arguments": {"file_path": str(validated_path)}},
             {"tool": "build_rop_chain", "arguments": {"file_path": str(validated_path)}},
             {
-                "tool": "call_expert_agent",
-                "arguments": {
-                    "agent_name": "vulnerability_hunter",
-                    "task": "audit dangerous APIs and ROP gadgets",
-                    "file_path": str(validated_path),
-                },
+                "tool": "investigate_vulnerability",
+                "arguments": {"binary_path": str(validated_path)},
             },
         ]
     else:  # general
+        detected = (
+            "an unknown number of functions"
+            if total_functions is None
+            else f"{total_functions} detected functions"
+        )
         assessment = {
-            "summary": f"{binary_info['format']} {binary_info['architecture']} binary ({binary_info['file_name']}) with {len(r2_functions)} detected functions.",
-            "total_functions": len(r2_functions),
-            "total_sections": len(sections_summary),
-            "high_entropy_sections": len(high_entropy_sections),
-            "dangerous_functions_detected": len(dangerous_found),
+            "summary": f"{binary_info['format']} {binary_info['architecture']} binary ({binary_info['file_name']}) with {detected}.",
+            "total_functions": total_functions,
+            "total_sections": total_sections,
+            "high_entropy_sections": high_entropy_count,
+            "dangerous_functions_detected": dangerous_count,
             "mitigations": mitigations,
         }
         recommended_tools = [
             {
                 "tool": "Radare2_decompile_function",
-                "arguments": {"file_path": str(validated_path), "function_name": "main"},
+                "arguments": {"file_path": str(validated_path), "address": target_fn},
             },
-            {"tool": "create_analysis_report", "arguments": {"file_path": str(validated_path)}},
-            {"tool": "search_tools", "arguments": {"query": "disasm or decompile"}},
+            {
+                "tool": "create_analysis_report",
+                "arguments": {"sample_path": str(validated_path)},
+            },
+            {"tool": "Radare2_list_functions", "arguments": {"file_path": str(validated_path)}},
         ]
 
+    analysis_status = "partial" if failed_steps or skipped_steps else "complete"
     result_data = {
         "status": "success",
+        "analysis_status": analysis_status,
+        "failed_steps": failed_steps,
+        "skipped_steps": skipped_steps,
         "file": binary_info,
-        "sections": sections_summary[:15],
+        "sections": None if sections_summary is None else sections_summary[:15],
         "high_entropy_sections": high_entropy_sections,
         "mitigations": mitigations,
-        "imported_libraries": imported_libraries,
-        "sample_functions": r2_functions[:15],
+        "undetermined_mitigations": [k for k, v in mitigations.items() if v is None],
+        "imported_libraries": None if imported_libraries is None else imported_libraries[:15],
+        "sample_functions": sample_functions,
+        "dangerous_api_scan": dangerous_api_scan,
         "dangerous_apis": dangerous_found,
         "anti_analysis_apis": anti_analysis_found,
         "suspicious_strings": suspicious_strings,
@@ -459,19 +720,82 @@ async def analyze_binary(
         "recommended_tools": recommended_tools,
     }
 
-    return success(
-        data=result_data,
-        message=(
-            f"Completed binary analysis for '{validated_path.name}'. "
-            f"Format: {binary_info['format']}/{binary_info['architecture']}, "
-            f"Sections: {len(sections_summary)}, Functions: {len(r2_functions)}."
-        ),
+    counts = (
+        f"Format: {binary_info['format']}/{binary_info['architecture']}, "
+        f"Sections: {'unknown' if total_sections is None else total_sections}, "
+        f"Functions: {'unknown' if total_functions is None else total_functions}."
     )
+    if analysis_status == "complete":
+        message = f"Completed binary analysis for '{validated_path.name}'. {counts}"
+    else:
+        not_done = ", ".join(step["step"] for step in failed_steps + skipped_steps)
+        message = (
+            f"Binary analysis of '{validated_path.name}' is incomplete. {counts} "
+            f"Not done: {not_done} (see failed_steps and skipped_steps)."
+        )
+
+    return success(data=result_data, message=message)
 
 
 # =============================================================================
 # 2. Layer 1 Meta-Tool: triage_incident
 # =============================================================================
+async def _run_triage_step(
+    step: str, call: Awaitable[ToolResult], failed_steps: list[dict[str, str]]
+) -> dict[str, Any] | None:
+    """Await a sub-tool and return its data, or record why there is none."""
+    try:
+        result = await call
+    except Exception as exc:
+        failed_steps.append({"step": step, "error_code": type(exc).__name__, "message": str(exc)})
+        return None
+    if result.status == "success" and isinstance(result.data, dict):
+        return result.data
+    failed_steps.append(
+        {
+            "step": step,
+            "error_code": getattr(result, "error_code", "INVALID_RESULT"),
+            "message": getattr(result, "message", "The step returned no structured data."),
+        }
+    )
+    return None
+
+
+def _require_rows(
+    step: str,
+    data: dict[str, Any] | None,
+    key: str,
+    failed_steps: list[dict[str, str]],
+) -> list[Any] | None:
+    """Return the parsed row list of a memory plugin, recording unparsed output."""
+    if data is None:
+        return None
+    rows = data.get(key)
+    if isinstance(rows, list):
+        return rows
+    failed_steps.append(
+        {
+            "step": step,
+            "error_code": "UNPARSED_OUTPUT",
+            "message": f"The plugin output could not be parsed: no '{key}' list.",
+        }
+    )
+    return None
+
+
+def _triage_failure(
+    name: str, artifact_type: str, failed_steps: list[dict[str, str]]
+) -> ToolResult:
+    primary = failed_steps[0]
+    return failure(
+        primary["error_code"],
+        f"Triage of '{name}' failed at {primary['step']}: {primary['message']}",
+        hint="Check the artifact and that the analysis backend is installed.",
+        artifact_type=artifact_type,
+        failed_steps=failed_steps,
+    )
+
+
 @log_execution(tool_name="triage_incident")
 @track_metrics("triage_incident")
 @handle_tool_errors
@@ -485,6 +809,7 @@ async def triage_incident(
 
     Automatically identifies artifact type, performs protocol/process/anomaly
     triage, extracts network and host IoCs, and assigns a preliminary threat score.
+    Disk images are not analyzed; the result names the tools to run.
 
     Args:
         artifact_path: Path to capture file (.pcap/.pcapng), memory dump (.dmp/.raw/.vmem),
@@ -495,6 +820,9 @@ async def triage_incident(
 
     Returns:
         ToolResult with incident triage findings, severity rating, and recommended next tools.
+        ``overall_severity`` is 'UNKNOWN' when nothing was found but part of the
+        analysis did not run (see ``triage_status`` and ``failed_steps``). An
+        error is returned when the primary analysis fails.
     """
     validated_path = validate_file_path(artifact_path)
     stat = validated_path.stat()
@@ -517,136 +845,149 @@ async def triage_incident(
     anomalies: list[str] = []
     extracted_iocs: dict[str, list[str]] = {"ips": [], "domains": [], "hashes": []}
     triage_details: dict[str, Any] = {}
+    failed_steps: list[dict[str, str]] = []
     severity = "INFORMATIONAL"
+    triage_status = "complete"
     recommended_tools: list[dict[str, Any]] = []
 
     # 1. PCAP Triage Workflow
     if inferred_type == "pcap":
-        try:
-            from reversecore_mcp.tools.forensics.network import (
-                pcap_analyze,
-                pcap_extract_c2,
-                pcap_extract_dns,
+        from reversecore_mcp.tools.forensics.network import (
+            pcap_analyze,
+            pcap_extract_c2,
+            pcap_extract_dns,
+        )
+
+        pcap_data = await _run_triage_step(
+            "pcap_analyze", pcap_analyze(pcap_path=path_str), failed_steps
+        )
+        if pcap_data is None:
+            return _triage_failure(validated_path.name, inferred_type, failed_steps)
+        c2_data = await _run_triage_step(
+            "pcap_extract_c2", pcap_extract_c2(pcap_path=path_str), failed_steps
+        )
+        dns_data = await _run_triage_step(
+            "pcap_extract_dns", pcap_extract_dns(pcap_path=path_str), failed_steps
+        )
+
+        # One entry per destination endpoint, whichever heuristic flagged it
+        c2_candidates: dict[tuple[Any, Any], str] = {}
+        for host in (c2_data or {}).get("suspected_c2_hosts", []):
+            endpoint = (host.get("dst_ip"), host.get("dst_port"))
+            c2_candidates.setdefault(
+                endpoint, f"Periodic beaconing towards {endpoint[0]}:{endpoint[1]}"
             )
+        for hit in (c2_data or {}).get("suspicious_port_hits", []):
+            endpoint = (hit.get("dst_ip"), hit.get("dport"))
+            c2_candidates.setdefault(
+                endpoint, f"Traffic to a suspicious port: {endpoint[0]}:{endpoint[1]}"
+            )
+        dns_queries = (dns_data or {}).get("queries", [])
 
-            pcap_res = await pcap_analyze(pcap_path=path_str)
-            pcap_data = pcap_res.data if hasattr(pcap_res, "data") else {}
+        triage_details = {
+            "artifact_type": "network_pcap",
+            "total_packets": pcap_data.get("total_packets", 0),
+            "protocols": pcap_data.get("protocol_distribution", {}),
+            "top_sources": pcap_data.get("top_sources", [])[:5],
+            "top_destinations": pcap_data.get("top_destinations", [])[:5],
+            "c2_candidates_count": None if c2_data is None else len(c2_candidates),
+            "dns_queries_count": (
+                None if dns_data is None else dns_data.get("total_queries", len(dns_queries))
+            ),
+        }
 
-            c2_res = await pcap_extract_c2(pcap_path=path_str)
-            c2_data = c2_res.data if hasattr(c2_res, "data") else {}
+        if c2_candidates:
+            severity = "HIGH"
+            for (dst, _port), description in list(c2_candidates.items())[:5]:
+                if dst:
+                    extracted_iocs["ips"].append(str(dst))
+                anomalies.append(description)
 
-            dns_res = await pcap_extract_dns(pcap_path=path_str)
-            dns_data = dns_res.data if hasattr(dns_res, "data") else {}
+        for q in dns_queries[:10]:
+            domain = q.get("domain") or q.get("query") or str(q)
+            if len(domain) > 30 or any(tld in domain for tld in (".xyz", ".top", ".cc", ".onion")):
+                extracted_iocs["domains"].append(domain)
+                anomalies.append(f"High-risk or long DNS query: {domain}")
 
-            total_packets = pcap_data.get("total_packets", 0)
-            c2_candidates = c2_data.get("c2_candidates", []) or c2_data.get("candidates", [])
-            dns_queries = dns_data.get("queries", []) or dns_data.get("dns_queries", [])
-
-            triage_details = {
-                "artifact_type": "network_pcap",
-                "total_packets": total_packets,
-                "protocols": pcap_data.get("protocols", {}),
-                "top_conversations": pcap_data.get("top_conversations", [])[:5],
-                "c2_candidates_count": len(c2_candidates),
-                "dns_queries_count": len(dns_queries),
-            }
-
-            if c2_candidates:
-                severity = "HIGH"
-                for cand in c2_candidates[:5]:
-                    dst = cand.get("dst_ip") or cand.get("ip") or cand.get("destination")
-                    if dst:
-                        extracted_iocs["ips"].append(str(dst))
-                    anomalies.append(
-                        f"Suspicious C2 beacon or non-standard port activity towards {dst}"
-                    )
-
-            for q in dns_queries[:10]:
-                domain = q.get("query") or q.get("domain") or str(q)
-                if len(domain) > 30 or any(
-                    tld in domain for tld in (".xyz", ".top", ".cc", ".onion")
-                ):
-                    extracted_iocs["domains"].append(domain)
-                    anomalies.append(f"High-risk or long DNS query: {domain}")
-
-            recommended_tools = [
-                {"tool": "pcap_export_payloads", "arguments": {"pcap_path": path_str}},
-                {
-                    "tool": "call_expert_agent",
-                    "arguments": {
-                        "agent_name": "forensics",
-                        "task": "deep network C2 extraction",
-                        "file_path": path_str,
-                    },
-                },
-            ]
-        except Exception as exc:
-            logger.warning(f"PCAP triage partial failure: {exc}")
-            triage_details["error"] = str(exc)
+        recommended_tools = [
+            {"tool": "pcap_list_connections", "arguments": {"pcap_path": path_str}},
+            {"tool": "pcap_extract_c2", "arguments": {"pcap_path": path_str}},
+        ]
 
     # 2. Memory Dump Triage Workflow
     elif inferred_type == "memory":
-        try:
-            from reversecore_mcp.tools.forensics.memory import (
-                memory_analyze,
-                memory_detect_injections,
+        from reversecore_mcp.tools.forensics.memory import (
+            memory_analyze,
+            memory_detect_injections,
+        )
+
+        ps_data = await _run_triage_step(
+            "memory_analyze",
+            memory_analyze(dump_path=path_str, plugin="windows.pslist"),
+            failed_steps,
+        )
+        processes = _require_rows("memory_analyze", ps_data, "rows", failed_steps)
+        inj_data = await _run_triage_step(
+            "memory_detect_injections",
+            memory_detect_injections(dump_path=path_str),
+            failed_steps,
+        )
+        injections = _require_rows("memory_detect_injections", inj_data, "injections", failed_steps)
+        if processes is None and injections is None:
+            return _triage_failure(validated_path.name, inferred_type, failed_steps)
+
+        triage_details = {
+            "artifact_type": "memory_dump",
+            "processes_count": None if processes is None else len(processes),
+            "injected_regions_count": None if injections is None else len(injections),
+            "sample_processes": [
+                p.get("ImageFileName") or p.get("name") for p in (processes or [])[:10]
+            ],
+        }
+
+        injected_names: list[str] = []
+        if injections:
+            severity = "CRITICAL"
+            anomalies.append(
+                f"Detected {len(injections)} injected or RWX unbacked code memory region(s)"
             )
+            for inj in injections[:5]:
+                pid = inj.get("PID", inj.get("pid"))
+                proc = inj.get("Process") or inj.get("process") or inj.get("ImageFileName")
+                anomalies.append(f"Injected process candidate: {proc} (PID {pid})")
+                if proc:
+                    injected_names.append(str(proc))
 
-            # pslist
-            ps_res = await memory_analyze(dump_path=path_str, plugin="windows.pslist")
-            ps_data = ps_res.data if hasattr(ps_res, "data") else {}
-
-            # malfind / injections
-            inj_res = await memory_detect_injections(dump_path=path_str)
-            inj_data = inj_res.data if hasattr(inj_res, "data") else {}
-
-            injections = inj_data.get("injections", []) or inj_data.get("results", [])
-            processes = ps_data.get("processes", []) or ps_data.get("results", [])
-
-            triage_details = {
-                "artifact_type": "memory_dump",
-                "processes_count": len(processes),
-                "injected_regions_count": len(injections),
-                "sample_processes": [
-                    p.get("ImageFileName") or p.get("name") for p in processes[:10]
-                ],
+        if injected_names:
+            next_step = {
+                "tool": "memory_dump_module",
+                "arguments": {"dump_path": path_str, "process_name": injected_names[0]},
             }
-
-            if injections:
-                severity = "CRITICAL"
-                anomalies.append(
-                    f"Detected {len(injections)} injected or RWX unbacked code memory region(s)"
-                )
-                for inj in injections[:5]:
-                    pid = inj.get("pid") or inj.get("PID")
-                    proc = inj.get("process") or inj.get("ImageFileName")
-                    anomalies.append(f"Injected process candidate: {proc} (PID {pid})")
-
-            recommended_tools = [
-                {"tool": "memory_dump_process", "arguments": {"dump_path": path_str, "pid": 0}},
-                {
-                    "tool": "call_expert_agent",
-                    "arguments": {
-                        "agent_name": "forensics",
-                        "task": "memory code injection review",
-                        "file_path": path_str,
-                    },
-                },
-            ]
-        except Exception as exc:
-            logger.warning(f"Memory triage partial failure: {exc}")
-            triage_details["error"] = str(exc)
+        else:
+            next_step = {"tool": "memory_list_processes", "arguments": {"dump_path": path_str}}
+        recommended_tools = [
+            next_step,
+            {"tool": "memory_extract_strings", "arguments": {"dump_path": path_str}},
+        ]
 
     # 3. Disk Image Triage Workflow
     else:
+        severity = "UNKNOWN"
+        triage_status = "not_analyzed"
         triage_details = {
             "artifact_type": "disk_image",
             "file_size": file_size,
+            "note": "The image content was not analyzed. Run the recommended tools.",
         }
         recommended_tools = [
             {"tool": "disk_list_files", "arguments": {"image_path": path_str}},
             {"tool": "disk_analyze_mft", "arguments": {"image_path": path_str}},
         ]
+
+    if failed_steps:
+        triage_status = "partial"
+        if severity == "INFORMATIONAL":  # nothing found, but not everything was looked at
+            severity = "UNKNOWN"
 
     # Deduplicate IoCs
     extracted_iocs["ips"] = list(dict.fromkeys(extracted_iocs["ips"]))
@@ -659,6 +1000,8 @@ async def triage_incident(
         "artifact_type": inferred_type,
         "file_size_bytes": file_size,
         "overall_severity": severity,
+        "triage_status": triage_status,
+        "failed_steps": failed_steps,
         "anomalies": anomalies,
         "extracted_iocs": extracted_iocs,
         "details": triage_details,
@@ -667,13 +1010,135 @@ async def triage_incident(
 
     return success(
         data=report,
-        message=f"Completed incident triage for '{validated_path.name}' ({inferred_type}). Severity: {severity}.",
+        message=(
+            f"Incident triage for '{validated_path.name}' ({inferred_type}): {triage_status}. "
+            f"Severity: {severity}."
+        ),
     )
 
 
 # =============================================================================
 # 3. Layer 1 Meta-Tool: investigate_vulnerability
 # =============================================================================
+_CRASH_SIGNATURES = (
+    ("heap-use-after-free", "Heap Use-After-Free", "CWE-416"),
+    ("heap-buffer-overflow", "Heap Buffer Overflow", "CWE-122"),
+    ("stack-buffer-overflow", "Stack Buffer Overflow", "CWE-121"),
+    ("null-dereference", "NULL Pointer Dereference", "CWE-476"),
+)
+# Evidence that a text is a crash report at all: signals, sanitizer and libc
+# messages, Windows exceptions and backtrace frames
+_CRASH_MARKER_PATTERN = re.compile(
+    r"sig(?:segv|abrt|bus|ill|fpe|trap)|\bsegv\b|segmentation fault|sanitizer|runtime error:"
+    r"|\bk[am]san\b|exc_bad_access|exc_crash|bus error|illegal instruction"
+    r"|floating point exception|^aborted(?:\s*\(|\s*$)|panicked at"
+    r"|stack smashing|stack overflow|double free|free\(\): |malloc\(\): |core dumped"
+    r"|invalid pointer|invalid size|corrupted (?:size|double-linked|top size)"
+    r"|access violation|(?:0x|\b)c0000(?:005|374|409|0fd)\b"
+    r"|exception_(?:stack_overflow|access_violation|illegal_instruction)"
+    r"|^\s*#\d+\s+(?:0x[0-9a-f]+|\S+ \()",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _parse_crash_trace(text: str) -> dict[str, Any] | None:
+    """Classify a crash trace; None if the text does not look like one."""
+    lowered = text.lower()
+    match = next(((bug, cwe) for marker, bug, cwe in _CRASH_SIGNATURES if marker in lowered), None)
+    if match is None:
+        if not _CRASH_MARKER_PATTERN.search(text):
+            return None
+        match = ("SEGV / Memory Corruption", "CWE-119")
+    return {"parsed_crash_type": match[0], "cwe": match[1], "raw_snippet": text[:300]}
+
+
+def _existing_file(value: str) -> Path | None:
+    """``value`` as a readable workspace file, or None if it is not the path of one."""
+    if "\n" in value:
+        return None
+    try:
+        return validate_file_path(value)
+    except Exception:
+        return None
+
+
+async def _assess_crash(
+    binary_path: str, crash_log: str, failed_steps: list[dict[str, str]]
+) -> dict[str, Any] | None:
+    """Assess an inline crash trace, a saved trace file or a crash input file.
+
+    A path is never classified as if it were the trace itself.
+    """
+    crash_file = _existing_file(crash_log)
+    if crash_file is None:
+        assessment = _parse_crash_trace(crash_log)
+        if assessment is None:
+            failed_steps.append(
+                _step_error(
+                    "crash_triage",
+                    "UNRECOGNIZED_CRASH_LOG",
+                    "crash_log is neither a readable file in the workspace nor a "
+                    "recognizable crash trace.",
+                )
+            )
+        return assessment
+
+    triaged: dict[str, Any] | None = None
+    error_code, reason = "INVALID_RESULT", "triage_crash returned no structured data."
+    try:
+        from reversecore_mcp.tools.analysis.crash_triage import triage_crash
+
+        result = await triage_crash(binary_path=binary_path, crash_file=str(crash_file))
+        if result.status == "success" and isinstance(result.data, dict):
+            triaged = result.data
+        elif result.status == "error":
+            error_code, reason = result.error_code, result.message
+    except Exception as exc:
+        error_code, reason = type(exc).__name__, str(exc)
+    if triaged and triaged.get("crashed"):
+        return triaged
+
+    # The file may be a saved trace rather than an input that reproduces a crash
+    with open(crash_file, "rb") as f:
+        saved_trace = _parse_crash_trace(f.read(65536).decode("utf-8", errors="replace"))
+    if saved_trace is None and triaged is None:
+        failed_steps.append(_step_error("crash_triage", error_code, reason))
+    return saved_trace or triaged
+
+
+async def _target_disassembly(
+    path: Path,
+    target: str,
+    timeout: int,
+    failed_steps: list[dict[str, str]],
+    skipped_steps: list[dict[str, str]],
+) -> str | None:
+    """Disassembly of the requested function; None (with the reason recorded) otherwise."""
+    if analysis_is_skipped(path):
+        skipped_steps.append(_skipped_step("target_analysis"))
+        return None
+    try:
+        output, _ = await execute_r2_command(
+            path,
+            [*seek_commands(target), "pdf"],
+            analysis_level="aa",
+            base_timeout=min(timeout, 15),
+        )
+        resolved, output = split_seek_output(output, target)
+    except Exception as exc:
+        failed_steps.append(_step_error("target_analysis", type(exc).__name__, str(exc)))
+        return None
+    snippet = "\n".join(output.strip().splitlines()[:25])
+    if resolved is None:
+        error = ("SYMBOL_NOT_FOUND", f"'{target}' does not resolve to an address in this binary.")
+    elif not snippet:
+        error = ("NO_FUNCTION", f"radare2 found no function at '{target}'.")
+    else:
+        return snippet
+    failed_steps.append(_step_error("target_analysis", *error))
+    return None
+
+
 @log_execution(tool_name="investigate_vulnerability")
 @track_metrics("investigate_vulnerability")
 @handle_tool_errors
@@ -696,174 +1161,125 @@ async def investigate_vulnerability(
 
     Returns:
         ToolResult with exploitability scoring, CWE mapping, and remediation advice.
+        A mitigation that could not be determined is null and adds no score.
+        ``assessment_complete`` is False then, and whenever a step failed or was
+        skipped (see ``failed_steps`` and ``skipped_steps``). With nothing to
+        assess, the rating is 'UNKNOWN' and the score is null; if the analysis
+        engine failed as well, an error is returned.
     """
     validated_path = validate_file_path(binary_path)
     path_str = str(validated_path)
 
-    # 1. Binary Security Posture & Mitigations
-    mitigations = {"nx": False, "pie": False, "canary": False, "relro": "none"}
-    try:
-        import lief
+    failed_steps: list[dict[str, str]] = []
+    skipped_steps: list[dict[str, str]] = []
+    if target and target.strip():
+        validate_address_format(target.strip(), "target")
 
-        parsed = lief.parse(path_str)
-        if parsed is not None:
-            fmt = str(getattr(parsed, "format", "")).split(".")[-1].upper()
-            if fmt == "ELF":
-                mitigations["nx"] = bool(getattr(parsed, "has_nx", False))
-                mitigations["pie"] = bool(getattr(parsed, "is_pie", False))
-                for imp in getattr(parsed, "imported_functions", []):
-                    if "__stack_chk_fail" in str(imp):
-                        mitigations["canary"] = True
-            elif fmt == "PE":
-                opt = getattr(parsed, "optional_header", None)
-                if opt is not None:
-                    dll_char = getattr(opt, "dll_characteristics", 0)
-                    mitigations["nx"] = bool(dll_char & 0x0100)
-                    mitigations["pie"] = bool(dll_char & 0x0040)
-                for imp in getattr(parsed, "imported_functions", []):
-                    if "__security_check_cookie" in str(imp):
-                        mitigations["canary"] = True
-    except Exception as exc:
-        logger.debug(f"Mitigation extraction skipped: {exc}")
+    # 1. Binary Security Posture & Mitigations
+    mitigations: dict[str, Any] = dict.fromkeys(("nx", "pie", "canary", "relro"))
+    parsed = _parse_headers(path_str, failed_steps)
+    if parsed is not None:
+        try:
+            detected = _detect_mitigations(path_str, parsed)
+            mitigations = {key: detected[key] for key in mitigations}
+        except Exception as exc:
+            failed_steps.append(_step_error("detect_mitigations", type(exc).__name__, str(exc)))
 
     # 2. Crash Triage Integration (if crash_log provided)
     crash_assessment: dict[str, Any] | None = None
     if crash_log and crash_log.strip():
-        # First attempt file-based crash triage if it's an existing file
-        log_str = crash_log.strip()
-        try:
-            from reversecore_mcp.tools.analysis.crash_triage import triage_crash
+        crash_assessment = await _assess_crash(path_str, crash_log.strip(), failed_steps)
 
-            crash_res = await triage_crash(binary_path=path_str, crash_file=log_str)
-            if (
-                hasattr(crash_res, "data")
-                and isinstance(crash_res.data, dict)
-                and getattr(crash_res, "status", "") == "success"
-            ):
-                crash_assessment = crash_res.data
-        except Exception as exc:
-            logger.debug(f"triage_crash attempt fallback: {exc}")
+    # 3. Dangerous API Detection via radare2 symbols (isj)
+    symbols = await _r2_records(
+        "dangerous_api_scan", validated_path, "isj", "-n", min(timeout, 20), failed_steps
+    )
+    dangerous_api_scan = "failed" if symbols is None else "completed"
+    matched = _match_apis((s.get("name", "") for s in symbols or []), _DANGEROUS_CALLS)
+    dangerous_calls_found: list[dict[str, Any]] = [
+        {
+            "api": api,
+            "symbol": matched[api],
+            "cwe": meta["cwe"],
+            "severity": meta["severity"],
+            "description": meta["desc"],
+        }
+        for api, meta in _DANGEROUS_CALLS.items()
+        if api in matched
+    ]
 
-        # If not file-based or triage_crash did not return success, parse trace text directly
-        if crash_assessment is None:
-            trace_lower = log_str.lower()
-            inferred_bug = "SEGV / Memory Corruption"
-            cwe = "CWE-119"
-            if "heap-use-after-free" in trace_lower:
-                inferred_bug = "Heap Use-After-Free"
-                cwe = "CWE-416"
-            elif "heap-buffer-overflow" in trace_lower:
-                inferred_bug = "Heap Buffer Overflow"
-                cwe = "CWE-122"
-            elif "stack-buffer-overflow" in trace_lower:
-                inferred_bug = "Stack Buffer Overflow"
-                cwe = "CWE-121"
-            elif "null-dereference" in trace_lower:
-                inferred_bug = "NULL Pointer Dereference"
-                cwe = "CWE-476"
-
-            crash_assessment = {
-                "parsed_crash_type": inferred_bug,
-                "cwe": cwe,
-                "raw_snippet": log_str[:300],
-            }
-
-    if target and target.strip():
-        validate_address_format(target.strip(), "target")
-
-    # 3. Dangerous API Detection via radare2
-    dangerous_calls_found: list[dict[str, Any]] = []
+    # If a target function is requested, examine it
     target_function_details: dict[str, Any] | None = None
-
-    try:
-        # Search symbols: isj
-        syms_out, _ = await execute_r2_command(
-            validated_path,
-            ["isj"],
-            analysis_level="-n",
-            base_timeout=min(timeout, 20),
-        )
-        try:
-            parsed_syms = json.loads(syms_out.strip()) if syms_out.strip() else []
-            if isinstance(parsed_syms, list):
-                seen_apis: set[str] = set()
-                for s in parsed_syms:
-                    s_name = s.get("name", "")
-                    for d_api, meta in _DANGEROUS_CALLS.items():
-                        if d_api in s_name and d_api not in seen_apis:
-                            seen_apis.add(d_api)
-                            dangerous_calls_found.append(
-                                {
-                                    "api": d_api,
-                                    "symbol": s_name,
-                                    "cwe": meta["cwe"],
-                                    "severity": meta["severity"],
-                                    "description": meta["desc"],
-                                }
-                            )
-        except Exception:
-            pass
-
-        # If a target function is requested, examine it with pdf / pdgj
-        if target:
-            target_clean = target.strip()
-            pdf_out, _ = await execute_r2_command(
-                validated_path,
-                [f"pdf @ {target_clean}"],
-                analysis_level="aa",
-                base_timeout=min(timeout, 15),
-            )
-            target_function_details = {
-                "target": target_clean,
-                "disassembly_snippet": "\n".join(pdf_out.strip().splitlines()[:25]),
-            }
-    except Exception as exc:
-        logger.debug(f"Vulnerability search via r2 failed: {exc}")
+    if target and target.strip():
+        target_clean = target.strip()
+        target_function_details = {
+            "target": target_clean,
+            "disassembly_snippet": await _target_disassembly(
+                validated_path, target_clean, timeout, failed_steps, skipped_steps
+            ),
+        }
 
     # 4. Exploitability Scoring (0.0 to 10.0 scale)
-    score = 2.0  # Base line
-    cwe_list: list[str] = []
+    cwe_list: list[str] = [d["cwe"] for d in dangerous_calls_found]
+    if crash_assessment and "cwe" in crash_assessment:
+        cwe_list.append(crash_assessment["cwe"])
 
-    # Protections reduction / penalty
-    if not mitigations["nx"]:
-        score += 3.0  # Shellcode on stack/heap possible
-    if not mitigations["pie"]:
-        score += 2.0  # Fixed ROP addresses
-    if not mitigations["canary"]:
-        score += 1.5  # Direct return address overwrite
+    undetermined = [key for key, value in mitigations.items() if value is None]
+    assessment_complete = not (undetermined or failed_steps or skipped_steps)
+    nothing_to_assess = (
+        all(mitigations[key] is None for key in ("nx", "pie", "canary"))
+        and not dangerous_calls_found
+        and not crash_assessment
+    )
+    if nothing_to_assess and dangerous_api_scan == "failed":
+        return failure(
+            "ANALYSIS_FAILED",
+            f"Nothing about '{validated_path.name}' could be assessed: "
+            + "; ".join(f"{step['step']}: {step['message']}" for step in failed_steps),
+            hint="Check the binary and that radare2 is installed.",
+            failed_steps=failed_steps,
+        )
+    # An input that was run and did not crash is no evidence of a vulnerability
+    crashed = bool(crash_assessment and crash_assessment.get("crashed", True))
 
-    if dangerous_calls_found:
-        score += min(len(dangerous_calls_found) * 0.5, 2.0)
-        cwe_list.extend([d["cwe"] for d in dangerous_calls_found])
+    score: float | None = None
+    rating = "UNKNOWN"
+    if not nothing_to_assess:
+        score = 2.0  # Base line
+        # Protections reduction / penalty
+        if mitigations["nx"] is False:
+            score += 3.0  # Shellcode on stack/heap possible
+        if mitigations["pie"] is False:
+            score += 2.0  # Fixed ROP addresses
+        if mitigations["canary"] is False:
+            score += 1.5  # Direct return address overwrite
+        if dangerous_calls_found:
+            score += min(len(dangerous_calls_found) * 0.5, 2.0)
+        if crashed:
+            score += 2.0
+        score = min(max(round(score, 1), 0.0), 10.0)
 
-    if crash_assessment:
-        score += 2.0
-        if "cwe" in crash_assessment:
-            cwe_list.append(crash_assessment["cwe"])
-
-    score = min(max(round(score, 1), 0.0), 10.0)
-
-    # Rating category
-    if score >= 8.5:
-        rating = "CRITICAL"
-    elif score >= 6.5:
-        rating = "HIGH"
-    elif score >= 4.0:
-        rating = "MEDIUM"
-    else:
-        rating = "LOW"
+        # Rating category
+        if score >= 8.5:
+            rating = "CRITICAL"
+        elif score >= 6.5:
+            rating = "HIGH"
+        elif score >= 4.0:
+            rating = "MEDIUM"
+        else:
+            rating = "LOW"
 
     # Remediation recommendations
     remediation: list[str] = []
-    if not mitigations["nx"]:
+    if mitigations["nx"] is False:
         remediation.append(
             "Compile with NX/DEP enabled (-z noexecstack on GCC/Clang, /NXCOMPAT on MSVC)."
         )
-    if not mitigations["pie"]:
+    if mitigations["pie"] is False:
         remediation.append(
             "Enable Position Independent Executable (-fPIE -pie on GCC/Clang, /DYNAMICBASE on MSVC)."
         )
-    if not mitigations["canary"]:
+    if mitigations["canary"] is False:
         remediation.append(
             "Enable Stack Canaries (-fstack-protector-strong on GCC/Clang, /GS on MSVC)."
         )
@@ -876,14 +1292,6 @@ async def investigate_vulnerability(
         {"tool": "build_rop_chain", "arguments": {"file_path": path_str}},
         {"tool": "vulnerability_hunter", "arguments": {"file_path": path_str}},
         {"tool": "generate_poc_exploit", "arguments": {"file_path": path_str}},
-        {
-            "tool": "call_expert_agent",
-            "arguments": {
-                "agent_name": "vulnerability_hunter",
-                "task": "investigate ROP and heap exploit paths",
-                "file_path": path_str,
-            },
-        },
     ]
 
     report = {
@@ -892,7 +1300,12 @@ async def investigate_vulnerability(
         "binary_name": validated_path.name,
         "exploitability_score": score,
         "exploitability_rating": rating,
+        "assessment_complete": assessment_complete,
+        "failed_steps": failed_steps,
+        "skipped_steps": skipped_steps,
         "mitigations": mitigations,
+        "undetermined_mitigations": undetermined,
+        "dangerous_api_scan": dangerous_api_scan,
         "identified_cwes": list(dict.fromkeys(cwe_list)),
         "dangerous_apis_found": dangerous_calls_found,
         "crash_triage": crash_assessment,
@@ -901,7 +1314,19 @@ async def investigate_vulnerability(
         "recommended_tools": recommended_tools,
     }
 
-    return success(
-        data=report,
-        message=f"Vulnerability assessment for '{validated_path.name}': Score {score}/10.0 ({rating}).",
-    )
+    if score is None:
+        message = (
+            f"Vulnerability assessment for '{validated_path.name}': UNKNOWN. Neither mitigations "
+            "nor dangerous APIs could be determined."
+        )
+    else:
+        message = (
+            f"Vulnerability assessment for '{validated_path.name}': Score {score}/10.0 ({rating})."
+        )
+        if not assessment_complete:
+            message += " Incomplete: parts of the binary could not be assessed."
+    if failed_steps or skipped_steps:
+        not_done = ", ".join(step["step"] for step in failed_steps + skipped_steps)
+        message += f" Not done: {not_done} (see failed_steps and skipped_steps)."
+
+    return success(data=report, message=message)

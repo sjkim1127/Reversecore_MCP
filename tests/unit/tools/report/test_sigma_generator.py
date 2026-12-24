@@ -57,25 +57,31 @@ async def test_generate_sigma_rule_iocs_only():
     assert content["rule_title"] == "IOC Rule"
     assert "format" in content
 
-    parsed = yaml.safe_load(content["sigma_yaml"])
-    selection = parsed["detection"]["selection_iocs"]
-    assert selection["DestinationIp"] == ["192.168.1.1", "2001:db8::1"]
-    assert selection["Hashes"] == [
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    ]
-    assert selection["CommandLine|contains"] == ["bad.com", "namespace::symbol", "g" * 64]
+    process, network = yaml.safe_load_all(content["sigma_yaml"])
+    assert process["detection"] == {
+        "selection_hashes": {
+            "Hashes|contains": ["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]
+        },
+        "selection_strings": {"CommandLine|contains": ["bad.com", "namespace::symbol", "g" * 64]},
+        "condition": "selection_hashes or selection_strings",
+    }
+    assert network["logsource"]["category"] == "network_connection"
+    assert network["detection"] == {
+        "selection_ips": {"DestinationIp": ["192.168.1.1", "2001:db8::1"]},
+        "condition": "selection_ips",
+    }
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_generate_sigma_rule_apis_only():
     apis = ["VirtualAllocEx", "CreateRemoteThread"]
-    result = await generate_sigma_rule(title="API Rule", api_calls=apis)
+    result = await generate_sigma_rule(title="API Rule", api_calls=apis, category="ps_script")
 
     assert result.status == "success"
     content = result.data
     parsed = yaml.safe_load(content["sigma_yaml"])
-    assert parsed["detection"]["selection_apis"]["CallTrace|contains"] == [
+    assert parsed["detection"]["selection_apis"]["ScriptBlockText|contains"] == [
         "VirtualAllocEx",
         "CreateRemoteThread",
     ]
@@ -120,12 +126,22 @@ async def test_user_values_round_trip_as_yaml_scalars_without_structure_injectio
     assert parsed["title"] == title
     assert parsed["description"] == description
     assert parsed["logsource"] == {"category": category, "product": product}
+    # An unknown log source has no field mapping, so the values become keywords.
     assert parsed["detection"] == {
-        "selection_iocs": {"CommandLine|contains": [ioc]},
-        "selection_apis": {"CallTrace|contains": [api_call]},
-        "condition": "selection_iocs or selection_apis",
+        "selection_strings": [ioc],
+        "selection_apis": [api_call],
+        "condition": "selection_strings or selection_apis",
     }
     assert parsed["level"] == "medium"
+
+    mapped = await generate_sigma_rule(
+        title=title, iocs=[ioc], api_calls=[api_call], category="ps_script", product=product
+    )
+    assert yaml.safe_load(mapped.data["sigma_yaml"])["detection"] == {
+        "selection_strings": {"ScriptBlockText|contains": [ioc]},
+        "selection_apis": {"ScriptBlockText|contains": [api_call]},
+        "condition": "selection_strings or selection_apis",
+    }
 
 
 @pytest.mark.unit

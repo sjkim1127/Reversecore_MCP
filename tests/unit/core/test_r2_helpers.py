@@ -90,11 +90,11 @@ class TestGetAdaptiveAnalysisLevel:
 
     def test_large_file_level(self, tmp_path: Path):
         test_file = tmp_path / "large.bin"
-        # 60 MB -> Large file (50MB - 100MB) -> "aab"
+        # 60 MB -> Large file -> "aa" (radare2 6 has no "aab" command)
         with patch("os.stat") as mock_stat:
             mock_stat.return_value = MagicMock(st_size=60 * 1024 * 1024, st_mtime_ns=12345)
             level = get_adaptive_analysis_level(str(test_file))
-            assert level == "aab"
+            assert level == "aa"
 
     def test_very_large_file_level(self, tmp_path: Path):
         test_file = tmp_path / "huge.bin"

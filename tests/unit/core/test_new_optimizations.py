@@ -4,14 +4,11 @@ Tests for new performance optimizations added to improve code efficiency.
 These tests verify:
 1. Binary cache TTL boundary conditions
 2. R2 pool analyzed file checking
-3. Resource manager cleanup efficiency
-4. JSON utilities exception handling
+3. JSON utilities exception handling
 """
 
-import inspect
 import time
 from itertools import chain
-from pathlib import Path
 
 import pytest
 
@@ -71,39 +68,6 @@ def test_r2_pool_is_analyzed_optimization():
     # Verify the optimization: _analyzed_files should be the only check needed
     # The old code also checked if file_path was in self._pool, which was redundant
     # This test verifies the simplified logic works correctly
-
-
-def test_resource_manager_cleanup_uses_chain():
-    """Test that resource manager uses itertools.chain for efficient cleanup."""
-    import tempfile
-
-    from reversecore_mcp.core.resource_manager import ResourceManager
-
-    # Create a temporary workspace with test files
-    with tempfile.TemporaryDirectory() as tmpdir:
-        workspace = Path(tmpdir)
-
-        # Create test files matching cleanup patterns
-        (workspace / "test1.tmp").write_text("tmp1")
-        (workspace / "test2.tmp").write_text("tmp2")
-        (workspace / ".r2_cache1").write_text("r2_1")
-        (workspace / "test.r2").write_text("r2_2")
-        (workspace / "keep.txt").write_text("keep")
-
-        # Make files old enough to be cleaned (> 24 hours)
-        old_time = time.time() - (25 * 3600)
-        for f in workspace.glob("*.tmp"):
-            f.touch()
-            # Set old mtime - use os.utime since Path.touch doesn't support times
-            import os
-
-            os.utime(f, (old_time, old_time))
-
-        # Verify chain is used in the code by checking the cleanup logic
-        # The optimization uses itertools.chain to combine multiple glob patterns
-        # This test verifies the pattern exists in the code
-        source = inspect.getsource(ResourceManager.cleanup)
-        assert "chain" in source, "Resource manager should use itertools.chain for optimization"
 
 
 def test_json_utils_exposes_jsondecodeerror():

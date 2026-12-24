@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from reversecore_mcp.core.r2_helpers import r2_address
+
 # ---------------------------------------------------------------------------
 # Type alias
 # ---------------------------------------------------------------------------
@@ -351,7 +353,11 @@ def build_dormant_hints(
     # Suggest decompiling top-priority orphan functions (max 5)
     top_orphans = orphan_functions[:5]
     for func in top_orphans:
-        addr = func.get("address") or func.get("offset") or func.get("fcn_addr", "")
+        addr = func.get("address")
+        if addr is None:
+            addr = r2_address(func, func.get("fcn_addr"))
+        if isinstance(addr, int):
+            addr = hex(addr)
         name = func.get("name") or func.get("function_name") or str(addr)
 
         if addr:
@@ -466,25 +472,29 @@ def build_ioc_hints(
     """Generate hints based on extract_iocs output.
 
     Triggers:
-    - IPs / URLs / hashes found → vt_lookup
-    - Domain/URL found → extract_strings (deeper search)
+    - IPs / URLs / domains / hashes found → vt_lookup
+    - Domain/URL found in a file → run_strings (deeper search)
+
+    Args:
+        file_path: File the indicators came from, or empty for plain text input.
+        iocs: extract_iocs result, keyed by ``ipv4``, ``urls``, ``md5``,
+            ``sha1``, ``sha256`` and so on.
     """
     hints: list[NextToolHint] = []
 
-    ips = iocs.get("ips", []) or iocs.get("ip_addresses", [])
-    urls = iocs.get("urls", [])
-    domains = iocs.get("domains", [])
-    hashes = iocs.get("hashes", []) or iocs.get("file_hashes", [])
+    ips = iocs.get("ipv4") or iocs.get("ips") or iocs.get("ip_addresses") or []
+    urls = iocs.get("urls") or []
+    domains = iocs.get("domains") or []
+    hashes = [
+        value
+        for key in ("sha256", "sha1", "md5", "hashes", "file_hashes")
+        for value in iocs.get(key) or []
+    ]
 
-    all_indicators = ips + urls + domains + hashes
+    # Five of each kind keeps the batch within vt_lookup's limit of 20.
+    flat_iocs = [*ips[:5], *urls[:5], *domains[:5], *hashes[:5]]
 
-    if all_indicators:
-        # Build a flat list of indicators to pass to vt_lookup
-        flat_iocs: list[str] = []
-        flat_iocs.extend(ips[:5])
-        flat_iocs.extend(urls[:5])
-        flat_iocs.extend(hashes[:5])
-
+    if flat_iocs:
         hints.append(
             {
                 "tool": "vt_lookup",
@@ -494,17 +504,15 @@ def build_ioc_hints(
                     "VirusTotal lookup can confirm malicious reputation."
                 ),
                 "confidence": "high",
-                "suggested_args": {
-                    "iocs": flat_iocs or all_indicators[:10],
-                },
+                "suggested_args": {"iocs": flat_iocs},
                 "priority": 1,
             }
         )
 
-    if urls or domains:
+    if (urls or domains) and file_path:
         hints.append(
             {
-                "tool": "extract_strings",
+                "tool": "run_strings",
                 "reason": (
                     "Network indicators found. Additional string extraction "
                     "(min_length=6) may reveal obfuscated domains or encoded URLs."
@@ -663,20 +671,17 @@ def build_autonomous_hunt_hints(
                 "priority": 1,
             }
         )
-        # Generate a structured CVE-style report
+        severity = "critical" if confirmed_count >= 3 else "high"
         hints.append(
             {
                 "tool": "create_analysis_report",
                 "reason": (
-                    f"{confirmed_count} confirmed vulnerability/vulnerabilities ready for disclosure. "
-                    "create_analysis_report produces a structured CVE-style report "
-                    "with CVSS score, timeline, and recommended mitigations."
+                    f"{confirmed_count} confirmed vulnerability/vulnerabilities ready to be "
+                    f"written up. Suggested severity: {severity} (set_severity records it "
+                    "on a report session)."
                 ),
                 "confidence": "high",
-                "suggested_args": {
-                    "title": f"Autonomous Hunt Report — {confirmed_count} Confirmed Vulnerabilities",
-                    "severity": "critical" if confirmed_count >= 3 else "high",
-                },
+                "suggested_args": {"sample_path": file_path},
                 "priority": 2,
             }
         )
@@ -725,7 +730,7 @@ def build_autonomous_hunt_hints(
                 "confidence": "medium",
                 "suggested_args": {
                     "file_path": file_path,
-                    "timeout": 300,
+                    "timeout_seconds": 300,
                 },
                 "priority": 3,
             }

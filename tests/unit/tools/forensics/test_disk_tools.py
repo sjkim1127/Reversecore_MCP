@@ -144,9 +144,7 @@ async def test_disk_list_partition_tsk_error(tmp_image, mock_tsk_available):
 @pytest.mark.asyncio
 async def test_disk_list_files_success(tmp_image, mock_tsk_available):
     """Happy path: fls lists live and deleted files."""
-    fls_output = (
-        "r/r 10:    passwd\nr/r 11:    shadow\n* r/r 12:   deleted_secret.txt\nd/d 13:    home\n"
-    )
+    fls_output = "r/r 10:\tpasswd\nr/r 11:\tshadow\nr/r * 12:\tdeleted_secret.txt\nd/d 13:\thome\n"
 
     with patch(
         "reversecore_mcp.tools.forensics.disk.execute_subprocess_lines_async",
@@ -432,13 +430,14 @@ async def test_disk_hash_verify_mismatch(workspace_dir, patched_workspace_config
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_disk_hash_verify_no_expected(workspace_dir, patched_workspace_config):
-    """Happy path: compute hash without expected value."""
+    """Without an expected value the hash is computed and nothing is verified."""
     img = workspace_dir / "hash_noexpected.img"
     img.write_bytes(b"any content")
 
     result = await disk_hash_verify(str(img))
     assert result.status == "success"
-    assert result.data["verified"] is True
+    assert result.data["verified"] is None
+    assert result.data["status"] == "NOT_COMPARED"
     assert len(result.data["computed_hash"]) == 64  # SHA256
 
 

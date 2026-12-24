@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from reversecore_mcp.core import json_utils as json
+from reversecore_mcp.core.r2_helpers import SEEK_MARKER
 from reversecore_mcp.core.result import (
     PaginationMeta,
     ToolError,
@@ -78,11 +79,9 @@ class TestDisassemblyAdversarialStress:
             disasm_fn = tools["Radare2_disassemble_function"]
             res = await disasm_fn("/workspace/test.bin", "0x401000", format="compact")
 
-            assert res["status"] == "success"
-            assert res["format"] == "raw"
-            assert res["disassembly"] == ""
-            assert res["has_more"] is False
-            assert res["next_cursor"] is None
+            # Nothing to show is a failure, not an empty listing.
+            assert res["status"] == "error"
+            assert "No function found" in res["message"]
 
     @pytest.mark.asyncio
     async def test_disasm_malformed_ops_missing_fields(self):
@@ -211,6 +210,11 @@ class TestDisassemblyAdversarialStress:
 # ============================================================================
 
 
+def _resolved(output: str) -> str:
+    """radare2 output for a symbolic target: the address it resolved to, then ``output``."""
+    return f"{SEEK_MARKER}\n0x401000\n{SEEK_MARKER}\n{output}"
+
+
 class TestDecompilationAdversarialStress:
     """Stress-test decompilation tools on windowing boundary anomalies."""
 
@@ -228,7 +232,7 @@ class TestDecompilationAdversarialStress:
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools._execute_r2_command",
-                return_value=(pseudo_c, len(pseudo_c)),
+                return_value=(_resolved(pseudo_c), len(pseudo_c)),
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools.get_cached_decompile",
@@ -264,7 +268,7 @@ class TestDecompilationAdversarialStress:
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools._execute_r2_command",
-                return_value=(pseudo_c, len(pseudo_c)),
+                return_value=(_resolved(pseudo_c), len(pseudo_c)),
             ),
             patch(
                 "reversecore_mcp.tools.radare2.r2ghidra_tools.get_cached_decompile",
@@ -506,7 +510,11 @@ class TestDiffToolsAdversarialStress:
             ),
             patch("reversecore_mcp.tools.analysis.diff_tools.execute_subprocess_async") as mock_sub,
         ):
-            mock_diff = "0x401000 new block\n0x401020 removed block\n0x401040 modified code\n"
+            mock_diff = (
+                "  sym.added  16 0x401000 |     NEW  (0.000000)\n"
+                "sym.removed  16 0x401020 |     NEW  (0.000000)\n"
+                "sym.changed  16 0x401040 | UNMATCH  (0.500000) | 0x401040  24 sym.changed\n"
+            )
             mock_sub.side_effect = [
                 (mock_diff, len(mock_diff)),
                 ("similarity: 0.85\n", 18),
@@ -531,7 +539,7 @@ class TestDiffToolsAdversarialStress:
             ),
             patch("reversecore_mcp.tools.analysis.diff_tools.execute_subprocess_async") as mock_sub,
         ):
-            mock_diff = "0x401000 new block\n"
+            mock_diff = "  sym.added  16 0x401000 |     NEW  (0.000000)\n"
             mock_sub.side_effect = [
                 (mock_diff, len(mock_diff)),
                 ("similarity: 0.90\n", 18),

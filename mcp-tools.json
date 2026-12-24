@@ -7812,7 +7812,7 @@
   },
   {
     "name": "artifact_correlate_ioc",
-    "description": "Correlate collected forensic artifacts against IoC patterns.\n\nRuns IoC extraction patterns (IP, URL, hash, CVE, registry) against all\nartifact values to automatically enrich them with threat intelligence signals.\nUses the existing ``extract_iocs`` infrastructure from the malware module.",
+    "description": "Correlate collected forensic artifacts against IoC patterns.\n\nRuns IoC extraction patterns (IP, URL, hash, CVE, registry) against all\nartifacts and tags those whose value is itself an indicator. This is offline\npattern matching: no threat-intelligence lookup is performed, so a tag means\n\"this is an indicator to check\", not \"this is known to be malicious\".\nDomains and URL hosts are compared exactly.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -7832,7 +7832,7 @@
         "check_domains": {
           "default": true,
           "type": "boolean",
-          "description": "Extract and flag suspicious domains."
+          "description": "Extract and flag URLs and domains. A bare domain is flagged\nwhen the artifact type is url, dns_query or dga_domain, or when a URL\nin the artifacts has that host."
         },
         "check_hashes": {
           "default": true,
@@ -10146,17 +10146,17 @@
         "template_type": {
           "default": "full_analysis",
           "type": "string",
-          "description": "Report template type. Options:\n- \"full_analysis\" (default) \u2014 complete technical report\n- \"executive_summary\"       \u2014 high-level management brief\n- \"ioc_report\"             \u2014 IOC-focused export\n- \"quick_scan\"             \u2014 terse one-page summary"
+          "description": "Report template type. Options:\n- \"full_analysis\" (default) \u2014 complete technical report\n- \"executive_brief\"         \u2014 high-level management brief\n- \"ioc_summary\"             \u2014 IOC-focused export\n- \"quick_triage\"            \u2014 terse one-page summary"
         },
         "session_id": {
           "default": "",
           "type": "string",
-          "description": "Session ID returned by start_report_session.\nUses the most recent active session if not specified."
+          "description": "Session ID returned by start_report_session.\nIf not specified, uses the current session, or after it has ended\nthe most recently ended one (unless sample_path names another file)."
         },
         "sample_path": {
           "default": "",
           "type": "string",
-          "description": "Path to the sample file. Only needed when not using\na session (session_id takes precedence when provided)."
+          "description": "Path to the sample file. Only needed when not using\na session (a session's readable sample takes precedence)."
         },
         "analyst": {
           "default": "Security Researcher",
@@ -10171,7 +10171,7 @@
         "output_format": {
           "default": "markdown",
           "type": "string",
-          "description": "Output format. Must be \"markdown\" (default) or \"json\".\nIMPORTANT: The parameter name is 'output_format', NOT 'format'."
+          "description": "Output format. Must be \"markdown\" (default) or \"json\"\n(structured sections, IOCs and MITRE techniques).\nIMPORTANT: The parameter name is 'output_format', NOT 'format'."
         }
       },
       "type": "object"
@@ -10935,7 +10935,7 @@
   },
   {
     "name": "cve_fuzz_target",
-    "description": "Execute hybrid fuzzing campaign with Sanitizer tracking and angr concolic seed solver.\n\nRuns target fuzzer binary with AddressSanitizer, detects coverage stalls, and uses angr\nsymbolic execution to solve magic byte constraints.",
+    "description": "Execute hybrid fuzzing campaign with Sanitizer tracking and angr concolic seed solver.\n\nBefore fuzzing, angr symbolic execution (time-limited, in its own process) tries to solve\nmagic byte constraints for extra seeds. ASan, UBSan and libFuzzer (deadly signal, timeout,\nout-of-memory) findings are triaged; crash artifacts are never deleted.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -11562,13 +11562,13 @@
   },
   {
     "name": "cve_triage_crash",
-    "description": "Triage AddressSanitizer/UBSan crash log and compute CWE and CVSS v3.1 rating.\n\nExtracts bug class (heap-buffer-overflow, UAF, double-free), faulting PC, memory access type,\nallocation/free/crash callstacks, and calculates CVSS score and vector.",
+    "description": "Triage AddressSanitizer/UBSan/libFuzzer crash log; CWE and CVSS v3.1 when mapped.\n\nExtracts bug class (heap-buffer-overflow, UAF, double-free), faulting PC, memory access type,\nallocation/free/crash callstacks, and calculates CVSS score and vector.\n\nUBSan ``runtime error`` diagnostics and libFuzzer findings are recognized but carry no\nCWE or CVSS rating.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "crash_log_or_text": {
           "type": "string",
-          "description": "Raw ASan log text or path to crash log file."
+          "description": "Raw ASan/UBSan/libFuzzer log text or path to crash log file."
         },
         "timeout": {
           "anyOf": [
@@ -12485,7 +12485,7 @@
   },
   {
     "name": "diff_binaries",
-    "description": "Compare two binary files to identify code changes and modifications.\n\nThis tool uses radiff2 to perform binary diffing, which is essential for:\n- **Patch Analysis (1-day Exploits)**: Compare pre-patch and post-patch binaries\n  to identify security vulnerabilities fixed in updates\n- **Game Hacking**: Find offset changes after game updates to maintain functionality\n- **Malware Variant Analysis**: Identify code differences between malware variants\n  (e.g., \"90% similar to Lazarus malware, but C2 address generation changed\")\n\nThe tool provides:\n- Similarity score (0.0-1.0) between binaries\n- List of code changes with addresses and descriptions\n- Optional function-level comparison for targeted analysis",
+    "description": "Compare two binary files to identify code changes and modifications.\n\nThis tool uses radiff2 to perform binary diffing, which is essential for:\n- **Patch Analysis (1-day Exploits)**: Compare pre-patch and post-patch binaries\n  to identify security vulnerabilities fixed in updates\n- **Game Hacking**: Find offset changes after game updates to maintain functionality\n- **Malware Variant Analysis**: Identify code differences between malware variants\n  (e.g., \"90% similar to Lazarus malware, but C2 address generation changed\")\n\nThe tool provides:\n- Similarity score (0.0-1.0) between binaries\n- Changed functions, from radiff2's function comparison plus an instruction\n  comparison of equal-sized functions\n- Optional filtering to a single function",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -12507,7 +12507,7 @@
             }
           ],
           "default": null,
-          "description": "Optional function name to compare (e.g., \"main\", \"sym.decrypt\").\n          If None, performs whole-binary comparison."
+          "description": "Optional function name or address to report (e.g., \"main\",\n          \"sym.decrypt\"). If None, all functions are reported."
         },
         "page": {
           "default": 1,
@@ -13284,7 +13284,7 @@
         "include_deleted": {
           "default": true,
           "type": "boolean",
-          "description": "If True, also show deleted/unallocated files (marked with '*')."
+          "description": "If True, also show deleted/unallocated files. If False, list\nallocated files only."
         },
         "offset": {
           "anyOf": [
@@ -13869,7 +13869,7 @@
             }
           ],
           "default": null,
-          "description": "(Optional) Dictionary defining emulation parameters:\n        {\n            \"registers\": {\"eax\": \"0x1234\", \"zf\": \"1\"},\n            \"args\": [\"arg1\", \"arg2\"],\n            \"max_steps\": 100\n        }"
+          "description": "(Optional) Dictionary defining emulation parameters:\n        {\n            \"registers\": {\"eax\": \"0x1234\", \"zf\": \"1\"},\n            \"max_steps\": 100\n        }"
         },
         "timeout": {
           "default": 300,
@@ -14040,7 +14040,7 @@
   },
   {
     "name": "dump_process_memory",
-    "description": "Execute a binary, wait for dynamic unpacking, and dump memory segments.\n\nFreezes the target process, inspects virtual memory mappings, and extracts\nexecutable or self-modifying code segments (e.g. RWX or unbacked code),\nproducing clean binary dumps ready for Fission or decompiler restoration.\nOptionally logs real-time network packets to PCAP during the unpacking window.",
+    "description": "Execute a binary, wait for dynamic unpacking, and dump memory segments.\n\nFreezes the target process, inspects virtual memory mappings, and extracts\nexecutable or self-modifying code segments (e.g. RWX or unbacked code),\nproducing clean binary dumps ready for Fission or decompiler restoration.\nOptionally logs real-time network packets to PCAP during the unpacking window.\n\nRequires Linux ``/proc``. The tool returns an error, never a copy of the file on\ndisk, when no memory could be read: UNSUPPORTED_PLATFORM (the sample is not\nexecuted), PROCESS_EXITED, NO_MATCHING_SEGMENTS or MEMORY_READ_FAILED.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -15505,7 +15505,7 @@
             }
           ],
           "default": null,
-          "description": "Output filename only (default '<sample>_<hash8>.rchandoff.json'). Written inside the workspace."
+          "description": "Output filename only, ending in '.rchandoff.json' (default '<sample>_<hash8>.rchandoff.json'). Written inside the workspace. An existing file is replaced only if it is a previous handoff bundle."
         }
       },
       "required": [
@@ -16476,7 +16476,7 @@
   },
   {
     "name": "generate_advanced_yara_rule",
-    "description": "Generate an advanced YARA rule based on radare2 disassembly opcodes.\nThis masks offsets in CALL/JMP instructions to reduce false positives.",
+    "description": "Generate an advanced YARA rule based on radare2 disassembly opcodes.\nThis masks offsets in CALL/JMP instructions to reduce false positives.\n\nThe address must resolve to file-backed data. Disassembly stops at the first\ninvalid instruction or at the end of the mapped region.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -16486,7 +16486,7 @@
         },
         "address": {
           "type": "string",
-          "description": "Start address"
+          "description": "Start address or symbol name"
         },
         "rule_name": {
           "default": "advanced_rule",
@@ -16887,7 +16887,7 @@
         "file_type": {
           "default": "PE",
           "type": "string",
-          "description": "Target file type - \"PE\" or \"ELF\" (default: \"PE\")"
+          "description": "Target file type - \"PE\" or \"ELF\" (default: \"PE\", case-insensitive)"
         },
         "min_filesize": {
           "anyOf": [
@@ -16926,7 +16926,7 @@
             }
           ],
           "default": null,
-          "description": "Required section names (e.g., [\".rsrc\", \".text\"])"
+          "description": "Required section names, each present anywhere in the\nsection table (e.g., [\".rsrc\", \".text\"]); PE and ELF only"
         },
         "entry_point_pattern": {
           "anyOf": [
@@ -16938,7 +16938,7 @@
             }
           ],
           "default": null,
-          "description": "Hex pattern at entry point (optional)"
+          "description": "YARA hex pattern at the entry point (optional);\nPE and ELF only"
         },
         "description": {
           "default": "",
@@ -17906,7 +17906,7 @@
   },
   {
     "name": "generate_sigma_rule",
-    "description": "Generate a Sigma rule (YAML) for SIEM integration based on extracted IOCs or API calls.",
+    "description": "Generate Sigma rules (YAML) for SIEM integration from extracted IOCs or API calls.\n\nEvery indicator type gets its own selection, joined with 'or', in a log source that\nrecords it: IP addresses go to network_connection and hashes to process_creation when\nthe requested category has no field for them. sigma_yaml then holds several YAML\ndocuments separated by '---'.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -17942,12 +17942,12 @@
             }
           ],
           "default": null,
-          "description": "List of API functions to detect (e.g., VirtualAlloc, CreateRemoteThread)"
+          "description": "List of API functions to detect (e.g., VirtualAlloc, CreateRemoteThread).\nOnly category 'ps_script' (script block text) records API names; for other\nknown categories they are left out and reported in warnings."
         },
         "category": {
           "default": "process_creation",
           "type": "string",
-          "description": "Logsource category (e.g., process_creation, network_connection)"
+          "description": "Logsource category (process_creation, network_connection, dns_query,\nfile_event, image_load, driver_load, ps_script). Other categories get keyword\nmatching."
         },
         "product": {
           "default": "windows",
@@ -21256,7 +21256,7 @@
   },
   {
     "name": "inspect_go_rust_binary",
-    "description": "Recover compiler metadata, stripped symbols, and dependencies from Go and Rust binaries.\n\nInspects native binaries (ELF, PE, Mach-O) in pure Python without requiring a Go\nor Rust toolchain:\n- **Go**: Detects `gopclntab` headers (`0xfffffffb`/`fa`/`f0`/`f1`), `Go build ID`,\n  `Go buildinf` module tables, user package functions (`main.*`, `github.com/*`), and `.go` files.\n- **Rust**: Detects `/rustc/<commit>/` compiler provenance, decodes `.dep-v0`\n  (`cargo-auditable`) dependency graphs, extracts cargo crate versions, and demangles `_ZN...E` symbols.",
+    "description": "Recover compiler metadata, stripped symbols, and dependencies from Go and Rust binaries.\n\nInspects native binaries (ELF, PE, Mach-O) in pure Python without requiring a Go\nor Rust toolchain:\n- **Go**: Detects `gopclntab` headers (`0xfffffffb`/`fa`/`f0`/`f1`), `Go build ID`,\n  `Go buildinf` module tables, user package functions (`main.*`, `github.com/*`), and `.go` files.\n- **Rust**: Detects `/rustc/<commit>/` compiler provenance, decodes `.dep-v0`\n  (`cargo-auditable`) dependency graphs, extracts cargo crate versions, and demangles `_ZN...E` symbols.\n\nGo is reported only when a pclntab header, build ID or buildinfo marker is present, and\n`_ZN...E` symbols count as Rust only with the legacy `17h<hash>` suffix.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -22714,7 +22714,7 @@
   },
   {
     "name": "match_libraries",
-    "description": "Match and filter known library functions to focus on user code.\n\nThis tool uses radare2's zignatures (FLIRT-compatible signature matching) to:\n- **Reduce Analysis Noise**: Skip analysis of known library functions (strcpy, malloc, etc.)\n- **Focus on User Code**: Identify which functions are original vs library code\n- **Save Time & Tokens**: Reduce analysis scope by 80% by filtering out standard libraries\n- **Improve Accuracy**: Focus AI analysis on the actual malicious/interesting code\n\nCommon use cases:\n- Analyzing large binaries (>25MB) where most code is OpenSSL, zlib, MFC, etc.\n- Game client reverse engineering (filter out Unreal Engine / Unity standard library)\n- Malware analysis (focus on custom malware code, skip Windows API wrappers)\n\nThe tool automatically uses built-in signature databases for common libraries\nand can optionally use custom signature databases for specialized analysis.",
+    "description": "Match and filter known library functions to focus on user code.\n\nThis tool uses radare2 function analysis, plus zignature or FLIRT matching when\na signature database is given, to:\n- **Reduce Analysis Noise**: Skip analysis of known library functions (strcpy, malloc, etc.)\n- **Focus on User Code**: Identify which functions are original vs library code\n- **Save Time & Tokens**: Reduce analysis scope by 80% by filtering out standard libraries\n- **Improve Accuracy**: Focus AI analysis on the actual malicious/interesting code\n\nCommon use cases:\n- Analyzing large binaries (>25MB) where most code is OpenSSL, zlib, MFC, etc.\n- Game client reverse engineering (filter out Unreal Engine / Unity standard library)\n- Malware analysis (focus on custom malware code, skip Windows API wrappers)\n\nWithout ``signature_db`` no signatures are loaded: library functions are\nrecognised by their names only (imports, ``std::``, libc and Windows prefixes),\nso statically linked, stripped library code counts as user code.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -22732,7 +22732,7 @@
             }
           ],
           "default": null,
-          "description": "Optional path to custom signature database file (.sig format).\n         If None, uses radare2's built-in signature databases."
+          "description": "Optional signature database: a FLIRT ``.sig`` file or a\n         radare2 zignature file (``zos``/``zoz``). A database that cannot\n         be loaded is an error."
         },
         "max_output_size": {
           "default": 10000000,
@@ -22908,7 +22908,7 @@
   },
   {
     "name": "memory_analyze",
-    "description": "Run a Volatility3 plugin against a memory dump file.\n\nSupports Windows, Linux, and macOS memory dumps. Heavy plugin operations\n(malfind, psscan, netscan) are queued via ARQ for non-blocking execution.",
+    "description": "Run a Volatility3 plugin against a memory dump file.\n\nSupports Windows, Linux, and macOS memory dumps. Heavy plugin operations\n(malfind, psscan, netscan) are queued via ARQ for non-blocking execution.\nFiles written by a plugin (e.g. windows.dumpfiles) are kept in a new directory\nunder ``forensics_dumps`` in the workspace.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -23492,7 +23492,7 @@
   },
   {
     "name": "memory_extract_strings",
-    "description": "Extract ASCII and Unicode strings from a memory dump.",
+    "description": "Extract ASCII and UTF-16LE strings from a memory dump.\n\nUTF-16LE (\"wide\") strings are found when made of printable ASCII characters;\nother scripts are not extracted.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -23503,12 +23503,12 @@
         "min_length": {
           "default": 6,
           "type": "integer",
-          "description": "Minimum string length to include (default: 6)."
+          "description": "Minimum string length in characters, at least 1 (default: 6)."
         },
         "limit": {
           "default": 500,
           "type": "integer",
-          "description": "Maximum number of strings to return (default: 500)."
+          "description": "Maximum number of strings to return per encoding (default: 500)."
         },
         "detail": {
           "default": "full",
@@ -23856,7 +23856,7 @@
   },
   {
     "name": "memory_list_symbols",
-    "description": "List available Volatility3 symbol tables for a memory dump.\n\nVolatility3 requires OS-specific symbol tables (ISF files) to run most plugins.\nUse this tool to inspect which symbol tables are currently available, then load\nthe appropriate one using ``memory_load_symbols`` before running analysis plugins.",
+    "description": "List the Volatility3 symbol tables available to the server.\n\nVolatility3 requires OS-specific symbol tables (ISF files) to run most plugins.\nThis runs the ``isfinfo.IsfInfo`` plugin, which reports the symbol tables\nVolatility3 has indexed. The list is not filtered by the dump's kernel.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -24739,7 +24739,7 @@
   },
   {
     "name": "pcap_extract_c2",
-    "description": "Detect potential C2 traffic patterns in a PCAP capture.\n\nDetects:\n- Beaconing behavior (periodic connections to same host)\n- Connections to known suspicious ports\n- Unusually long/persistent connections\n- DNS-over-HTTPS (DoH) patterns",
+    "description": "Detect potential C2 traffic patterns in a PCAP capture.\n\nDetects:\n- Beaconing: one client reaching the same server port at regular intervals,\n  measured over connection starts, or over bursts of data separated by more\n  than 2 seconds of silence within a long-lived connection.\n- TCP connections to known suspicious ports, one indicator per client,\n  server and port.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -25302,11 +25302,11 @@
         },
         "src_ip": {
           "type": "string",
-          "description": "Source IP address of the stream."
+          "description": "Source IPv4 or IPv6 address of the stream."
         },
         "dst_ip": {
           "type": "string",
-          "description": "Destination IP address of the stream."
+          "description": "Destination IPv4 or IPv6 address of the stream."
         },
         "dst_port": {
           "type": "integer",
@@ -26639,7 +26639,7 @@
   },
   {
     "name": "r2_get_call_graph",
-    "description": "Generate a caller/callee call graph for a function.\n\nUses radare2's ``agCd`` (call-graph dot) and ``axtj`` (cross-reference JSON)\ncommands to build a structured graph.",
+    "description": "Generate a caller/callee call graph for a function.\n\nTakes radare2's call graph of the whole binary (``agCj``), finds the function\ncontaining ``function_address`` (``afij``) and follows its callees and callers\nup to ``depth`` calls away. Calls that radare2 cannot resolve statically, such\nas indirect calls, may be missing.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -27549,7 +27549,7 @@
   },
   {
     "name": "r2_read_memory",
-    "description": "Read raw bytes from a binary at a given virtual address.",
+    "description": "Read raw bytes from a binary at a given virtual address.\n\nOnly mapped bytes are returned. A range that runs past a mapping is cut there\nand marked ``truncated``; an address that is not mapped is an error.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -27728,7 +27728,7 @@
   },
   {
     "name": "r2_recover_structures",
-    "description": "Recover C struct layouts from a function's memory access patterns.\n\nAnalyses local variables (``afvf``), function arguments (``afvj``), and\ncross-references (``axtj``) to infer struct field offsets and types.",
+    "description": "List a function's arguments and local variables.\n\nReads radare2's variable analysis (``afvj``). The variables are not grouped\ninto C structures, and no struct layout is inferred from memory accesses.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -27738,7 +27738,7 @@
         },
         "function_address": {
           "type": "string",
-          "description": "Function whose local variables / struct usage to analyse."
+          "description": "Function whose variables to list."
         },
         "timeout": {
           "default": 120,
@@ -27920,7 +27920,7 @@
         },
         "address": {
           "type": "string",
-          "description": "Target address (e.g. ``0x401020``)."
+          "description": "Target address (e.g. ``0x401020``). Every patched byte must be\nmapped by the binary."
         },
         "patch_bytes": {
           "type": "string",
@@ -28710,7 +28710,7 @@
   },
   {
     "name": "reconstruct_feature_code",
-    "description": "Reconstruct a compiled binary function into clean, verified modern code.\n\nDecompiles the target function, strips compiler/decompiler noise (stack canaries,\nsegment registers), synthesizes idiomatic modern code (C or Python), and verifies\nboth structural parity (branches, API calls) and behavioral equivalence.",
+    "description": "Reconstruct a compiled binary function into clean modern code and check it.\n\nDecompiles the target function, strips compiler/decompiler noise (stack\ncanaries, segment registers) and synthesizes C or Python code. A Python\nreconstruction of straight-line integer code is compared with ESIL emulation\nof the original function (x86-64 only) on the given test vectors.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -28740,7 +28740,7 @@
             }
           ],
           "default": null,
-          "description": "Optional list of test inputs (hex strings or values) for ESIL emulation."
+          "description": "Optional test vectors, each \"a,b,c,d\" with up to four integers\n(decimal or 0x hex) passed as the first register arguments."
         },
         "timeout": {
           "default": 300,
@@ -29123,7 +29123,7 @@
   },
   {
     "name": "resolve_target_blocker",
-    "description": "Resolve an explicit blocking dependency for a target, transitioning it to pending status.",
+    "description": "Resolve a blocking dependency for a target; a blocked target becomes pending.\n\nCompleted, rejected and deferred targets keep their status.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -30062,24 +30062,28 @@
   },
   {
     "name": "run_binwalk",
-    "description": "Analyze binaries for embedded content using binwalk.",
+    "description": "Analyze binaries for embedded content using binwalk's signature scan.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "file_path": {
-          "type": "string"
+          "type": "string",
+          "description": "Path to the binary file to scan."
         },
         "depth": {
           "default": 8,
-          "type": "integer"
+          "type": "integer",
+          "description": "Kept for compatibility. A signature scan does not recurse, so it has\nno effect here; use run_binwalk_extract for nested content."
         },
         "max_output_size": {
           "default": 10000000,
-          "type": "integer"
+          "type": "integer",
+          "description": "Maximum output size in bytes."
         },
         "timeout": {
           "default": 120,
-          "type": "integer"
+          "type": "integer",
+          "description": "Scan timeout in seconds."
         }
       },
       "required": [
@@ -30273,7 +30277,7 @@
         "depth": {
           "default": 8,
           "type": "integer",
-          "description": "Maximum extraction depth for nested content (default: 8)"
+          "description": "Maximum extraction depth for nested content (default: 8). Applied\nonly with binwalk 2.x; binwalk 3.x has no depth option."
         },
         "max_output_size": {
           "default": 50000000,
@@ -30449,12 +30453,12 @@
   },
   {
     "name": "run_capa",
-    "description": "Analyze binary capabilities using CAPA (Mandiant FLARE).\n\nCAPA identifies capabilities in executable files and provides high-level\nbehavioral information such as:\n- \"encrypt data using AES\"\n- \"delete files\"\n- \"communicate via HTTP\"\n- \"create persistence via registry\"\n\nSupported binary formats: PE, ELF, Mach-O, and raw shellcode.\nAnalysis engine: Mandiant CAPA with vivisect backend.\nExecution behavior: Disassembly of functions can be CPU-intensive on binaries >50MB.",
+    "description": "Analyze binary capabilities using CAPA (Mandiant FLARE).\n\nCAPA identifies capabilities in executable files and provides high-level\nbehavioral information such as:\n- \"encrypt data using AES\"\n- \"delete files\"\n- \"communicate via HTTP\"\n- \"create persistence via registry\"\n\nSupported binary formats: PE, .NET, ELF, and raw shellcode named *.sc32 / *.sc64.\nMach-O is not supported by capa.\nAnalysis engine: Mandiant CAPA with the vivisect (or .NET) backend.\nRequires a capa-rules directory, set through REVERSECORE_CAPA_RULES_PATH.\nExecution behavior: Disassembly of functions can be CPU-intensive on binaries >50MB.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "file_path": {
-          "description": "Path to the binary file to analyze (supports PE, ELF, Mach-O, shellcode). Must reside within the allowed workspace.",
+          "description": "Path to the binary file to analyze (supports PE, .NET, ELF, and .sc32/.sc64 shellcode; not Mach-O). Must reside within the allowed workspace.",
           "minLength": 1,
           "type": "string"
         },
@@ -30637,7 +30641,7 @@
       "additionalProperties": false,
       "properties": {
         "file_path": {
-          "description": "Path to the binary file to analyze (supports PE, ELF, Mach-O, shellcode). Must reside within workspace.",
+          "description": "Path to the binary file to analyze (supports PE, .NET, ELF, and .sc32/.sc64 shellcode; not Mach-O). Must reside within workspace.",
           "minLength": 1,
           "type": "string"
         }
@@ -31177,7 +31181,7 @@
   },
   {
     "name": "run_fuzzing_campaign",
-    "description": "Run a real AFL++ fuzzing campaign and automatically triage all crashes.\n\nThis tool bridges ``generate_fuzzing_harness`` and ``triage_crash`` into a\ncomplete, automated fuzzing pipeline:\n\n1. **Setup**: Creates a temporary seed corpus and output directory.\n2. **Fuzz**: Runs ``afl-fuzz`` for ``timeout_seconds``, sending inputs via\n   ``@@`` file substitution or stdin depending on ``use_stdin``.\n3. **Collect**: Gathers all unique crash files from the AFL++ output\n   directory, deduplicated by content signature.\n4. **Triage**: Runs ``triage_crash`` (GDB) on each unique crash to assess\n   exploitability (CONFIRMED / LIKELY / POSSIBLE / UNLIKELY / UNKNOWN).\n5. **Report**: Returns a structured report with crash statistics, triage\n   results sorted by severity, and actionable next steps.",
+    "description": "Run a real AFL++ fuzzing campaign and automatically triage all crashes.\n\nThis tool bridges ``generate_fuzzing_harness`` and ``triage_crash`` into a\ncomplete, automated fuzzing pipeline:\n\n1. **Setup**: Creates a temporary seed corpus and output directory.\n2. **Fuzz**: Runs ``afl-fuzz`` for ``timeout_seconds``, sending inputs on\n   stdin, or through ``@@`` file substitution when ``use_stdin`` is False.\n3. **Collect**: Gathers all unique crash files from the AFL++ output\n   directory, deduplicated by content signature.\n4. **Triage**: Runs ``triage_crash`` (GDB) on each unique crash to assess\n   exploitability (CONFIRMED / LIKELY / POSSIBLE / UNLIKELY / UNKNOWN).\n5. **Report**: Returns a structured report with crash statistics, triage\n   results sorted by severity, and actionable next steps.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -31205,7 +31209,7 @@
         "use_stdin": {
           "default": true,
           "type": "boolean",
-          "description": "If ``True``, crash files are fed via stdin for triage.\nSet to ``False`` if the binary expects a file path as argv[1]."
+          "description": "If ``True`` (default), inputs are fed on stdin, both while\nfuzzing and during triage. Set to ``False`` if the binary expects a\nfile path as argv[1]. ``.py`` targets always receive a file path."
         },
         "max_crashes_to_triage": {
           "default": 20,
@@ -31215,7 +31219,7 @@
         "afl_extra_args": {
           "default": "",
           "type": "string",
-          "description": "Space-separated extra arguments for afl-fuzz (e.g.,\n``\"-D\"`` for deterministic mode, ``\"-p exploit\"`` for exploit schedule)."
+          "description": "Space-separated extra arguments for afl-fuzz. Only these\nare accepted: ``-C -D -d -n -O -Q -Z``; ``-p <schedule>``,\n``-L <minutes|-1>``, ``-c 0``, ``-l <level>``, ``-a text|binary``,\n``-V <seconds>``, ``-E <execs>``, ``-s <seed>``, ``-g <min>``,\n``-G <max>``, ``-b <cpu>``, ``-t <msec>`` and\n``-x <dictionary inside the workspace>``."
         },
         "target_function_or_addr": {
           "anyOf": [
@@ -31227,7 +31231,7 @@
             }
           ],
           "default": null,
-          "description": "If provided, automatically generates a fuzzing harness\nfor this target function or address before fuzzing."
+          "description": "If provided, generates a fuzzing harness for this\nfunction or address and returns it without fuzzing\n(``campaign_status=\"NOT_RUN\"``): its input handling must be completed\nby hand first."
         },
         "fuzzer_type": {
           "default": "qiling",
@@ -32741,7 +32745,7 @@
   },
   {
     "name": "scan_workspace",
-    "description": "Batch scan all files in the workspace using multiple tools in parallel.\n\nThis tool performs a comprehensive scan of the workspace to identify files,\nanalyze binaries, and detect threats. It runs 'run_file', 'parse_binary_with_lief',\nand 'run_yara' (if rules exist) on all matching files concurrently.\n\n**Workflow:**\n1. Identify files matching patterns (default: all files)\n2. Run 'file' command on all files\n3. Run 'LIEF' analysis on executable files\n4. Run 'YARA' scan if rules are available\n5. Aggregate results into a single report",
+    "description": "Batch identify the files in the workspace and parse the binaries among them.\n\nRuns 'run_file' on every matching file and 'parse_binary_with_lief' on the\nexecutables, concurrently. YARA is not run and no threat detection is done:\ncall 'run_yara' with a rule file for that.\n\n**Workflow:**\n1. Identify files matching patterns (default: all files)\n2. Run 'file' command on all files\n3. Run 'LIEF' analysis on executable files\n4. Aggregate results into a single report",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -33700,7 +33704,7 @@
         "max_paths": {
           "default": 10,
           "type": "integer",
-          "description": "Maximum number of source\u2192sink paths to analyse and return.\nDefault: 10."
+          "description": "Maximum number of source\u2192sink paths to analyse and return.\nEvery sink API gets one path before any sink gets a second one;\n``statistics`` reports how many pairs were left out. Default: 10."
         },
         "timeout": {
           "default": 120,
@@ -33871,7 +33875,7 @@
   },
   {
     "name": "trace_execution",
-    "description": "Execute a binary under sandbox monitoring to trace runtime behavior.\n\nMonitors file system modifications, child process creation, network sockets,\nexit codes, crashes, and syscall activity. Supports Bubblewrap ('bwrap') namespace\ncontainment, user-space API hooking, Seccomp policies, and live network PCAP logging.",
+    "description": "Execute a binary under sandbox monitoring to trace runtime behavior.\n\nMonitors file system modifications, child process creation, network sockets,\nexit codes, crashes, and syscall activity. Supports Bubblewrap ('bwrap') namespace\ncontainment, user-space API hooking, Seccomp policies, and live network PCAP logging.\nProcesses the sample leaves running are killed and reported.\n\nTelemetry that cannot be collected (no strace, hook library not loaded, no capture\nprivileges) is listed in ``risk_assessment.missing_telemetry`` and ``warnings``; a\nrisk level that would otherwise be \"low\" is then \"unknown\". Seccomp syscall blocking\nneeds strace and reports \"partial_enforcement\" when some syscalls cannot be blocked.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -34152,7 +34156,7 @@
         "max_depth": {
           "default": 5,
           "type": "integer",
-          "description": "Maximum depth of backtrace (default: 2, reduce for speed)"
+          "description": "Maximum depth of backtrace (default: 5, reduce for speed)"
         },
         "max_paths": {
           "default": 5,
@@ -34341,7 +34345,7 @@
   },
   {
     "name": "transaction_begin",
-    "description": "Begin a new state mutation transaction.\n\nCheckpoints current Reversecore state (annotation database, memory sessions,\nreport sessions, and reversible workspace artifacts). Subsequent mutations\ncan be committed atomically or rolled back cleanly to this checkpoint.",
+    "description": "Begin a new state mutation transaction.\n\nCheckpoints the annotation database, the memory database (including case\nstate) and the report sessions. Subsequent changes to them can be committed\nor rolled back to this checkpoint. Files written to the workspace and\nexternal side effects are not covered.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -34371,7 +34375,7 @@
         },
         "strict": {
           "default": false,
-          "description": "If True, any non-reversible action (e.g., external subprocess execution) is rejected immediately.",
+          "description": "Reject mutations that a tool reports as non-reversible. No built-in tool reports any, so subprocess execution and file writes are not blocked.",
           "type": "boolean"
         },
         "auto_rollback_on_error": {
@@ -34717,7 +34721,7 @@
   },
   {
     "name": "transaction_redo",
-    "description": "Redo the last undone transaction(s).\n\nRe-applies the committed state of previously undone transactions.",
+    "description": "Redo the last undone transaction(s).\n\nRe-applies the committed state of previously undone transactions. Refused when\nthat would discard changes made after the undo.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -34725,6 +34729,11 @@
           "default": 1,
           "description": "Number of undone transactions to redo (default 1).",
           "type": "integer"
+        },
+        "force": {
+          "default": false,
+          "description": "Restore the checkpoint even if this discards changes made after it.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -34887,7 +34896,7 @@
   },
   {
     "name": "transaction_rollback",
-    "description": "Roll back the active transaction and restore pre-transaction Reversecore state.\n\nRestores the SQLite annotation database, memory sessions, report session\nmetadata, and tracked workspace artifacts to their exact pre-transaction state.",
+    "description": "Roll back the active transaction and restore pre-transaction Reversecore state.\n\nRestores the annotation database, the memory database (including case state)\nand the report sessions to their pre-transaction state. Files that tools wrote\nto the workspace and external side effects are not undone.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -35253,7 +35262,7 @@
   },
   {
     "name": "transaction_undo",
-    "description": "Undo the last committed transaction(s).\n\nRestores Reversecore state to the checkpoint prior to the committed transaction,\nand moves the undone transaction to the redo stack.",
+    "description": "Undo the last committed transaction(s).\n\nRestores the checkpoint taken before the transaction and moves it to the redo\nstack. Refused when databases or report sessions changed after the commit,\nbecause restoring would discard those changes.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -35261,6 +35270,11 @@
           "default": 1,
           "description": "Number of committed transactions to undo (default 1).",
           "type": "integer"
+        },
+        "force": {
+          "default": false,
+          "description": "Restore the checkpoint even if this discards changes made after it.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -35814,7 +35828,7 @@
   },
   {
     "name": "triage_incident",
-    "description": "Triage digital incident artifacts (PCAP, Memory dump, or Disk image) in 1-turn.\n\nAutomatically identifies artifact type, performs protocol/process/anomaly\ntriage, extracts network and host IoCs, and assigns a preliminary threat score.",
+    "description": "Triage digital incident artifacts (PCAP, Memory dump, or Disk image) in 1-turn.\n\nAutomatically identifies artifact type, performs protocol/process/anomaly\ntriage, extracts network and host IoCs, and assigns a preliminary threat score.\nDisk images are not analyzed; the result names the tools to run.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -36001,7 +36015,7 @@
   },
   {
     "name": "update_case_state",
-    "description": "Incrementally update case state, phase, hypotheses, targets, blockers, or artifacts.",
+    "description": "Incrementally update case state, phase, hypotheses, targets, blockers, or artifacts.\n\nNothing is saved when any requested operation is invalid.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -37164,7 +37178,7 @@
             "type": "string"
           },
           "type": "array",
-          "description": "List of IOCs to look up (max 20 per call). Supported types:\n- File hashes: MD5 (32 chars), SHA1 (40), SHA256 (64)\n- IP addresses: IPv4 (e.g. ``8.8.8.8``)\n- Domain names: (e.g. ``evil.example.com``)\n- URLs: (e.g. ``https://evil.example.com/payload.exe``)"
+          "description": "List of IOCs to look up (max 20 per call; any beyond that are returned\nin ``not_queried`` so they can be sent in another call). Supported types:\n- File hashes: MD5 (32 chars), SHA1 (40), SHA256 (64)\n- IP addresses: IPv4 (e.g. ``8.8.8.8``)\n- Domain names: (e.g. ``evil.example.com``)\n- URLs: (e.g. ``https://evil.example.com/payload.exe``)"
         },
         "api_key": {
           "anyOf": [

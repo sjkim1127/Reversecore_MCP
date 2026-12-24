@@ -7,7 +7,9 @@ and applies delta-debugging minimization to verify payload byte reduction ratios
 
 from __future__ import annotations
 
+import contextvars
 import os
+import signal
 import subprocess  # nosec B404
 import tempfile
 import time
@@ -50,6 +52,38 @@ int main(int argc, char **argv) {
     return res;
 }
 """
+
+
+# Sanitizer diagnostics and fault signals are the only accepted evidence of a crash
+_SANITIZER_MARKERS = (
+    "ERROR: AddressSanitizer",
+    "AddressSanitizer:DEADLYSIGNAL",
+    "UndefinedBehaviorSanitizer",
+    ": runtime error: ",
+)
+_FAULT_RETURNCODES = frozenset(
+    -getattr(signal, name)
+    for name in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGTRAP")
+    if hasattr(signal, name)
+)
+
+
+# Turned off while minimizing: symbolizing a report can take seconds, only its presence matters
+_SYMBOLIZE: contextvars.ContextVar[bool] = contextvars.ContextVar("symbolize", default=True)
+
+
+def has_sanitizer_report(stderr: str) -> bool:
+    """Whether the output contains a sanitizer diagnostic."""
+    return any(marker in stderr for marker in _SANITIZER_MARKERS)
+
+
+def has_crash_evidence(returncode: int, stderr: str) -> bool:
+    """Whether an execution ended in a crash.
+
+    A non-zero exit status is not enough: rejecting the input, timing out or failing
+    to start the binary all end that way too.
+    """
+    return returncode in _FAULT_RETURNCODES or has_sanitizer_report(stderr)
 
 
 class LiveTargetCompilerRunner:
@@ -150,6 +184,7 @@ class LiveTargetCompilerRunner:
             try:
                 library_flags = subprocess.run(
                     ["pkg-config", "--cflags", "--libs", package],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=5.0,
@@ -163,6 +198,7 @@ class LiveTargetCompilerRunner:
         try:
             res = subprocess.run(  # nosec B603
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=15.0,
@@ -210,10 +246,13 @@ class LiveTargetCompilerRunner:
         if not bin_path.exists():
             return (-1, f"Compiled binary not found: {bin_path}", 0.001)
 
+        symbolize = int(_SYMBOLIZE.get())
         asan_env = {
             **os.environ,
-            "ASAN_OPTIONS": "detect_leaks=0:symbolize=1:abort_on_error=1:halt_on_error=1:color=never",
-            "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1",
+            "ASAN_OPTIONS": (
+                f"detect_leaks=0:symbolize={symbolize}:abort_on_error=1:halt_on_error=1:color=never"
+            ),
+            "UBSAN_OPTIONS": f"halt_on_error=1:print_stacktrace={symbolize}:symbolize={symbolize}",
         }
 
         with tempfile.NamedTemporaryFile(prefix="rcmcp_poc_", suffix=".bin", delete=False) as tmp_f:
@@ -224,6 +263,7 @@ class LiveTargetCompilerRunner:
         try:
             proc = subprocess.run(  # nosec B603
                 [str(bin_path), str(tmp_poc_path)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 env=asan_env,
@@ -279,10 +319,14 @@ class LiveTargetCompilerRunner:
         def _test_crash(candidate: bytes) -> bool:
             if not candidate:
                 return False
-            rc, stderr, _ = cls.execute_live_target(
-                target, bin_path, candidate, timeout_seconds=3.0
-            )
-            return rc != 0 or "AddressSanitizer" in stderr or "SUMMARY:" in stderr
+            token = _SYMBOLIZE.set(False)
+            try:
+                rc, stderr, _ = cls.execute_live_target(
+                    target, bin_path, candidate, timeout_seconds=3.0
+                )
+            finally:
+                _SYMBOLIZE.reset(token)
+            return has_crash_evidence(rc, stderr)
 
         # Verify initial input reproduces crash
         if not _test_crash(raw_poc):

@@ -1,5 +1,7 @@
 """Unit tests for capa_tools response contracts, format enums, and structured errors."""
 
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,117 +26,73 @@ async def test_run_capa_invalid_output_format():
     assert "summary" in result.error.recovery_hint
 
 
-@pytest.mark.asyncio
-async def test_run_capa_detailed_format(tmp_path):
-    """Verify detailed format includes match locations and rule metadata."""
-    import sys
+@contextmanager
+def _fake_capa(tmp_path, rules, matches):
+    """Stand in for the capa engine. autospec keeps every call true to the real API."""
+    pytest.importorskip("capa")
+    import capa.capabilities.common
+    import capa.helpers
+    import capa.loader
+    import capa.rules
+    import capa.rules.cache  # noqa: F401
 
     fake_bin = tmp_path / "sample.exe"
     fake_bin.write_bytes(b"\x90" * 100)
-
-    mock_capa = MagicMock()
-    mock_loader = MagicMock()
-    mock_main = MagicMock()
-    mock_rules = MagicMock()
-
-    mock_capa.loader = mock_loader
-    mock_capa.main = mock_main
-    mock_capa.rules = mock_rules
-
-    mock_main.get_default_root.return_value = "/mock/rules"
-    mock_main.BACKEND_VIV = "vivisect"
-
-    mock_rule = MagicMock()
-    mock_rule.meta = {
-        "namespace": "anti-analysis/anti-debugging",
-        "description": "Check for debugger present",
-        "scope": "function",
-        "authors": ["flare-team"],
-        "examples": ["sample.exe"],
-    }
-
-    mock_rules.get_rules.return_value = ({"anti_dbg": mock_rule}, None)
-    mock_main.find_capabilities.return_value = ({"anti_dbg": [0x401000]}, {})
-
+    module = "reversecore_mcp.tools.analysis.capa_tools"
     with (
-        patch("reversecore_mcp.tools.analysis.capa_tools._is_capa_available", return_value=True),
+        patch(f"{module}.validate_file_path", return_value=fake_bin),
+        patch(f"{module}._rules_directory", return_value=tmp_path),
+        patch("capa.helpers.get_auto_format", autospec=True, return_value="pe"),
+        patch("capa.rules.get_rules", autospec=True, return_value=rules),
+        patch("capa.loader.get_extractor", autospec=True),
         patch(
-            "reversecore_mcp.tools.analysis.capa_tools.validate_file_path", return_value=fake_bin
-        ),
-        patch.dict(
-            sys.modules,
-            {
-                "capa": mock_capa,
-                "capa.loader": mock_loader,
-                "capa.main": mock_main,
-                "capa.rules": mock_rules,
-            },
+            "capa.capabilities.common.find_capabilities",
+            autospec=True,
+            return_value=SimpleNamespace(matches=matches),
         ),
     ):
-        result = await run_capa(str(fake_bin), output_format=CapaOutputFormat.DETAILED)
-        assert isinstance(result, ToolSuccess)
-        assert result.ok is True
-        assert len(result.data["capabilities"]) == 1
-        cap = result.data["capabilities"][0]
-        assert cap["name"] == "anti_dbg"
-        assert cap["matches"] == ["0x401000"]
-        assert cap["authors"] == ["flare-team"]
-        assert cap["examples"] == ["sample.exe"]
+        yield str(fake_bin)
+
+
+@pytest.mark.asyncio
+async def test_run_capa_detailed_format(tmp_path):
+    """Verify detailed format includes match locations and rule metadata."""
+    rule = MagicMock(
+        meta={
+            "namespace": "anti-analysis/anti-debugging",
+            "description": "Check for debugger present",
+            "scopes": {"static": "function"},
+            "authors": ["flare-team"],
+            "examples": ["sample.exe"],
+        }
+    )
+
+    with _fake_capa(tmp_path, {"anti_dbg": rule}, {"anti_dbg": [(0x401000, None)]}) as sample:
+        result = await run_capa(sample, output_format=CapaOutputFormat.DETAILED)
+
+    assert isinstance(result, ToolSuccess), result
+    assert result.ok is True
+    assert len(result.data["capabilities"]) == 1
+    cap = result.data["capabilities"][0]
+    assert cap["name"] == "anti_dbg"
+    assert cap["matches"] == ["0x401000"]
+    assert cap["authors"] == ["flare-team"]
+    assert cap["examples"] == ["sample.exe"]
 
 
 @pytest.mark.asyncio
 async def test_run_capa_quick_filtering(tmp_path):
     """Verify run_capa_quick returns only high-risk capabilities."""
-    import sys
-
-    fake_bin = tmp_path / "sample.exe"
-    fake_bin.write_bytes(b"\x90" * 100)
-
-    mock_capa = MagicMock()
-    mock_loader = MagicMock()
-    mock_main = MagicMock()
-    mock_rules = MagicMock()
-
-    mock_capa.loader = mock_loader
-    mock_capa.main = mock_main
-    mock_capa.rules = mock_rules
-
-    mock_main.get_default_root.return_value = "/mock/rules"
-    mock_main.BACKEND_VIV = "vivisect"
-
-    rule_high = MagicMock()
-    rule_high.meta = {
-        "namespace": "defense-evasion",
-        "description": "Bypass AV",
-        "scope": "function",
+    rules = {
+        "bypass": MagicMock(meta={"namespace": "defense-evasion", "description": "Bypass AV"}),
+        "read": MagicMock(meta={"namespace": "file-system", "description": "Read file"}),
     }
-    rule_benign = MagicMock()
-    rule_benign.meta = {
-        "namespace": "file-system",
-        "description": "Read file",
-        "scope": "function",
-    }
+    matches = {"bypass": [(0x401000, None)], "read": [(0x402000, None)]}
 
-    mock_rules.get_rules.return_value = ({"bypass": rule_high, "read": rule_benign}, None)
-    mock_main.find_capabilities.return_value = ({"bypass": ["m1"], "read": ["m2"]}, {})
+    with _fake_capa(tmp_path, rules, matches) as sample:
+        result = await run_capa_quick(sample)
 
-    with (
-        patch("reversecore_mcp.tools.analysis.capa_tools._is_capa_available", return_value=True),
-        patch(
-            "reversecore_mcp.tools.analysis.capa_tools.validate_file_path", return_value=fake_bin
-        ),
-        patch.dict(
-            sys.modules,
-            {
-                "capa": mock_capa,
-                "capa.loader": mock_loader,
-                "capa.main": mock_main,
-                "capa.rules": mock_rules,
-            },
-        ),
-    ):
-        result = await run_capa_quick(str(fake_bin))
-        assert isinstance(result, ToolSuccess)
-        assert result.ok is True
-        assert result.data["total_filtered"] == 1
-        assert result.data["high_risk_capabilities"][0]["name"] == "bypass"
+    assert isinstance(result, ToolSuccess), result
+    assert result.ok is True
+    assert result.data["total_filtered"] == 1
+    assert result.data["high_risk_capabilities"][0]["name"] == "bypass"

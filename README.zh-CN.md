@@ -20,8 +20,8 @@
 [![CI/CD](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml/badge.svg)](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-3800%2B%20passed-brightgreen)](#testing)
-[![Coverage](https://img.shields.io/badge/coverage-86%25-green)](#testing)
+[![Tests](https://img.shields.io/badge/tests-5100%2B%20passed-brightgreen)](#testing)
+[![Coverage](https://img.shields.io/badge/coverage-90%25-green)](#testing)
 [![FastMCP](https://img.shields.io/badge/FastMCP-3.4.11-purple)](https://github.com/jlowin/fastmcp)
 [![PyPI](https://img.shields.io/pypi/v/reversecore-mcp)](https://pypi.org/project/reversecore-mcp/)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-blue)](https://github.com/sjkim1127/Reversecore_MCP/pkgs/container/reversecore_mcp)
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/sjkim1127/Reversecore_MCP/main/inst
 npx skills add sjkim1127/Reversecore_MCP
 ```
 
-> 💡 **降低 92.0% 的 LLM 上下文 Token 开销：** 运行 `pipx run reversecore-mcp setup --tiered` 仅暴露 15 个高频核心安全工具 + 8 个领域专家子代理路由器，同时支持按需调用全部 196 个工具。
+> 💡 **降低 92.2% 的 LLM 上下文 Token 开销：** 运行 `pipx run reversecore-mcp setup --tiered` 仅暴露 15 个高频核心安全工具 + 8 个领域专家子代理路由器，同时支持按需调用全部 196 个工具。
 
 > 🧬 **相关项目：[Fission](https://github.com/fission-systems/Fission)。** Reversecore MCP 将现有分析引擎（radare2、r2ghidra、YARA、LIEF、Capstone 等）连接到 AI 智能体。同一作者的 Fission 是下一步：一个拥有自有引擎（SLEIGH 编译器、C 反编译器、p-code 模拟器和模糊测试器）的 Rust 二进制分析工具包，其 `verify` 命令会把反编译出的 C 与原始机器码并排运行来检验。每条命令都以带版本的 JSON 契约应答，`fission_cli mcp` 提供自己的 MCP 服务器。可以只用其中之一，也可以两者一起用。
 
@@ -168,7 +168,7 @@ npx skills add sjkim1127/Reversecore_MCP
 
 | 优化层 | 启用方式 | Token 节省效果与运行机制 |
 |---|---|---|
-| **1. Tiered Router 模式** | `REVERSECORE_PROFILE=tiered`<br>*(或 `reversecore-mcp setup --tiered`)* | **减少 92.0% 的提示词 Token 开销。** 仅暴露 15 个日常核心工具 + 3 个路由工具（`call_expert_agent`, `search_tools`, `execute_domain_tool`），通过 8 个领域专家子代理按需调度全部 196 个工具。 |
+| **1. Tiered Router 模式** | `REVERSECORE_PROFILE=tiered`<br>*(或 `reversecore-mcp setup --tiered`)* | **减少 92.2% 的提示词 Token 开销。** 仅暴露 15 个日常核心工具 + 3 个路由工具（`call_expert_agent`, `search_tools`, `execute_domain_tool`），通过 8 个领域专家子代理按需调度全部 196 个工具。 |
 | **2. Compact Schema 配置** | `REVERSECORE_SCHEMA_PROFILE=compact` | **`tools/list` 负载缩小约 65%。** 剥离冗长的文档示例、扁平化深层 `anyOf`/`oneOf` 联合类型并将 Schema 深度限制在 10 层以内（服务端 Pydantic 校验保持完整）。 |
 | **3. Summary-First Paging** | 调用 `r2_decompile`, `Radare2_disassemble*`, `Radare2_list_strings` 等时传入 `detail="summary"` | 返回紧凑的结构化摘要与 `evidence_id` 句柄（`ev_<12-hex>`）。随后可通过 `inspect_analysis_view(evidence_id, facet, offset, limit, filter_query)` 按需分页或过滤查询。 |
 | **4. 按需指南检索** | 内置工具：`search_guidance` & `read_guidance_section` | 无需在系统提示词中塞入数万字文档，代理仅在遇到特定目标时按需检索内置手册（如 `playbook:target-routing`, `playbook:go-rust-reversing`）。 |
@@ -182,12 +182,12 @@ npx skills add sjkim1127/Reversecore_MCP
 
 | 配置档案 (`REVERSECORE_PROFILE`) | 注册工具数 | Schema 大小 | 相比 Full 节省 Token | 推荐应用场景 |
 |---|:---:|:---:|:---:|---|
-| `tiered` | **18** | ~12.8 KB | **-92.0%** (~38,000 tokens) | ⚡ **日常交互式 AI 安全分析**（15 核心工具 + 8 领域子代理路由器） |
-| `full` | **196** | 161.2 KB | 基准 (0%) | 完整企业级逆向工程与安全套件 |
-| `vuln-research` | **141** | 109.0 KB | **-32.4%** (~13,400 tokens) | 模糊测试、ASan 崩溃分析、CVE 挖掘、漏洞利用研究 |
-| `static` | **135** | 103.4 KB | **-35.9%** (~14,800 tokens) | 反汇编、反编译 (r2ghidra)、LIEF、现代运行时静态分析 |
-| `malware` | **110** | 106.2 KB | **-34.1%** (~14,100 tokens) | 恶意软件分类、YARA 扫描、去混淆、反分析检测 |
-| `forensics` | **84** | 62.7 KB | **-61.1%** (~25,200 tokens) | 内存取证 (Volatility3)、网络流量分析 (Scapy)、磁盘取证 |
+| `tiered` | **18** | ~13.0 KB | **-92.2%** (~39,200 tokens) | ⚡ **日常交互式 AI 安全分析**（15 核心工具 + 8 领域子代理路由器） |
+| `full` | **196** | 166.2 KB | 基准 (0%) | 完整企业级逆向工程与安全套件 |
+| `vuln-research` | **141** | 112.7 KB | **-32.2%** (~13,700 tokens) | 模糊测试、ASan 崩溃分析、CVE 挖掘、漏洞利用研究 |
+| `static` | **135** | 106.9 KB | **-35.7%** (~15,200 tokens) | 反汇编、反编译 (r2ghidra)、LIEF、现代运行时静态分析 |
+| `malware` | **110** | 110.0 KB | **-33.8%** (~14,400 tokens) | 恶意软件分类、YARA 扫描、去混淆、反分析检测 |
+| `forensics` | **84** | 64.7 KB | **-61.1%** (~26,000 tokens) | 内存取证 (Volatility3)、网络流量分析 (Scapy)、磁盘取证 |
 
 ---
 

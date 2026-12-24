@@ -56,15 +56,28 @@ def test_comment_skipping(test_rules):
     code = """
 // strcpy(buf, input); - Inlined comment
 /* gets(stdin); */ - Block comment
-# strcpy is unsafe - preprocessor comment
+/* strcpy is unsafe
    * gets is bad
+   */
 strcpy(a, b); // Flagged line
 """
     scanner = RegexScanner()
     findings = scanner.scan(code, test_rules)
 
     assert len(findings) == 1
-    assert findings[0]["line"] == 6
+    assert findings[0]["line"] == 7
+
+
+def test_statements_that_only_look_like_comments_are_scanned(test_rules):
+    """In C, '#' starts a preprocessor directive and '*' a dereference."""
+    code = """
+#define COPY(d, s) strcpy(d, s)
+*out = strcpy(a, b);
+"""
+    scanner = RegexScanner()
+    findings = scanner.scan(code, test_rules)
+
+    assert [f["line"] for f in findings] == [2, 3]
 
 
 def test_malformed_regex_handling():

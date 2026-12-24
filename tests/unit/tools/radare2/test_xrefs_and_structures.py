@@ -166,8 +166,9 @@ class TestAnalyzeXrefs:
 
         result = await r2_analysis.analyze_xrefs(str(mocked_path), "main", "all")
 
-        # Should return success but with empty refs since it gracefully handles parse errors
-        assert result.status == "success"
+        # Unparsed output is not evidence that there are no cross-references
+        assert result.status == "error"
+        assert result.error_code == "XREF_ANALYSIS_ERROR"
 
 
 # Integration-style tests (will be skipped if radare2 not available)

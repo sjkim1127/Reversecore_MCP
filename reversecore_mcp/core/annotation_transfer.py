@@ -26,6 +26,7 @@ from typing import Any
 
 from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.logging_config import get_logger
+from reversecore_mcp.core.r2_helpers import r2_address
 from reversecore_mcp.core.security import validate_file_path
 
 logger = get_logger(__name__)
@@ -196,6 +197,7 @@ class CrossBinaryTransferEngine:
             cmd = ["r2", "-qc", "ij", str(path)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -224,6 +226,7 @@ class CrossBinaryTransferEngine:
             cmd = ["r2", "-qc", "aaa; aflj", str(path)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -240,7 +243,7 @@ class CrossBinaryTransferEngine:
 
             fingerprints: list[FunctionFingerprint] = []
             for f in funcs_data:
-                offset = f.get("offset")
+                offset = r2_address(f)
                 if offset is None:
                     continue
                 name = f.get("name", f"fcn.{offset:08x}")
@@ -287,6 +290,7 @@ class CrossBinaryTransferEngine:
             cmd = ["r2", "-qc", f"s {offset}; p8 {read_len}", str(path)]
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -299,26 +303,44 @@ class CrossBinaryTransferEngine:
         return ""
 
     async def _run_radiff2_graphdiff(self, path_a: Path, path_b: Path) -> list[dict[str, Any]]:
-        """Run radiff2 -A -C -j to obtain native function diffing if radiff2 exists."""
+        """Run radiff2 code diffing (``-C``) to obtain native function matches, if it exists.
+
+        The text table is read because radare2 5.x ignores ``-j`` together with ``-C``.
+
+        Args:
+            path_a: Source binary.
+            path_b: Target binary.
+
+        Returns:
+            One ``addr``, ``diff_addr``, ``dist`` and ``match`` record per paired function.
+        """
         if not shutil.which("radiff2"):
             return []
 
+        from reversecore_mcp.tools.analysis.diff_tools import (
+            _code_diff_command,
+            _parse_code_diff,
+        )
+
         try:
-            cmd = ["radiff2", "-A", "-C", "-j", str(path_a), str(path_b)]
+            cmd = _code_diff_command(path_a, path_b)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=self.timeout)
-            out_str = stdout.decode("utf-8", errors="replace").strip()
-            if not out_str:
-                return []
-            idx = out_str.find("[")
-            if idx != -1:
-                parsed = json.loads(out_str[idx:])
-                if isinstance(parsed, list):
-                    return [item for item in parsed if isinstance(item, dict)]
+            return [
+                {
+                    "addr": row["addr_a"],
+                    "diff_addr": row["addr_b"],
+                    "dist": row["ratio"],
+                    "match": row["status"],
+                }
+                for row in _parse_code_diff(stdout.decode("utf-8", errors="replace"))
+                if row["addr_b"] is not None
+            ]
         except Exception as exc:
             logger.debug(f"radiff2 graphdiff failed or timed out: {exc}")
         return []

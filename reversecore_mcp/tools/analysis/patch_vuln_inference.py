@@ -15,6 +15,7 @@ Pattern recognition approach:
 from __future__ import annotations
 
 import asyncio
+import difflib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,9 +31,17 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.r2_helpers import execute_r2_command as _execute_r2_command
 from reversecore_mcp.core.r2_helpers import parse_json_output as _parse_json_output
+from reversecore_mcp.core.r2_helpers import r2_address
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.core.validators import validate_address_format
+from reversecore_mcp.tools.analysis.diff_tools import (
+    _classify_code_diff,
+    _code_diff_command,
+    _files_identical,
+    _instruction_streams,
+    _parse_code_diff,
+)
 from reversecore_mcp.tools.common.patch_explainer import explain_patch
 
 logger = get_logger(__name__)
@@ -228,6 +237,29 @@ _DANGEROUS_APIS = frozenset(
     }
 )
 
+# Windows names of the same unbounded functions
+_API_ALIASES: dict[str, tuple[str, ...]] = {
+    "strcpy": ("lstrcpy[aw]?",),
+    "strcat": ("lstrcat[aw]?",),
+    "sprintf": ("wsprintf[aw]",),
+}
+
+
+def _import_pattern(api: str) -> re.Pattern[str]:
+    """Match an import of exactly this function ("gets" is not part of "fgets")."""
+    names = "|".join([rf"{api}(?:_chk)?", *_API_ALIASES.get(api, ())])
+    return re.compile(rf"(?<![a-z0-9])_*(?:{names})(?![a-z0-9_])")
+
+
+_API_PATTERNS = {api: _import_pattern(api) for api in _DANGEROUS_APIS}
+
+
+def _dangerous_imports(listing: str) -> set[str]:
+    """Return the dangerous APIs named in an import listing."""
+    lowered = listing.lower()
+    return {api for api, pattern in _API_PATTERNS.items() if pattern.search(lowered)}
+
+
 _SAFE_REPLACEMENTS: dict[str, str] = {
     "strcpy": "strncpy / strlcpy",
     "strcat": "strncat / strlcat",
@@ -364,25 +396,26 @@ def _get_exploitation_hint(pattern: PatchPattern) -> str:
 
 async def _get_function_metadata(
     binary_path: str,
-    func_name: str,
+    func_ref: str,
     timeout: int,
 ) -> dict[str, Any]:
     """Get basic block count and size for a function via radare2.
 
     Args:
         binary_path: Path to binary.
-        func_name: Function name.
+        func_ref: Function address or name.
         timeout: Command timeout.
 
     Returns:
-        Dict with 'size', 'nbbs' (block count), 'address'.
+        Dict with 'size', 'nbbs' (block count), 'address' and 'found'.
     """
     try:
         # Function names come from the analyzed binaries, so treat them as untrusted
-        validate_address_format(func_name, "func_name")
+        validate_address_format(func_ref, "func_name")
         output, _ = await _execute_r2_command(
             Path(binary_path),
-            [f"s {func_name}", "afij"],
+            # "@" fails visibly for unknown names; a bare seek would not move
+            [f"af @ {func_ref}", f"afij @ {func_ref}"],
             analysis_level="aa",
             max_output_size=1_000_000,
             base_timeout=timeout,
@@ -393,12 +426,13 @@ async def _get_function_metadata(
             return {
                 "size": info.get("size", 0),
                 "nbbs": info.get("nbbs", 0),
-                "address": info.get("offset", 0),
-                "name": info.get("name", func_name),
+                "address": r2_address(info, 0),
+                "name": info.get("name", func_ref),
+                "found": True,
             }
     except Exception as exc:
-        logger.debug("Could not get function info for %s: %s", func_name, exc)
-    return {"size": 0, "nbbs": 0, "address": 0, "name": func_name}
+        logger.debug("Could not get function info for %s: %s", func_ref, exc)
+    return {"size": 0, "nbbs": 0, "address": 0, "name": func_ref, "found": False}
 
 
 async def _get_disasm_diff(
@@ -406,24 +440,50 @@ async def _get_disasm_diff(
     path_a: str,
     path_b: str,
     timeout: int,
+    change: dict[str, Any] | None = None,
+    targets: tuple[dict[int, str], dict[int, str]] = ({}, {}),
 ) -> str:
-    """Get function-level disassembly diff between two binaries.
+    """Get the changed instructions of a function between two binaries.
 
     Args:
         func_name: Function to diff.
         path_a: Path to old binary.
         path_b: Path to new binary.
         timeout: Subprocess timeout.
+        change: Paired change entry holding both addresses and sizes.
+        targets: Labels for call targets in each binary (see diff_tools).
 
     Returns:
-        Raw diff output string.
+        Removed (-) and added (+) instructions, or "" if they cannot be read.
     """
+    if not change or not change.get("address_a"):
+        return ""
     try:
-        cmd = ["radiff2", "-g", func_name, path_a, path_b]
-        output, _ = await execute_subprocess_async(cmd, max_output_size=5_000_000, timeout=timeout)
-        return output
+        streams = await asyncio.gather(
+            _instruction_streams(
+                Path(path_a),
+                [(int(change["address_a"], 16), change["size_a"])],
+                targets[0],
+                timeout,
+            ),
+            _instruction_streams(
+                Path(path_b),
+                [(int(change["address_b"], 16), change["size_b"])],
+                targets[1],
+                timeout,
+            ),
+        )
+        old, new = streams[0][0], streams[1][0]
+        if old is None or new is None:
+            return ""
+        lines = difflib.unified_diff(old, new, lineterm="", n=0)
+        return "\n".join(
+            line
+            for line in lines
+            if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+        )
     except Exception as exc:
-        logger.debug("radiff2 function diff failed for %s: %s", func_name, exc)
+        logger.debug("Function diff failed for %s: %s", func_name, exc)
         return ""
 
 
@@ -475,12 +535,20 @@ async def analyze_patch_diff_auto(
     Returns:
         ToolResult containing:
         - ``similarity``: Float 0.0–1.0 overall binary similarity score.
-        - ``patch_verdict``: High-level assessment (SECURITY_PATCH / FEATURE_UPDATE / REFACTOR).
+        - ``patch_verdict``: ``IDENTICAL`` (same bytes), ``SECURITY_PATCH``,
+          ``SECURITY_HARDENING``, ``POSSIBLE_SECURITY_FIX``,
+          ``FEATURE_UPDATE_OR_REFACTOR`` (changed code was inspected and matched no
+          pattern), ``NOT_ASSESSED`` (``auto_infer_vuln=False``) or
+          ``UNDETERMINED`` (no changed code could be inspected).
         - ``vulnerability_candidates``: Ranked list of inferred vulnerability candidates.
         - ``top_vuln``: Highest-severity vulnerability candidate with exploitation hint.
         - ``changed_functions``: Per-function analysis with pattern matches.
         - ``dangerous_api_changes``: Dangerous APIs added or removed between versions.
+        - ``function_changes``: All changed functions, also when not analysed.
         - ``next_steps``: Prioritised researcher action items.
+
+        An error is returned if radiff2 compares no functions although the files
+        differ.
 
     Raises:
         ValidationError: If either binary path is invalid.
@@ -502,22 +570,30 @@ async def analyze_patch_diff_auto(
         await ctx.report_progress(5, 100)
 
     # ── Step 1: Compute overall similarity ──────────────────────────────────
+    similarity = 0.0
+    distance = None
     try:
         sim_cmd = ["radiff2", "-s", str(validated_old), str(validated_new)]
         sim_out, _ = await execute_subprocess_async(sim_cmd, max_output_size=1_000_000, timeout=60)
-        similarity = 0.0
         m = re.search(r"similarity:\s*([\d.]+)", sim_out)
         if m:
             similarity = float(m.group(1))
-    except Exception:
-        similarity = 0.0
+        d = re.search(r"distance:\s*(\d+)", sim_out)
+        if d:
+            distance = int(d.group(1))
+    except Exception as exc:
+        logger.debug("radiff2 similarity failed: %s", exc)
 
     if ctx:
         await ctx.info(f"   Similarity score: {similarity:.3f}")
         await ctx.report_progress(15, 100)
 
-    # Quick bail-out for identical binaries
-    if similarity > 0.999:
+    # Quick bail-out for identical binaries. The similarity score is rounded, so
+    # only equal bytes count.
+    identical = _files_identical(validated_old, validated_new)
+    if identical is None:
+        identical = similarity >= 1.0 and not distance
+    if identical:
         return success(
             {
                 "similarity": similarity,
@@ -525,6 +601,7 @@ async def analyze_patch_diff_auto(
                 "vulnerability_candidates": [],
                 "top_vuln": None,
                 "changed_functions": [],
+                "function_changes": [],
                 "dangerous_api_changes": {},
                 "next_steps": ["Binaries are identical — no patch to analyse."],
             }
@@ -532,63 +609,43 @@ async def analyze_patch_diff_auto(
 
     # ── Step 2: Enumerate changed functions ─────────────────────────────────
     try:
-        diff_cmd = ["radiff2", "-C", str(validated_old), str(validated_new)]
+        diff_cmd = _code_diff_command(validated_old, validated_new)
         diff_out, _ = await execute_subprocess_async(
             diff_cmd, max_output_size=10_000_000, timeout=min(timeout, 120)
         )
     except Exception as exc:
         return failure("DIFF_ERROR", f"radiff2 failed: {exc}")
 
+    rows = _parse_code_diff(diff_out)
+    if not rows:
+        return failure(
+            "DIFF_ERROR",
+            "radiff2 compared no functions although the files differ",
+            hint="The files may not be executables radare2 can analyze.",
+        )
+
     if ctx:
         await ctx.report_progress(30, 100)
 
-    # Parse changed function addresses from radiff2 -C output
-    # Format: "addr_a addr_b type name_a name_b [similarity]"
-    changed_funcs: list[dict[str, Any]] = []
-    addr_pattern = re.compile(r"(0x[0-9a-fA-F]+)\s+(0x[0-9a-fA-F]+)\s+(\w+)\s+(\S+)")
+    changes, byte_level = await _classify_code_diff(validated_old, validated_new, rows, timeout)
 
-    for line in diff_out.splitlines():
-        m = addr_pattern.search(line)
-        if m:
-            addr_a, addr_b, change_type, name = m.groups()
-            if change_type not in ("MATCH", "same"):
-                changed_funcs.append(
-                    {
-                        "addr_old": addr_a,
-                        "addr_new": addr_b,
-                        "change_type": change_type,
-                        "name": name,
-                    }
-                )
-
-    # If no structured output, try to extract function names heuristically
-    if not changed_funcs:
-        for line in diff_out.splitlines()[:200]:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                name_m = re.search(r"(sym\.\S+|fcn\.\S+|main|\w+_\w+)", line)
-                if name_m:
-                    changed_funcs.append(
-                        {
-                            "addr_old": "0x0",
-                            "addr_new": "0x0",
-                            "change_type": "modified",
-                            "name": name_m.group(1),
-                        }
-                    )
-
-    # Sort by "most changed first" (type != MATCH signals bigger changes)
-    # Deduplicate by name
-    seen_names: set[str] = set()
-    deduped: list[dict[str, Any]] = []
-    for cf in changed_funcs:
-        if cf["name"] not in seen_names:
-            seen_names.add(cf["name"])
-            deduped.append(cf)
-    changed_funcs = deduped[:top_functions]
+    # Least similar first; functions without a partner last (nothing to compare)
+    paired_changes = sorted(
+        (c for c in changes if c["type"] == "code_change"), key=lambda c: c["match_ratio"]
+    )
+    unpaired_changes = [
+        c for c in changes if c["type"] == "unpaired_function" and ".imp." not in c["function"]
+    ]
+    all_changed = paired_changes + unpaired_changes
+    changed_funcs = all_changed[:top_functions]
+    paired_rows = [row for row in rows if row["addr_b"] is not None]
+    call_targets = (
+        {row["addr_a"]: f"F{row['addr_b']:x}" for row in paired_rows},
+        {row["addr_b"]: f"F{row['addr_b']:x}" for row in paired_rows},
+    )
 
     if ctx:
-        await ctx.info(f"   Found {len(changed_funcs)} changed functions")
+        await ctx.info(f"   Found {len(all_changed)} changed functions")
         await ctx.report_progress(40, 100)
 
     # ── Step 3: Detect dangerous API changes ────────────────────────────────
@@ -602,12 +659,7 @@ async def analyze_patch_diff_auto(
                 max_output_size=1_000_000,
                 base_timeout=30,
             )
-            names: set[str] = set()
-            for ln in out.splitlines():
-                ln_lower = ln.lower()
-                for api in _DANGEROUS_APIS:
-                    if api in ln_lower:
-                        names.add(api)
+            names = _dangerous_imports(out)
             if names:
                 return names
         except Exception as exc:
@@ -618,13 +670,7 @@ async def analyze_patch_diff_auto(
             out, _ = await execute_subprocess_async(
                 ["rabin2", "-i", path], max_output_size=1_000_000, timeout=30
             )
-            names = set()
-            for ln in out.splitlines():
-                ln_lower = ln.lower()
-                for api in _DANGEROUS_APIS:
-                    if api in ln_lower:
-                        names.add(api)
-            return names
+            return _dangerous_imports(out)
         except Exception as exc:
             logger.debug("rabin2 import extraction failed for %s: %s", path, exc)
             return set()
@@ -657,19 +703,24 @@ async def analyze_patch_diff_auto(
 
     if auto_infer_vuln:
         for idx, func in enumerate(changed_funcs):
-            func_name = func["name"]
+            func_name = func["function"]
+            paired = func["type"] == "code_change"
 
             if ctx:
                 await ctx.info(f"   Analysing function {idx + 1}/{len(changed_funcs)}: {func_name}")
 
-            # Get size and block metadata for both versions
-            meta_old, meta_new = await asyncio.gather(
-                _get_function_metadata(str(validated_old), func_name, 30),
-                _get_function_metadata(str(validated_new), func_name, 30),
-            )
-
-            size_delta = meta_new["size"] - meta_old["size"]
-            block_delta = meta_new["nbbs"] - meta_old["nbbs"]
+            # Block counts for both versions. An unpaired function exists on one
+            # side only, and its address means something else in the other file.
+            size_delta = block_delta = 0
+            meta_old: dict[str, Any] = {"nbbs": None}
+            meta_new: dict[str, Any] = {"nbbs": None}
+            if paired:
+                meta_old, meta_new = await asyncio.gather(
+                    _get_function_metadata(str(validated_old), func["address_a"], 30),
+                    _get_function_metadata(str(validated_new), func["address_b"], 30),
+                )
+                size_delta = func["size_b"] - func["size_a"]
+                block_delta = meta_new["nbbs"] - meta_old["nbbs"]
 
             # Get disassembly diff for this function
             disasm_diff = await _get_disasm_diff(
@@ -677,6 +728,8 @@ async def analyze_patch_diff_auto(
                 str(validated_old),
                 str(validated_new),
                 timeout=30,
+                change=func,
+                targets=call_targets,
             )
 
             # Call semantic explain_patch for human-readable insights
@@ -702,11 +755,12 @@ async def analyze_patch_diff_auto(
 
             func_analysis: dict[str, Any] = {
                 "function": func_name,
-                "change_type": func.get("change_type", "modified"),
-                "addr_old": func.get("addr_old"),
-                "addr_new": func.get("addr_new"),
-                "size_old": meta_old["size"],
-                "size_new": meta_new["size"],
+                "change_type": func["type"],
+                "addr_old": func["address_a"],
+                "addr_new": func["address_b"],
+                "diff_available": bool(disasm_diff),
+                "size_old": func["size_a"],
+                "size_new": func["size_b"],
                 "size_delta": size_delta,
                 "block_count_old": meta_old["nbbs"],
                 "block_count_new": meta_new["nbbs"],
@@ -770,6 +824,10 @@ async def analyze_patch_diff_auto(
         patch_verdict = "SECURITY_HARDENING"
     elif unique_candidates:
         patch_verdict = "POSSIBLE_SECURITY_FIX"
+    elif not auto_infer_vuln:
+        patch_verdict = "NOT_ASSESSED"
+    elif not any(f["diff_available"] for f in analyzed_functions):
+        patch_verdict = "UNDETERMINED"
     else:
         patch_verdict = "FEATURE_UPDATE_OR_REFACTOR"
 
@@ -792,6 +850,15 @@ async def analyze_patch_diff_auto(
             f"[HIGH] Removed dangerous APIs: {', '.join(removed_apis)}. "
             "These functions in the OLD binary are primary exploit targets."
         )
+    if patch_verdict == "NOT_ASSESSED":
+        next_steps.append(
+            "[INFO] auto_infer_vuln=False: changed functions are listed, not assessed."
+        )
+    elif patch_verdict == "UNDETERMINED":
+        next_steps.append(
+            "[WARNING] No changed code could be inspected; this is not evidence that the "
+            "patch is harmless. Compare the binaries manually."
+        )
     next_steps.append(
         "[INFO] Run run_fuzzing_campaign() on the OLD binary with seeds crafted for "
         "the identified vulnerability class to find a working crash."
@@ -811,9 +878,11 @@ async def analyze_patch_diff_auto(
             "vulnerability_candidates": unique_candidates[:20],
             "top_vuln": unique_candidates[0] if unique_candidates else None,
             "changed_functions": analyzed_functions,
+            "function_changes": all_changed[:100],
             "dangerous_api_changes": dangerous_api_changes,
             "statistics": {
-                "functions_changed": len(changed_funcs),
+                "functions_changed": len(all_changed),
+                "byte_level_differences": len(byte_level),
                 "functions_analysed": len(analyzed_functions),
                 "candidates_found": len(unique_candidates),
                 "critical_candidates": critical_count,

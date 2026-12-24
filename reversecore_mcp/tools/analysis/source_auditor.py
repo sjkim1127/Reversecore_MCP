@@ -21,7 +21,6 @@ from reversecore_mcp.core.logging_config import get_logger
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.plugin import Plugin
 from reversecore_mcp.core.result import ToolResult, failure, success
-from reversecore_mcp.core.sast.python_ast_scanner import PythonASTScanner
 from reversecore_mcp.core.sast.regex_scanner import RegexScanner
 from reversecore_mcp.core.sast.rule_manager import rule_manager
 from reversecore_mcp.core.security import validate_file_path
@@ -98,13 +97,8 @@ async def audit_source_code(
     rules = rule_manager.get_rules_for_language(language)
     scan_findings = []
 
-    if language == "python":
-        # Try AST first, fallback to regex if syntax error
-        scan_findings = PythonASTScanner().scan(source_code, rules)
-        if not scan_findings:
-            scan_findings = RegexScanner().scan(source_code, rules)
-    else:
-        scan_findings = RegexScanner().scan(source_code, rules)
+    # Python "ast" rules are matched on the syntax tree, as words only if it cannot be parsed
+    scan_findings = RegexScanner().scan(source_code, rules)
 
     if language in {"c", "cpp"}:
         scan_findings.extend(_scan_c_index_bounds(source_code))
@@ -611,8 +605,8 @@ def _looks_like_function_signature(signature: str) -> bool:
     """Best-effort filter for C function definitions."""
     if not re.search(r"\w+\s*\([^;]*\)\s*\{", signature):
         return False
-    control_prefixes = ("if", "for", "while", "switch", "do", "else")
-    return not signature.lstrip().startswith(control_prefixes)
+    # Whole words only: "double f()" and "format_reply()" are functions.
+    return not re.match(r"(?:if|for|while|switch|do|else)\b", signature.lstrip())
 
 
 def _extract_c_function_name(signature: str) -> str:

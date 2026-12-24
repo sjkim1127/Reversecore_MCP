@@ -43,6 +43,29 @@ _GOPCLNTAB_MAGICS: dict[bytes, str] = {
     b"\xff\xff\xff\xf1\x00\x00": "Go 1.20+ Big-Endian",
 }
 
+# Marker that opens the .go.buildinfo blob of every Go 1.13+ binary
+_GO_BUILDINFO_MAGIC = b"\xff Go buildinf:"
+
+# Legacy Rust symbols end in a "17h<16 hex>E" disambiguator. Itanium C++ names
+# share the _ZN...E shape but not that suffix.
+_RUST_LEGACY_SYMBOL = re.compile(rb"_?_ZN[0-9a-zA-Z_\$\.]{1,512}?17h[0-9a-f]{16}E")
+
+
+def _find_pclntab_headers(data: bytes) -> list[dict[str, Any]]:
+    """Return the first valid pclntab header for each known magic."""
+    hits: list[dict[str, Any]] = []
+    for magic, version_desc in _GOPCLNTAB_MAGICS.items():
+        pos = data.find(magic)
+        while pos != -1 and pos + 7 < len(data):
+            # The two bytes after the padding are minLC and the pointer size.
+            min_lc, ptr_size = data[pos + 6], data[pos + 7]
+            if min_lc in (1, 2, 4) and ptr_size in (4, 8):
+                hits.append({"offset": hex(pos), "format": version_desc, "pointer_size": ptr_size})
+                break
+            pos = data.find(magic, pos + 1)
+    return hits
+
+
 # Rust escape sequences in legacy mangled names
 _RUST_ESCAPES: dict[str, str] = {
     "$LT$": "<",
@@ -137,6 +160,9 @@ async def inspect_go_rust_binary(
     - **Rust**: Detects `/rustc/<commit>/` compiler provenance, decodes `.dep-v0`
       (`cargo-auditable`) dependency graphs, extracts cargo crate versions, and demangles `_ZN...E` symbols.
 
+    Go is reported only when a pclntab header, build ID or buildinfo marker is present, and
+    `_ZN...E` symbols count as Rust only with the legacy `17h<hash>` suffix.
+
     Args:
         file_path: Path to the target binary file.
         detail: Output detail level ('summary' or 'full'). Default: 'summary'.
@@ -163,22 +189,15 @@ async def inspect_go_rust_binary(
         )
 
     # --- Go Detection & Recovery ---
-    pclntab_hits: list[dict[str, Any]] = []
-    for magic, version_desc in _GOPCLNTAB_MAGICS.items():
-        pos = data.find(magic)
-        if pos != -1:
-            ptr_size = data[pos + 7] if pos + 7 < len(data) else None
-            if ptr_size in (4, 8):
-                pclntab_hits.append(
-                    {
-                        "offset": hex(pos),
-                        "format": version_desc,
-                        "pointer_size": ptr_size,
-                    }
-                )
-                observations.append(
-                    f"Located Go pclntab header ({version_desc}, ptr_size={ptr_size}) at file offset {hex(pos)}."
-                )
+    pclntab_hits = _find_pclntab_headers(data)
+    for hit in pclntab_hits:
+        observations.append(
+            f"Located Go pclntab header ({hit['format']}, ptr_size={hit['pointer_size']}) "
+            f"at file offset {hit['offset']}."
+        )
+    has_buildinfo = _GO_BUILDINFO_MAGIC in data
+    if has_buildinfo:
+        observations.append("Found the Go buildinfo marker.")
 
     go_version_matches = sorted(
         {m.decode("ascii", errors="ignore") for m in re.findall(rb"go1\.\d+(?:\.\d+)?", data)}
@@ -315,10 +334,7 @@ async def inspect_go_rust_binary(
                 continue
 
     # Extract and demangle Rust mangled symbols (_ZN...E)
-    raw_rust_syms = {
-        m.decode("ascii", errors="ignore")
-        for m in re.findall(rb"_?_ZN[0-9a-zA-Z_\$]{6,160}E", data)
-    }
+    raw_rust_syms = {m.decode("ascii", errors="ignore") for m in _RUST_LEGACY_SYMBOL.findall(data)}
     demangled_rust_symbols: list[dict[str, str]] = []
     _rust_stdlib_crates = {
         "std",
@@ -370,10 +386,31 @@ async def inspect_go_rust_binary(
     )
 
     # Determine primary language classification
-    is_go = bool(pclntab_hits or go_build_id or go_version_matches or len(go_functions) >= 3)
+    go_evidence = [
+        label
+        for label, present in (
+            ("pclntab header", pclntab_hits),
+            ("Go build ID", go_build_id),
+            ("Go buildinfo", has_buildinfo),
+        )
+        if present
+    ]
+    is_go = bool(go_evidence)
     is_rust = bool(
         rustc_commits or rust_crates or len(demangled_rust_symbols) >= 3 or rust_panic_strings
     )
+
+    # Names like "main.cpp" and a stray "go1.x" look like Go metadata but occur
+    # in any program, so without real Go structures none of it is reported.
+    if not is_go:
+        if go_functions or go_types or go_version_matches:
+            residual_unknowns.append(
+                f"Go-like strings were seen ({len(go_functions)} function-like names, "
+                f"{len(go_version_matches)} version strings) but no pclntab, build ID or "
+                "buildinfo, so they were not classified as Go."
+            )
+        go_version_matches, go_functions, go_user_functions = [], [], []
+        go_types, go_modules, go_source_files = [], [], []
 
     if is_go and is_rust:
         detected_runtime = "go+rust (hybrid/cgo-ffi)"
@@ -383,7 +420,9 @@ async def inspect_go_rust_binary(
     elif is_go:
         detected_runtime = "go"
         inferences.append(
-            f"Binary is compiled with Go ({', '.join(go_version_matches[:2]) or 'version inferred from pclntab'})."
+            f"Binary is compiled with Go "
+            f"({', '.join(go_version_matches[:2]) or 'version not recovered'}; "
+            f"evidence: {', '.join(go_evidence)})."
         )
     elif is_rust:
         detected_runtime = "rust"

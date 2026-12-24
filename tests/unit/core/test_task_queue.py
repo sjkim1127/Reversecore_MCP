@@ -40,7 +40,7 @@ async def test_run_task_or_fallback_redis_disabled(patched_config):
 
 
 @pytest.mark.asyncio
-async def test_run_task_or_fallback_enqueue_and_await(patched_config):
+async def test_run_task_or_fallback_enqueues_only_async_calls(patched_config):
     mock_inner = AsyncMock(return_value=success("fallback result"))
 
     async def mock_fallback(*args, **kwargs):
@@ -58,7 +58,7 @@ async def test_run_task_or_fallback_enqueue_and_await(patched_config):
         new_callable=AsyncMock,
         return_value=mock_pool,
     ):
-        # 1. Sync mode (default) -> enqueues and waits for result
+        # 1. Sync mode (default) -> runs in-process, never waiting on a worker
         result = await run_task_or_fallback(
             "task_smart_decompile",
             mock_fallback,
@@ -66,13 +66,11 @@ async def test_run_task_or_fallback_enqueue_and_await(patched_config):
             "main",
         )
         assert result.status == "success"
-        assert result.data == "queued result"
-        mock_pool.enqueue_job.assert_called_once_with("task_smart_decompile", "dummy_file", "main")
-        mock_job.result.assert_called_once()
-        mock_inner.assert_not_called()
+        assert result.data == "fallback result"
+        mock_pool.enqueue_job.assert_not_called()
+        mock_inner.assert_called_once_with("dummy_file", "main", _bypass_queue=True)
 
         # 2. Async mode -> enqueues and returns job ID immediately
-        mock_pool.enqueue_job.reset_mock()
         result_async = await run_task_or_fallback(
             "task_smart_decompile",
             mock_fallback,
@@ -144,10 +142,14 @@ async def test_worker_proxy_handlers(patched_config):
         "reversecore_mcp.tools.malware.yara_tools.run_yara", new_callable=AsyncMock
     ) as mock_yara:
         mock_yara.return_value = success("yara matches")
-        res = await task_run_yara(None, "file.bin", "rules.yar", 300)
+        res = await task_run_yara(None, "file.bin", "rules.yar", "packer", 300)
         assert res.status == "success"
         mock_yara.assert_called_once_with(
-            file_path="file.bin", rule_file="rules.yar", timeout=300, _bypass_queue=True
+            file_path="file.bin",
+            rule_file="rules.yar",
+            category="packer",
+            timeout=300,
+            _bypass_queue=True,
         )
 
     # 3. task_run_strings
@@ -322,8 +324,8 @@ class TestIssue278RedisRetryAndBackoff:
         """Task execution falls back during outage and restores queued execution once reconnected."""
         from reversecore_mcp.core import task_queue
 
-        mock_job = AsyncMock()
-        mock_job.result.return_value = success("queued result")
+        mock_job = MagicMock()
+        mock_job.job_id = "recovered-job"
         mock_pool = AsyncMock()
         mock_pool.enqueue_job.return_value = mock_job
 
@@ -349,6 +351,7 @@ class TestIssue278RedisRetryAndBackoff:
                     mock_fallback,
                     "sample.bin",
                     "main",
+                    run_async=True,
                 )
                 assert res1.status == "success"
                 assert res1.data == "fallback result"
@@ -363,9 +366,10 @@ class TestIssue278RedisRetryAndBackoff:
                     mock_fallback,
                     "sample.bin",
                     "main",
+                    run_async=True,
                 )
                 assert res2.status == "success"
-                assert res2.data == "queued result"
+                assert res2.data["job_id"] == "recovered-job"
                 mock_inner.assert_not_called()
                 mock_pool.enqueue_job.assert_called_once_with(
                     "task_smart_decompile", "sample.bin", "main"

@@ -931,4 +931,6 @@ class TestGetReportTools:
         reset_report_tools()
         rt1 = get_report_tools(template_dir=tmp_path, output_dir=tmp_path)
         rt2 = get_report_tools(template_dir=tmp_path, output_dir=tmp_path)
+        # The MCP tools use this instance too: do not leave the empty template dir behind
+        reset_report_tools()
         assert rt1 is rt2

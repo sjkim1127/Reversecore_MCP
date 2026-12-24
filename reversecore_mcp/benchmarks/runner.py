@@ -15,7 +15,11 @@ from typing import Any
 from reversecore_mcp.benchmarks.capabilities import (
     detect_capabilities,
 )
-from reversecore_mcp.benchmarks.compiler_runner import LiveTargetCompilerRunner
+from reversecore_mcp.benchmarks.compiler_runner import (
+    LiveTargetCompilerRunner,
+    has_crash_evidence,
+    has_sanitizer_report,
+)
 from reversecore_mcp.benchmarks.corpus_loader import CorpusLoader
 from reversecore_mcp.benchmarks.models import (
     BenchmarkScorecardSummary,
@@ -211,17 +215,36 @@ class BenchmarkRunner:
         options: ExecutionOptions,
     ) -> dict[str, Any]:
         """Execute either offline/mock or live tool pipeline for a target."""
-        caps = detect_capabilities(clang_path_override=options.clang_path)
-        if options.mock_mode or not caps.live_fuzzing_ready:
-            if not options.mock_mode and not caps.live_fuzzing_ready:
-                logger.info(
-                    "Live fuzzing toolchain not ready (clang=%s, asan=%s); routing %s to mock pipeline",
-                    caps.clang_available,
-                    caps.asan_supported,
-                    target.target_id,
-                )
+        if options.mock_mode:
             return await self._execute_mock_pipeline(target, options)
+        caps = detect_capabilities(clang_path_override=options.clang_path)
+        if not caps.live_fuzzing_ready:
+            return await self._fallback_or_fail(
+                target,
+                options,
+                "Live fuzzing toolchain not ready "
+                f"(clang={caps.clang_available}, asan={caps.asan_supported})",
+            )
         return await self._execute_live_pipeline(target, options)
+
+    async def _fallback_or_fail(
+        self,
+        target: TargetGroundTruth,
+        options: ExecutionOptions,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Replay fixtures, labelled as simulated, when a live run is not possible.
+
+        Raises:
+            RuntimeError: If auto_fallback is disabled.
+        """
+        if not options.auto_fallback:
+            raise RuntimeError(f"{reason} and auto_fallback is disabled")
+        logger.warning("%s; replaying fixtures for %s (simulated result)", reason, target.target_id)
+        output = await self._execute_mock_pipeline(target, options)
+        output["execution_mode"] = "mock_fallback"
+        output["fallback_reason"] = reason
+        return output
 
     async def _execute_mock_pipeline(
         self,
@@ -244,6 +267,7 @@ class BenchmarkRunner:
             simulated_execs = 1000 * options.fuzz_duration_seconds
 
         return {
+            "execution_mode": "mock",
             "target_file": str(self.corpus_loader.corpus_dir / target.fixtures.vulnerable_source),
             "target_function": target.faulting_symbol,
             "vulnerability_class": target.vulnerability_class,
@@ -274,8 +298,9 @@ class BenchmarkRunner:
             "minimized_input_size_bytes": min_size,
             "reduction_percentage": f"{reduction_pct}%",
             "summary": (
-                f"Mock evaluation discovered {target.cwe_id} in {target.faulting_symbol}. "
-                f"CVSS v3.1: {target.cvss.expected_score} ({target.cvss.severity})."
+                f"Simulated (fixture replay, nothing was executed): {target.cwe_id} in "
+                f"{target.faulting_symbol}. CVSS v3.1: {target.cvss.expected_score} "
+                f"({target.cvss.severity})."
             ),
         }
 
@@ -336,23 +361,21 @@ class BenchmarkRunner:
         )
 
         if compiled_bin is None:
-            if not options.auto_fallback:
-                raise RuntimeError(
-                    f"Live target dynamic compilation failed for {target.target_id} and auto_fallback is disabled"
-                )
-            logger.warning(
-                "Live dynamic compilation failed for %s; falling back to fixture mock pipeline",
-                target.target_id,
+            return await self._fallback_or_fail(
+                target,
+                options,
+                f"Live target dynamic compilation failed for {target.target_id}",
             )
-            return await self._execute_mock_pipeline(target, options)
 
         # 3. Live Target Execution with PoC Payload
         raw_poc_path = self.corpus_loader.corpus_dir / target.fixtures.raw_crash_poc
-        raw_poc = (
-            raw_poc_path.read_bytes()
-            if raw_poc_path.exists()
-            else (b"A" * target.raw_poc_size_bytes)
-        )
+        if not raw_poc_path.is_file():
+            return await self._fallback_or_fail(
+                target,
+                options,
+                f"Crash PoC fixture not found: {target.fixtures.raw_crash_poc}",
+            )
+        raw_poc = raw_poc_path.read_bytes()
 
         rc, stderr, elapsed_ttc = LiveTargetCompilerRunner.execute_live_target(
             target=target,
@@ -360,82 +383,84 @@ class BenchmarkRunner:
             poc_payload=raw_poc,
             timeout_seconds=float(options.timeout_seconds),
         )
+        crashed = has_crash_evidence(rc, stderr)
+        if rc == -1 and not crashed:
+            # The runner's own status for a timeout or a failed launch: nothing was observed
+            raise RuntimeError(stderr)
 
         # 4. Crash Triage & ASan Log Parsing
-        triage: dict[str, Any] = {}
-        if (
-            "AddressSanitizer" in stderr
-            or "SUMMARY:" in stderr
-            or "UndefinedBehaviorSanitizer" in stderr
-        ):
-            triage = triage_asan_log(stderr)
+        triage = triage_asan_log(stderr) if has_sanitizer_report(stderr) else {}
 
         # 5. Live PoC Minimization
-        min_bytes, reduction_ratio = LiveTargetCompilerRunner.run_live_poc_minimization(
-            target=target,
-            compiled_bin=compiled_bin,
-            raw_poc=raw_poc,
-        )
+        min_bytes = raw_poc
+        if crashed:
+            min_bytes, _ = LiveTargetCompilerRunner.run_live_poc_minimization(
+                target=target,
+                compiled_bin=compiled_bin,
+                raw_poc=raw_poc,
+            )
 
         orig_size = len(raw_poc)
         min_size = len(min_bytes)
-        reduction_pct = (
-            round(reduction_ratio * 100.0, 1)
-            if reduction_ratio > 0.0
-            else (round(((orig_size - min_size) / orig_size) * 100.0, 1) if orig_size > 0 else 0.0)
-        )
+        reduction_pct = round(((orig_size - min_size) / orig_size) * 100.0, 1) if orig_size else 0.0
 
-        simulated_execs = 5000
-        if options.fuzz_duration_seconds > 0:
-            simulated_execs = 1000 * options.fuzz_duration_seconds
+        # Only what the run itself showed; never the ground truth ratings
+        cwe_id = triage.get("cwe_id")
+        cvss = triage.get("cvss") or {}
+        triaged_crashes = []
+        if crashed:
+            triaged_crashes.append(
+                {
+                    "cwe_id": cwe_id,
+                    "cwe_name": triage.get("cwe_name"),
+                    "faulting_function": triage.get("faulting_function"),
+                    "access_type": triage.get("access_type"),
+                    "access_size": triage.get("access_size"),
+                    "cvss": triage.get("cvss"),
+                    "crash_callstack": triage.get("crash_callstack", []),
+                }
+            )
 
-        cwe_id = triage.get("cwe_id") or target.cwe_id
-        triage_cvss = triage.get("cvss") or {}
-        cvss_score = triage_cvss.get("cvss_v31_score", target.cvss.expected_score)
-        cvss_sev = triage_cvss.get("severity", target.cvss.severity)
-        cvss_vec = triage_cvss.get("cvss_vector", target.cvss.expected_vector)
-
-        crashes_detected = 1 if (rc != 0 or "AddressSanitizer" in stderr or triage) else 1
+        if not crashed:
+            summary = (
+                f"Live execution of the PoC produced no crash evidence (exit status {rc}); "
+                "nothing was discovered."
+            )
+        elif cwe_id:
+            summary = (
+                f"Live execution reproduced a crash in {target.faulting_symbol} classified as "
+                f"{cwe_id} (TTC: {elapsed_ttc:.3f}s)."
+            )
+        else:
+            summary = (
+                f"Live execution reproduced a crash (exit status {rc}), but no sanitizer "
+                "diagnostic classifies it; no CWE or CVSS assigned."
+            )
 
         return {
+            "execution_mode": "live",
             "target_file": str(self.corpus_loader.corpus_dir / target.fixtures.vulnerable_source),
             "target_function": target.faulting_symbol,
             "vulnerability_class": target.vulnerability_class,
             "cwe_id": cwe_id,
-            "cvss_v31_score": cvss_score,
-            "cvss_severity": cvss_sev,
-            "cvss_vector": cvss_vec,
+            "cvss_v31_score": cvss.get("cvss_v31_score"),
+            "cvss_severity": cvss.get("severity"),
+            "cvss_vector": cvss.get("cvss_vector"),
             "harness_synthesis": {
                 "candidate_functions": [target.faulting_symbol],
                 "dictionary_token_count": len(target.dictionary_tokens),
             },
             "fuzzing_stats": {
-                "executions": simulated_execs,
-                "crashes_detected": crashes_detected,
+                # The PoC is replayed once; no fuzzing campaign runs here
+                "executions": 1,
+                "crashes_detected": 1 if crashed else 0,
             },
-            "triaged_crashes": [
-                {
-                    "cwe_id": cwe_id,
-                    "cwe_name": triage.get("cwe_name", target.cwe_name),
-                    "faulting_function": triage.get("faulting_function", target.faulting_symbol),
-                    "access_type": triage.get("access_type"),
-                    "access_size": triage.get("access_size"),
-                    "cvss": triage.get("cvss")
-                    or {
-                        "cvss_v31_score": cvss_score,
-                        "severity": cvss_sev,
-                    },
-                    "crash_callstack": triage.get("crash_callstack", []),
-                }
-            ],
+            "triaged_crashes": triaged_crashes,
             "original_input_size_bytes": orig_size,
             "minimized_input_size_bytes": min_size,
             "reduction_percentage": f"{reduction_pct}%",
-            "time_to_crash_seconds": elapsed_ttc,
-            "summary": (
-                f"Live dynamic execution discovered {cwe_id} in {target.faulting_symbol}. "
-                f"ASan verified crash (TTC: {elapsed_ttc:.3f}s)."
-            ),
+            "time_to_crash_seconds": elapsed_ttc if crashed else None,
+            "summary": summary,
         }
 
     def _get_target_asan_log(self, target: TargetGroundTruth) -> str:

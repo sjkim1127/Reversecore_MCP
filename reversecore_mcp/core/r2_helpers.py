@@ -13,6 +13,8 @@ Functions:
     - _execute_r2_command: Execute radare2 commands asynchronously
     - _extract_first_json: Extract JSON from noisy output
     - _parse_json_output: Parse JSON from command output
+    - seek_commands / split_seek_output: Seek to a symbol and detect failure
+    - maps_commands / split_maps_output / mapped_size: Check that memory is mapped
 """
 
 import hashlib
@@ -23,8 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from reversecore_mcp.core import json_utils as json
+from reversecore_mcp.core.exceptions import ToolExecutionError
 from reversecore_mcp.core.execution import execute_subprocess_async
 from reversecore_mcp.core.logging_config import get_logger
+from reversecore_mcp.core.result import ToolResult, failure
 
 logger = get_logger(__name__)
 
@@ -37,7 +41,20 @@ LARGE_FILE_MB = 200  # Files under this use 'aab' (minimal analysis)
 # OPTIMIZATION: Pre-compile patterns for better performance
 _ADDRESS_PREFIX_PATTERN = re.compile(r"(0x|sym\.|fcn\.)")
 _MERMAID_ESCAPE_CHARS = str.maketrans({'"': "'", "(": "[", ")": "]"})
-_R2_ANALYSIS_PATTERN = re.compile(r"\b(aaa|aa)\b")
+_R2_ANALYSIS_COMMANDS = frozenset({"aa", "aaa"})
+_LITERAL_ADDRESS_PATTERN = re.compile(
+    r"(?:0[xX][0-9a-fA-F]+|\d+)(?:[+-](?:0[xX][0-9a-fA-F]+|\d+))*\Z"
+)
+_LITERAL_TERM_PATTERN = re.compile(r"([+-]?)(0[xX][0-9a-fA-F]+|\d+)")
+
+# radare2 keeps the current offset when it cannot resolve the operand of "s".
+# Seeking here first makes that failure visible: no binary maps this address.
+SEEK_SENTINEL = 0xFFFFFFFFFFFFFFF1
+SEEK_MARKER = "RCMCP_SEEK"
+
+MAPS_MARKER = "RCMCP_MAPS"
+# "mem." maps are the ESIL stack that analysis or "aeim" adds, not file content.
+_EMULATION_MAP_PREFIX = "mem."
 
 
 def strip_address_prefixes(address: str) -> str:
@@ -53,6 +70,26 @@ def strip_address_prefixes(address: str) -> str:
         Address string with prefixes removed
     """
     return _ADDRESS_PREFIX_PATTERN.sub("", address)
+
+
+def r2_address(item: dict[str, Any], default: int | None = None) -> int | None:
+    """
+    Read the address of a radare2 JSON record.
+
+    radare2 6 renamed the ``offset`` key of functions and instructions to
+    ``addr``; radare2 5 still emits ``offset``.
+
+    Args:
+        item: A record from ``aflj``, ``pdfj``, ``pdj`` and similar commands
+        default: Value returned when the record carries no address
+
+    Returns:
+        The address, or ``default`` if the record has none
+    """
+    value = item.get("addr")
+    if value is None:
+        value = item.get("offset")
+    return default if value is None else value
 
 
 def escape_mermaid_chars(text: str) -> str:
@@ -167,10 +204,9 @@ def _get_adaptive_analysis_level_cached(
         return "aa"
     elif file_size_mb < LARGE_FILE_MB:
         # Large files: minimal analysis
-        logger.debug(
-            f"File {file_size_mb:.1f}MB > {MEDIUM_FILE_MB}MB, using 'aab' (minimal analysis)"
-        )
-        return "aab"
+        # "aa" is the lightest analysis that radare2 5.x and 6.x both accept
+        logger.debug(f"File {file_size_mb:.1f}MB > {MEDIUM_FILE_MB}MB, using 'aa'")
+        return "aa"
     else:
         # Very large files: no analysis to prevent timeout
         logger.warning(f"File {file_size_mb:.1f}MB > {LARGE_FILE_MB}MB, skipping analysis")
@@ -224,14 +260,184 @@ def build_r2_cmd(file_path: str, r2_commands: list[str], analysis_level: str = "
     # Apply adaptive analysis based on file size
     effective_level = get_adaptive_analysis_level(file_path, analysis_level)
 
-    # If no analysis requested/determined
-    if effective_level == "-n":
-        return base_cmd + ["-n"] + ["-c", ";".join(r2_commands), str(file_path)]
-
-    # Run with analysis
     # We use 'e scr.color=0' to ensure no color codes in output
-    combined_cmds = ["e scr.color=0", effective_level] + r2_commands
-    return base_cmd + ["-c", ";".join(combined_cmds), str(file_path)]
+    setup_cmds = ["e scr.color=0"]
+
+    # "-n" here means "do not analyse". It must not become radare2's own -n flag,
+    # which also skips loading headers, symbols and strings and leaves every info
+    # command empty and every virtual address unmapped.
+    if effective_level != "-n":
+        setup_cmds.append(effective_level)
+
+    return base_cmd + ["-c", ";".join(setup_cmds + r2_commands), str(file_path)]
+
+
+def analysis_is_skipped(file_path: str | Path) -> bool:
+    """Whether the file is too large for radare2 to analyse it.
+
+    Commands that depend on analysis (functions, cross-references, graphs) then
+    come back empty, which callers must not report as a finding.
+    """
+    return get_adaptive_analysis_level(file_path, "aaa") == "-n"
+
+
+def analysis_skipped_failure() -> ToolResult:
+    """Failure for a result that would need the analysis that was skipped."""
+    return failure(
+        "ANALYSIS_SKIPPED",
+        f"The file is at least {LARGE_FILE_MB} MB, so radare2 analysis is skipped "
+        "and this result cannot be computed.",
+        hint="Use information or disassembly-at-address commands (iI, iz, is, pd N @ address).",
+    )
+
+
+def is_literal_address(target: str) -> bool:
+    """Whether ``target`` is a number (with optional offsets) rather than a name."""
+    return _LITERAL_ADDRESS_PATTERN.match(target) is not None
+
+
+def seek_commands(target: str) -> list[str]:
+    """radare2 commands that seek to ``target`` and report where they ended up.
+
+    A plain ``s <unknown name>`` only logs an error and stays where it was, so
+    every following command silently operates on the entry point. Run these
+    first and pass the output to ``split_seek_output``.
+
+    Args:
+        target: Validated address or symbol name
+
+    Returns:
+        Commands to run before the commands that use the current offset
+    """
+    if is_literal_address(target):
+        return [f"s {target}"]
+    return [
+        f"s {SEEK_SENTINEL:#x}",
+        f"s {target}",
+        f"?e {SEEK_MARKER}",
+        "s",
+        f"?e {SEEK_MARKER}",
+    ]
+
+
+def split_seek_output(output: str, target: str) -> tuple[int | None, str]:
+    """Separate the result of ``seek_commands`` from the rest of the output.
+
+    Args:
+        output: Output of a radare2 run that started with ``seek_commands(target)``
+        target: The same target that was passed to ``seek_commands``
+
+    Returns:
+        Tuple of (resolved address, or None if the target does not exist;
+        output of the commands that followed the seek)
+
+    Raises:
+        ToolExecutionError: If the output carries no seek result, so it is
+            unknown what the following commands operated on.
+    """
+    if is_literal_address(target):
+        address = 0
+        for sign, term in _LITERAL_TERM_PATTERN.findall(target):
+            value = int(term, 16 if term[:2].lower() == "0x" else 10)
+            address += -value if sign == "-" else value
+        return address, output
+
+    parts = output.split(SEEK_MARKER, 2)
+    offset = parts[1].strip() if len(parts) == 3 else ""
+    if not _LITERAL_ADDRESS_PATTERN.match(offset):
+        raise ToolExecutionError(f"radare2 did not report whether '{target}' could be resolved")
+    resolved = int(offset, 16)
+    return (None if resolved == SEEK_SENTINEL else resolved), parts[2].lstrip("\r\n")
+
+
+def symbol_not_found(target: str, similar: list[str] | None = None) -> ToolResult:
+    """Failure for a name or expression that radare2 cannot resolve.
+
+    Args:
+        target: The name that was asked for
+        similar: Symbols with a resembling name, which may be other functions
+    """
+    hint = "List the known names with run_radare2 'afl' or 'is', or pass a hex address."
+    if similar:
+        hint = (
+            f"Similar names, which may be other functions: {', '.join(similar)}. "
+            "Pass one of them exactly if it is the one you mean."
+        )
+    return failure(
+        "SYMBOL_NOT_FOUND",
+        f"'{target}' does not resolve to an address in this binary.",
+        hint=hint,
+    )
+
+
+def maps_commands() -> list[str]:
+    """radare2 commands that list the memory maps, followed by a marker.
+
+    Pass the output to ``split_maps_output``.
+    """
+    return ["omj", f"?e {MAPS_MARKER}"]
+
+
+def split_maps_output(output: str) -> tuple[str, str]:
+    """Separate the result of ``maps_commands`` from the output that follows it.
+
+    Args:
+        output: Output of a radare2 run that continued with ``maps_commands()``
+
+    Returns:
+        Tuple of (map listing, output of the following commands)
+
+    Raises:
+        ToolExecutionError: If the output carries no map listing.
+    """
+    listing, marker, rest = output.partition(MAPS_MARKER)
+    if not marker:
+        raise ToolExecutionError("radare2 did not list its memory maps")
+    return listing, rest.lstrip("\r\n")
+
+
+def mapped_size(listing: str, address: int, size: int) -> int:
+    """Count how many of ``size`` bytes starting at ``address`` are mapped.
+
+    radare2 answers a read of unmapped memory with 0xff filler and no error, so
+    the range has to be checked before bytes are reported as the file's.
+
+    Args:
+        listing: Output of ``omj``
+        address: First address of the range
+        size: Length of the range in bytes
+
+    Returns:
+        Number of leading bytes of the range that are mapped (0 to ``size``)
+
+    Raises:
+        ToolExecutionError: If radare2 did not list its maps.
+    """
+    maps = safe_parse_json_output(listing)
+    if not isinstance(maps, list):
+        raise ToolExecutionError("radare2 did not list its memory maps")
+
+    # "to" is the last address of a map, not the one after it.
+    ranges = sorted(
+        (entry["from"], entry["to"] + 1)
+        for entry in maps
+        if not str(entry.get("name", "")).startswith(_EMULATION_MAP_PREFIX)
+    )
+    end = address
+    for start, stop in ranges:
+        if start > end:
+            break
+        end = max(end, stop)
+    return min(size, end - address)
+
+
+def unmapped_address(target: str, address: int) -> ToolResult:
+    """Failure for an address that the binary does not map."""
+    return failure(
+        "UNMAPPED_ADDRESS",
+        f"'{target}' ({address:#x}) is not fully mapped in this binary.",
+        hint="List the mapped ranges with run_radare2 'iS', or pass an address inside one.",
+    )
 
 
 # Global reference to r2_pool (lazy-loaded to avoid circular imports)
@@ -454,13 +660,17 @@ def remove_analysis_commands(command: str) -> str:
     """
     Remove explicit radare2 analysis commands (aaa, aa) from a command string.
 
+    Only whole commands are removed, so the same letters inside a symbol name or
+    a grep filter (``iz~aaa``) are left alone.
+
     Args:
         command: Radare2 command string
 
     Returns:
         Command string with analysis commands removed
     """
-    return _R2_ANALYSIS_PATTERN.sub("", command).strip(" ;")
+    kept = [part for part in command.split(";") if part.strip() not in _R2_ANALYSIS_COMMANDS]
+    return ";".join(kept).strip(" ;")
 
 
 # Legacy aliases for backward compatibility (deprecated)

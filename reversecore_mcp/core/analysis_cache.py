@@ -479,6 +479,10 @@ async def export_cache_by_hash(file_hash: str) -> dict:
 
     Reads from SQLite (as it is the persistent source of truth).
     Returns a dictionary of cache data that can be serialized to JSON.
+
+    Raises:
+        RuntimeError: If the cache cannot be read, which is not the same as having
+            no entries for the file.
     """
     exported_data: dict[str, Any] = {
         "file_hash": file_hash,
@@ -519,6 +523,7 @@ async def export_cache_by_hash(file_hash: str) -> dict:
             )
     except Exception as e:
         logger.error(f"Failed to export SQLite cache: {e}")
+        raise RuntimeError(f"Could not read the decompilation cache: {e}") from e
 
     return exported_data
 
@@ -539,11 +544,13 @@ async def import_cache_data(
         target_file: Optional local binary to verify against the pack hash.
         dry_run: If True, validate integrity and count without persisting to SQLite/Redis.
 
-    Returns the number of imported entries.
+    Returns the number of entries persisted to SQLite. Redis is warmed on a
+    best-effort basis and does not affect the count.
 
     Raises:
         ValueError: If the pack, an entry, a serialized result, or an optional
             target hash is invalid.
+        Exception: If the entries could not be written to the SQLite cache.
     """
     if not isinstance(cache_data, dict):
         raise ValueError("Cache data must be a JSON object")
@@ -628,42 +635,37 @@ async def import_cache_data(
         )
         return len(normalized_entries)
 
-    imported_count = 0
+    db_path = _init_sqlite_db()
+
+    def _write_all() -> None:
+        conn = _get_sqlite_conn(db_path)
+        try:
+            cursor = conn.cursor()
+            for func_addr, decompiler, data in normalized_entries:
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO decompilation_cache (file_hash, function_address, decompiler, status, data, created_at, provenance)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 'external_rcpack')
+                    """,
+                    (file_hash, func_addr, decompiler, "success", data),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    await asyncio.to_thread(_write_all)
+
+    # The rows are committed; Redis only speeds up later lookups
     client = get_redis_client()
-
-    try:
-        db_path = _init_sqlite_db()
-
-        def _write_all() -> None:
-            conn = _get_sqlite_conn(db_path)
-            try:
-                cursor = conn.cursor()
-                for func_addr, decompiler, data in normalized_entries:
-                    cursor.execute(
-                        """
-                        INSERT OR REPLACE INTO decompilation_cache (file_hash, function_address, decompiler, status, data, created_at, provenance)
-                        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 'external_rcpack')
-                        """,
-                        (file_hash, func_addr, decompiler, "success", data),
-                    )
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
-            finally:
-                conn.close()
-
-        await asyncio.to_thread(_write_all)
-
-        for func_addr, decompiler, data in normalized_entries:
-            # 2. Import to Redis
-            if client is not None:
+    if client is not None:
+        try:
+            for func_addr, decompiler, data in normalized_entries:
                 cache_key = f"ghidra:decompile:v2:{file_hash}:{func_addr}:{decompiler}"
                 await client.setex(cache_key, 3600, data)
+        except Exception as e:
+            logger.warning(f"Imported cache was saved, but Redis could not be updated: {e}")
 
-            imported_count += 1
-
-    except Exception as e:
-        logger.error(f"Failed to import cache data: {e}")
-
-    return imported_count
+    return len(normalized_entries)

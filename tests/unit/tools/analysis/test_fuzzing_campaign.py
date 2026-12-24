@@ -353,7 +353,7 @@ class TestRunFuzzingCampaign:
         mock_validate,
         tmp_path,
     ):
-        """Test if providing target_function_or_addr generates a harness and passes it to AFL++."""
+        """A generated harness is returned for completion instead of being fuzzed unfinished."""
         binary = tmp_path / "vuln"
         binary.write_bytes(b"\x7fELF")
         binary.chmod(0o755)
@@ -386,6 +386,8 @@ class TestRunFuzzingCampaign:
         kwargs = mock_gen_harness.call_args.kwargs
         assert kwargs["target_function_or_addr"] == "0x401000"
         assert kwargs["save_to_workspace"] is True
+        assert result.data["campaign_status"] == "NOT_RUN"
+        mock_afl_run.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_accepts_seed_corpus_directory(

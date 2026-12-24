@@ -1681,7 +1681,9 @@ lief==0.17.6 \
 limits==5.8.0 \
     --hash=sha256:ae1b008a43eb43073c3c579398bd4eb4c795de60952532dc24720ab45e1ac6b8 \
     --hash=sha256:c9e0d74aed837e8f6f50d1fcebcf5fd8130957287206bc3799adaee5092655da
-    # via slowapi
+    # via
+    #   reversecore-mcp (pyproject.toml)
+    #   slowapi
 lmdb==2.1.1 ; python_full_version >= '3.12' \
     --hash=sha256:0317062326ae2f66e3bbde6400907651ea58c27a250097511a28d13c467fa5f1 \
     --hash=sha256:06364b2637ea09a746a3e8dd07d0d94e082851263a68dd9c9e2f1054cdb8182b \
@@ -3060,9 +3062,9 @@ pypcode==4.0.0 ; python_full_version >= '3.12' \
     --hash=sha256:dd7c79b6e0547e09b5e35d30a3548e8604f829a376dabf0b44c722e57a6acb1f \
     --hash=sha256:e473230895117f683629f8dd64c630d68d4246b5bfce19e3b49b22d6f44ba266
     # via angr
-pypdf==6.21.4 \
-    --hash=sha256:33e4fb41ca352810eb4e9838aa0d82d6888a5f8bf682f43e99cce5faa666255c \
-    --hash=sha256:c8817e3f888d47a087872ded69812c1ef30cacb871d6e053e0c00bbaf0bc2163
+pypdf==7.4.2 \
+    --hash=sha256:50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7 \
+    --hash=sha256:f1051628b0743fbbb547b7d2a2cfac8a66dafd038605502b8a0f5fd815ce9f59
     # via
     #   reversecore-mcp (pyproject.toml)
     #   xhtml2pdf
@@ -4047,6 +4049,7 @@ tomli==2.4.1 \
     --hash=sha256:ff18e6a727ee0ab0388507b89d1bc6a22b138d1e2fa56d1ad494586d61d2eae9 \
     --hash=sha256:ff2983983d34813c1aeb0fa89091e76c3a22889ee83ab27c5eeb45100560c049
     # via
+    #   reversecore-mcp (pyproject.toml)
     #   bandit
     #   black
     #   build

@@ -156,6 +156,10 @@ li {
 """
 
 
+# Templates open with a comment that describes them, which is not part of the report
+_LEADING_COMMENT = re.compile(r"\A\s*<!--.*?-->[ \t]*\n?", re.DOTALL)
+
+
 def markdown_to_html(md_content: str, title: str = "Analysis Report") -> str:
     """
     Convert Markdown content into a styled HTML document.
@@ -173,7 +177,7 @@ def markdown_to_html(md_content: str, title: str = "Analysis Report") -> str:
     converter = markdown.Markdown(extensions=["extra", "sane_lists"])
     converter.preprocessors.deregister("html_block")
     converter.inlinePatterns.deregister("html")
-    html_body = converter.convert(md_content)
+    html_body = converter.convert(_LEADING_COMMENT.sub("", md_content))
 
     # Markdown-generated HTML is still untrusted (for example, links can use a
     # javascript: URL), so enforce a narrow output allowlist as a second guard.
@@ -289,6 +293,62 @@ def html_to_pdf(html_content: str, output_pdf_path: Path) -> bool:
         return False
 
 
+_IOC_BULLET = re.compile(r"^-\s+(.+)$")
+_CODE_LABELLED = re.compile(r"^`([^`]+)`:\s+(.+)$")  # - `type`: value
+_CODE_VALUE = re.compile(r"^`(.+)`$")  # - `value`
+# - Type: value. The space after the colon keeps "C:\..." and "http://..." whole.
+_LABELLED = re.compile(r"^(?:\*\*)?([A-Za-z][\w /-]*?)(?::\*\*|\*\*:|:)\s+(.+)$")
+_HASH_LABELLED = re.compile(r"^(MD5|SHA1|SHA256|SHA512|IMPHASH|SSDEEP):\s*(\S+)$", re.IGNORECASE)
+
+
+def _clean_ioc_text(text: str) -> str:
+    return text.strip().strip("`").strip("*")
+
+
+def _parse_ioc_bullet(item: str, heading: str | None) -> tuple[str, str] | None:
+    """Return (type, value) for one bullet, using the "### Type" heading it sits under."""
+    labelled = _CODE_LABELLED.match(item)
+    if labelled:
+        return _clean_ioc_text(labelled[1]), _clean_ioc_text(labelled[2])
+
+    wrapped = _CODE_VALUE.match(item)
+    value = wrapped[1].strip() if wrapped else item.strip()
+    if heading in (None, "hashes"):
+        hashed = _HASH_LABELLED.match(value)
+        if hashed:
+            return hashed[1].upper(), hashed[2]
+
+    if heading is None or not wrapped:
+        labelled = _LABELLED.match(value)
+        if labelled:
+            return _clean_ioc_text(labelled[1]), _clean_ioc_text(labelled[2])
+
+    if heading is None:
+        return ("unknown", value) if wrapped else None
+    return heading, value
+
+
+def _parse_ioc_bullets(section_content: str) -> list[dict[str, str]]:
+    """Read the bulleted IOCs of a report section, skipping fenced code blocks."""
+    iocs = []
+    heading = None
+    in_code_block = False
+    for line in section_content.splitlines():
+        line = line.strip()
+        if line.startswith("```"):
+            in_code_block = not in_code_block
+        elif in_code_block:
+            continue
+        elif line.startswith("###"):
+            heading = line.lstrip("#").strip().lower()
+        else:
+            bullet = _IOC_BULLET.match(line)
+            parsed = _parse_ioc_bullet(bullet[1], heading) if bullet else None
+            if parsed:
+                iocs.append({"type": parsed[0], "value": parsed[1]})
+    return iocs
+
+
 def markdown_to_json(md_content: str, report_id: str) -> dict[str, Any]:
     """
     Parse Markdown report content into a structured JSON/dict representation.
@@ -321,8 +381,9 @@ def markdown_to_json(md_content: str, report_id: str) -> dict[str, Any]:
     for key, value in metadata_matches:
         cleaned_key = key.strip().lower().replace(" ", "_")
         cleaned_value = re.sub(r"<[^>]+>", "", value.strip())  # remove any html tags
-        # Clean markdown bold/italic markers
-        cleaned_value = cleaned_value.replace("**", "").replace("_", "")
+        # Clean markdown bold/italic markers, but keep underscores that are part of the value
+        cleaned_value = cleaned_value.replace("**", "")
+        cleaned_value = re.sub(r"^_(.*)_$", r"\1", cleaned_value)
         data["metadata"][cleaned_key] = cleaned_value
 
     # Extract section-by-section based on Markdown headers (##)
@@ -350,16 +411,7 @@ def markdown_to_json(md_content: str, report_id: str) -> dict[str, Any]:
         # Parse common sections specifically
         if "ioc" in section_key or "indicator" in section_key:
             # Parse IOC items from bullet points or tables
-            iocs = []
-            # Extract bullet points: - `TYPE: VALUE` or - TYPE: VALUE
-            bullet_iocs = re.findall(
-                r"^-\s*(?:`?)([^`:\n]+)(?:`?):\s*(.+)$", section_content, re.MULTILINE
-            )
-            for ioc_type, ioc_val in bullet_iocs:
-                # Clean up markdown formatting in key/value
-                cleaned_type = ioc_type.strip().strip("`").strip("*")
-                cleaned_val = ioc_val.strip().strip("`").strip("*")
-                iocs.append({"type": cleaned_type, "value": cleaned_val})
+            iocs = _parse_ioc_bullets(section_content)
 
             # If no bullet points match, try table rows
             if not iocs:
@@ -419,6 +471,26 @@ def markdown_to_json(md_content: str, report_id: str) -> dict[str, Any]:
     return data
 
 
+def _report_cache_dir() -> Path:
+    """Directory that holds the converted copies of reports."""
+    return get_config().workspace / "tmp" / "report_cache"
+
+
+def report_copies(report_path: Path) -> list[Path]:
+    """Return the files derived from a Markdown report that exist on disk.
+
+    Args:
+        report_path: Path of the Markdown report.
+
+    Returns:
+        The JSON file stored next to it and its cached conversions.
+    """
+    cache_dir = _report_cache_dir()
+    candidates = [report_path.with_suffix(".json")]
+    candidates += [cache_dir / f"{report_path.stem}.{ext}" for ext in ("html", "pdf", "json")]
+    return [path for path in candidates if path.is_file() or path.is_symlink()]
+
+
 def convert_report(report_path: Path, output_format: str) -> Path:
     """
     Convert a Markdown report to the specified format and save it in a cache/temp directory.
@@ -445,11 +517,7 @@ def convert_report(report_path: Path, output_format: str) -> Path:
 
     report_id = report_path.stem
 
-    # Setup cache directory in workspace/tmp/report_cache
-    from reversecore_mcp.core.config import get_config
-
-    settings = get_config()
-    cache_dir = settings.workspace / "tmp" / "report_cache"
+    cache_dir = _report_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     if output_format == "html":

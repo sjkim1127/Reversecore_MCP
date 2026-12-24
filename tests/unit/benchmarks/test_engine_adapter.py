@@ -42,24 +42,24 @@ async def test_mock_engine_adapter(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_fission_engine_adapter_preview(tmp_path: Path) -> None:
-    """Test FissionEngineAdapter transition preview mode when Fission binary is absent."""
+async def test_fission_engine_adapter_without_fission(tmp_path: Path) -> None:
+    """Without the Fission binary there is nothing to report, only an error."""
     dummy_bin = tmp_path / "sample.bin"
     dummy_bin.write_bytes(b"\x7fELF" + b"\x00" * 60)
 
-    adapter = FissionEngineAdapter(fission_bin_path=None)
+    with patch("reversecore_mcp.benchmarks.engine_adapter.shutil.which", return_value=None):
+        adapter = FissionEngineAdapter(fission_bin_path=None)
     assert adapter.name == "fission"
+    assert await adapter.is_available() is False
 
     result = await adapter.analyze(dummy_bin, expected_symbols=["main", "target_func"])
     assert result.engine_name == "fission"
-    assert result.entry_point_found is True
-    assert result.functions_count > 0
-    assert result.symbols_recovery_rate_pct == 100.0
+    assert "not found" in (result.error_message or "")
+    assert result.entry_point_found is False
+    assert result.functions_count == 0
+    assert result.symbols_recovery_rate_pct == 0.0
 
-    decomp = await adapter.decompile_function(dummy_bin, "main")
-    assert decomp is not None
-    assert "Fission Decompiler Preview" in decomp
-    assert "void main()" in decomp
+    assert await adapter.decompile_function(dummy_bin, "main") is None
 
 
 @pytest.mark.unit

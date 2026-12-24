@@ -58,8 +58,8 @@ class TestVulnerabilityTriageMode:
 
     def test_remediation_and_tool_commands(self):
         prompt = vulnerability_triage_mode()
-        assert "triage_asan_log" in prompt
-        assert "minimize_poc_file" in prompt
+        assert "cve_triage_crash" in prompt
+        assert "cve_minimize_poc" in prompt
         assert "Remediation" in prompt
 
 

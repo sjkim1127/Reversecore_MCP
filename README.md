@@ -20,8 +20,8 @@
 [![CI/CD](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml/badge.svg)](https://github.com/sjkim1127/Reversecore_MCP/actions/workflows/main.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-3800%2B%20passed-brightgreen)](#testing)
-[![Coverage](https://img.shields.io/badge/coverage-86%25-green)](#testing)
+[![Tests](https://img.shields.io/badge/tests-5100%2B%20passed-brightgreen)](#testing)
+[![Coverage](https://img.shields.io/badge/coverage-90%25-green)](#testing)
 [![FastMCP](https://img.shields.io/badge/FastMCP-3.4.11-purple)](https://github.com/jlowin/fastmcp)
 [![PyPI](https://img.shields.io/pypi/v/reversecore-mcp)](https://pypi.org/project/reversecore-mcp/)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io-blue)](https://github.com/sjkim1127/Reversecore_MCP/pkgs/container/reversecore_mcp)
@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/sjkim1127/Reversecore_MCP/main/inst
 npx skills add sjkim1127/Reversecore_MCP
 ```
 
-> 💡 **Reduce LLM context token usage by 92.0%:** Run `pipx run reversecore-mcp setup --tiered` to expose 15 core security tools + 8 domain sub-agents while keeping all 196 tools callable on demand.
+> 💡 **Reduce LLM context token usage by 92.2%:** Run `pipx run reversecore-mcp setup --tiered` to expose 15 core security tools + 8 domain sub-agents while keeping all 196 tools callable on demand.
 
 > 🧬 **Related project: [Fission](https://github.com/fission-systems/Fission).** Reversecore MCP connects existing engines (radare2, r2ghidra, YARA, LIEF, Capstone and more) to AI agents. Fission, by the same author, is the next step: a Rust binary analysis toolkit with its own engine (a SLEIGH compiler, a decompiler to C, a p-code emulator and a fuzzer) and a `verify` command that checks decompiled C by running it next to the original machine code. Every command answers in a versioned JSON contract, and `fission_cli mcp` is its own MCP server. Use either one, or both.
 
@@ -216,7 +216,7 @@ Large reverse-engineering MCP servers often suffer from **context window bloat**
 
 | Optimization Layer | How to Enable | Context Savings & Behavior |
 |---|---|---|
-| **1. Tiered Router Mode** | `REVERSECORE_PROFILE=tiered`<br>*(or `reversecore-mcp setup --tiered`)* | **-92.0% prompt token overhead.** Exposes 15 daily core tools + 3 router tools (`call_expert_agent`, `search_tools`, `execute_domain_tool`) backed by 8 domain sub-agents (`vulnerability_hunter`, `forensics`, `malware_analyst`, `deobfuscator`, `symbolic_engine`, `diff_analyst`, `source_auditor`, `modern_runtime`). |
+| **1. Tiered Router Mode** | `REVERSECORE_PROFILE=tiered`<br>*(or `reversecore-mcp setup --tiered`)* | **-92.2% prompt token overhead.** Exposes 15 daily core tools + 3 router tools (`call_expert_agent`, `search_tools`, `execute_domain_tool`) backed by 8 domain sub-agents (`vulnerability_hunter`, `forensics`, `malware_analyst`, `deobfuscator`, `symbolic_engine`, `diff_analyst`, `source_auditor`, `modern_runtime`). |
 | **2. Compact Schema Profile** | `REVERSECORE_SCHEMA_PROFILE=compact` | **~65% smaller `tools/list` payload.** Strips verbose docstring examples, flattens deep `anyOf`/`oneOf` unions, and caps JSON Schema depth at 10 while retaining full server-side Pydantic validation. |
 | **3. Summary-First Paging** | Pass `detail="summary"` to `r2_decompile`, `Radare2_disassemble*`, `Radare2_list_strings`, `memory_extract_strings` | Returns a compact structural digest + an `evidence_id` handle (`ev_<12-hex>`). Call `inspect_analysis_view(evidence_id, facet, offset, limit, filter_query)` to paginate or filter lines/strings/functions on demand. |
 | **4. On-Demand Guidance** | Built-in tools: `search_guidance` & `read_guidance_section` | Instead of stuffing 20,000 words of manuals into the system prompt, the agent queries built-in reversing playbooks (`playbook:target-routing`, `playbook:go-rust-reversing`, `playbook:electron-asar`, `playbook:unity-il2cpp`, `playbook:epistemological-discipline`) only when needed. |
@@ -227,7 +227,7 @@ Large reverse-engineering MCP servers often suffer from **context window bloat**
 
 ```
 AI Client (Claude / Cursor / any MCP-compatible client)
-        │  MCP Protocol (stdio or HTTP/SSE)
+        │  MCP Protocol (stdio or Streamable HTTP)
         ▼
 ┌──────────────────────────────────────────────────────┐
 │                   FastMCP 3.4.11 Server              │
@@ -311,12 +311,12 @@ Every tool returns a structured `ToolResult` — either a `ToolSuccess` with typ
 
 | Profile | Registered Tools | Schema Size | LLM Context Saving vs Full | Recommended Domain |
 |---|:---:|:---:|:---:|---|
-| `tiered` | **18** | ~12.8 KB | **-92.0%** (~38,000 tokens) | ⚡ **Daily interactive AI pair programming** (15 core tools + 3 sub-agent router tools accessing all 196 tools on demand) |
-| `full` | **196** | 161.2 KB | Baseline (0%) | Complete enterprise reverse engineering suite |
-| `vuln-research` | **141** | 109.0 KB | **-32.4%** (~13,400 tokens) | Fuzzing, ASan crash triage, CVE hunting, exploit research |
-| `static` | **135** | 103.4 KB | **-35.9%** (~14,800 tokens) | Disassembly, decompilation (r2ghidra), LIEF, modern runtimes, static triage |
-| `malware` | **110** | 106.2 KB | **-34.1%** (~14,100 tokens) | Threat triage, YARA scanning, deobfuscation, anti-analysis |
-| `forensics` | **84** | 62.7 KB | **-61.1%** (~25,200 tokens) | Memory forensics (Volatility3), network PCAP (Scapy), disk |
+| `tiered` | **18** | ~13.0 KB | **-92.2%** (~39,200 tokens) | ⚡ **Daily interactive AI pair programming** (15 core tools + 3 sub-agent router tools accessing all 196 tools on demand) |
+| `full` | **196** | 166.2 KB | Baseline (0%) | Complete enterprise reverse engineering suite |
+| `vuln-research` | **141** | 112.7 KB | **-32.2%** (~13,700 tokens) | Fuzzing, ASan crash triage, CVE hunting, exploit research |
+| `static` | **135** | 106.9 KB | **-35.7%** (~15,200 tokens) | Disassembly, decompilation (r2ghidra), LIEF, modern runtimes, static triage |
+| `malware` | **110** | 110.0 KB | **-33.8%** (~14,400 tokens) | Threat triage, YARA scanning, deobfuscation, anti-analysis |
+| `forensics` | **84** | 64.7 KB | **-61.1%** (~26,000 tokens) | Memory forensics (Volatility3), network PCAP (Scapy), disk |
 
 ### ⚡ Tiered Tools & Multi-Agent Architecture (`REVERSECORE_PROFILE=tiered`)
 
@@ -750,19 +750,24 @@ If you have the container running via Docker Compose, this mode channels stdio d
 
 ---
 
-### 🌐 Option 2: SSE HTTP Mode
+### 🌐 Option 2: Streamable HTTP Mode
 
-For network-based streaming (Server-Sent Events):
+For a server running with `MCP_TRANSPORT=http` (the Docker Compose services do). The endpoint is `/mcp/`, including the trailing slash:
 
 ```json
 {
   "mcpServers": {
     "Reversecore_MCP": {
-      "url": "http://localhost:8000/mcp/sse"
+      "url": "http://localhost:8000/mcp/",
+      "headers": {
+        "X-API-Key": "YOUR_MCP_API_KEY"
+      }
     }
   }
 }
 ```
+
+The key must match the server's `MCP_API_KEY`. With Docker it is required: without one, the container accepts MCP requests only from its own loopback interface, so requests through the published port get `403`. For example, `MCP_API_KEY="$(openssl rand -hex 32)" docker compose --profile x86 up -d`. A server started with `python server.py` and no key listens on `127.0.0.1` only, and `headers` can be omitted.
 
 ---
 
@@ -849,13 +854,13 @@ Runs a fresh, isolated container for every session:
 
 ## Configuration
 
-All settings can be provided via environment variables or a `.env` file (see [`.env.example`](.env.example)). Settings are managed via Pydantic BaseSettings with the `REVERSECORE_` prefix.
+Settings are provided as environment variables (see [`.env.example`](.env.example)). Most are managed by Pydantic BaseSettings and can also be put in a `.env` file; `ALLOWED_ORIGINS`, `REVERSECORE_RATE_LIMIT_STRICT`, `REVERSECORE_CAPA_*` and `REPORT_*` are read from the process environment only. See the [configuration guide](docs/getting-started/configuration.md).
 
 ### Core Settings
 
 | Variable | Default | Description |
 |---|---|---|
-| `MCP_TRANSPORT` | `stdio` | Transport mode: `stdio` or `http` |
+| `MCP_TRANSPORT` | `stdio` | Transport mode: `stdio`, `http` (same as `streamable-http`) or `sse` (legacy), in lower case |
 | `REVERSECORE_WORKSPACE` | `./` (cwd) | Analysis workspace directory |
 | `REVERSECORE_READ_DIRS` | `""` | Comma-separated list of additional read-only directories |
 | `REVERSECORE_STRICT_PATHS` | `false` | Raise errors for missing paths instead of warnings |
@@ -871,9 +876,23 @@ All settings can be provided via environment variables or a `.env` file (see [`.
 | `MCP_HOST` | `0.0.0.0` | Host interface to bind (auto-overrides to `127.0.0.1` if no API key) |
 | `MCP_PORT` | `8000` | Port for HTTP server |
 | `MCP_API_KEY` | *(unset)* | API key for HTTP authentication (`X-API-Key` or `Authorization: Bearer`) |
-| `REVERSECORE_RATE_LIMIT` | `60` | Max requests per minute (HTTP mode only, via slowapi) |
+| `MCP_ALLOWED_HOSTS` | `""` | Extra `Host` header names accepted when no API key is set (`*` disables the check) |
+| `REVERSECORE_RATE_LIMIT` | `60` | Max requests per minute per client outside `/mcp` (needs the `http` extra) |
+| `REVERSECORE_MCP_RATE_LIMIT` | 10 x rate limit | Max requests per minute per client for `/mcp` |
+| `REVERSECORE_RATE_LIMIT_STRICT` | `false` | Refuse to start if rate limiting is unavailable |
 | `MAX_UPLOAD_SIZE` | `100000000` | Maximum upload size (100 MB default) |
 | `FILE_RETENTION_MINUTES` | `1440` | Retention period for uploaded files (24h default) |
+
+HTTP mode has no `/docs` or `/redoc` page; the API schema is served at `/openapi.json`.
+
+### CAPA Settings
+
+`run_capa` needs a [capa-rules](https://github.com/mandiant/capa-rules) checkout matching the installed capa version. Neither the Python package nor the Docker image ships rules ([setup](docs/getting-started/configuration.md#capa-rules-run_capa-run_capa_quick)).
+
+| Variable | Default | Description |
+|---|---|---|
+| `REVERSECORE_CAPA_RULES_PATH` | *(unset)* | Directory of capa rules |
+| `REVERSECORE_CAPA_SIGNATURES_PATH` | *(unset)* | Optional FLIRT signature file or directory |
 
 ### Radare2 Settings
 
@@ -944,7 +963,7 @@ Security is implemented as defense-in-depth, with protections at multiple layers
 | **Timing-attack-safe auth** | `secrets.compare_digest()` for API key comparison (`web/auth.py`) |
 | **Restricted auth vectors** | Only `X-API-Key` and `Authorization: Bearer` headers accepted; no query params or cookies |
 | **Loopback-only fallback** | Without `MCP_API_KEY`, HTTP access restricted to `127.0.0.1` (`web/middleware.py`) |
-| **Rate limiting** | Configurable per-minute limits via slowapi |
+| **Rate limiting** | Configurable per-minute, per-client limits (`web/middleware.py`, `http` extra) |
 | **Security headers** | HSTS, X-Content-Type-Options, X-Frame-Options, CSP on all HTTP responses (`web/middleware.py`) |
 | **Minimized `/health`** | Public endpoint returns only `{"status": "alive"}`; details behind authentication (`web/endpoints.py`) |
 
@@ -1012,8 +1031,8 @@ pytest tests/ -m benchmark -v
 ```
 
 **Test status:**
-- ✅ **3,800+ unit tests** passing across Python 3.10 / 3.11 / 3.12
-- 📊 **86% code coverage** (85% minimum enforced in CI)
+- ✅ **5,100+ unit tests** passing across Python 3.10 / 3.11 / 3.12
+- 📊 **90% code coverage** (85% minimum enforced in CI)
 - 🔒 Zero Bandit findings
 - ⚡ Fully async test suite via `pytest-asyncio`
 
@@ -1032,7 +1051,7 @@ pytest tests/ -m benchmark -v
 ```bash
 ruff check reversecore_mcp/      # Lint (E, W, F, I, B, C4, UP rules)
 ruff format reversecore_mcp/     # Format
-mypy reversecore_mcp/            # Type check (0 errors across 197 files)
+mypy reversecore_mcp/            # Type check (0 errors across 201 files)
 bandit -r reversecore_mcp/       # Security scan (all severities)
 pip-audit                        # Dependency CVE scan
 ```
@@ -1061,7 +1080,7 @@ Every push to `main` triggers 11 pipeline jobs. All must pass before deployment.
    ├─ Gitleaks (secret scan)         ├─ pytest 3.10 --cov-fail-under=80
    ├─ Hadolint (Dockerfile lint)     ├─ pytest 3.11 --cov-fail-under=80
    ├─ Ruff check + format            └─ pytest 3.12 --cov-fail-under=80
-   ├─ Mypy type check (197 files)
+   ├─ Mypy type check (201 files)
    ├─ Bandit (all severities)      Wheel Smoke Test
    ├─ pip-audit (no CVEs)            └─ Build wheel → install in /tmp
    └─ Security boundary tests            → verify plugin discovery
@@ -1285,7 +1304,7 @@ reversecore_mcp/
 
 ```
 tests/
-├── unit/                          # 3,800+ unit tests
+├── unit/                          # 5,100+ unit tests
 ├── integration/                   # Docker-based integration tests
 ├── fixtures/                      # Test binaries, YARA rules, sample data
 └── conftest.py                    # Shared pytest fixtures
@@ -1753,7 +1772,7 @@ No. The r2ghidra plugin embeds the Ghidra decompiler engine directly inside Rada
 <details>
 <summary><b>What MCP clients are supported?</b></summary>
 
-Any client that implements the [Model Context Protocol](https://modelcontextprotocol.io/) specification. Tested with: Claude Desktop, Cursor, Windsurf, and Google Antigravity. The server supports both stdio and HTTP/SSE transports.
+Any client that implements the [Model Context Protocol](https://modelcontextprotocol.io/) specification. Tested with: Claude Desktop, Cursor, Windsurf, and Google Antigravity. The server supports both stdio and Streamable HTTP transports.
 </details>
 
 <details>

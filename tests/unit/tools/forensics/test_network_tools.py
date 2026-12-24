@@ -717,52 +717,28 @@ async def test_pcap_extract_c2_threshold_validation(tmp_pcap):
 @pytest.mark.asyncio
 async def test_pcap_reconstruct_stream_success(tmp_pcap):
     """Happy path: TCP stream reconstructed correctly."""
-    packets = []
+    scapy = pytest.importorskip("scapy.all")
 
-    # Non IP packet
-    pkt_non = MagicMock()
-    pkt_non.haslayer = lambda lyr: lyr == "ARP"
-    packets.append(pkt_non)
-
-    # Helper to build mock TCP packet with Raw payload
-    def build_mock_tcp(src_ip, dst_ip, sport, dport, sequence, payload_bytes):
-        pkt = MagicMock()
-        pkt.haslayer = lambda lyr: lyr in ("IP", "TCP", "Raw")
-
-        ip = MagicMock()
-        ip.src = src_ip
-        ip.dst = dst_ip
-
-        tcp = MagicMock()
-        tcp.sport = sport
-        tcp.dport = dport
-        tcp.seq = sequence
-        tcp.flags = 0x10
-
-        raw = MagicMock()
-        raw.load = payload_bytes
-
-        pkt.__getitem__.side_effect = lambda key: (
-            ip if key == "IP" else tcp if key == "TCP" else raw if key == "Raw" else MagicMock()
+    def tcp_packet(src_ip, dst_ip, sport, dport, sequence, payload):
+        return (
+            scapy.Ether()
+            / scapy.IP(src=src_ip, dst=dst_ip)
+            / scapy.TCP(sport=sport, dport=dport, seq=sequence, flags="A")
+            / scapy.Raw(load=payload)
         )
-        return pkt
 
-    # Forward packet
-    pkt_fwd = build_mock_tcp("1.2.3.4", "5.6.7.8", 12345, 80, 100, b"Hello ")
-    packets.append(pkt_fwd)
+    scapy.wrpcap(
+        tmp_pcap,
+        [
+            scapy.Ether() / scapy.ARP(),  # non-IP packet
+            tcp_packet("1.2.3.4", "5.6.7.8", 12345, 80, 100, b"Hello "),
+            tcp_packet("5.6.7.8", "1.2.3.4", 80, 12345, 1000, b"World!"),
+        ],
+    )
 
-    # Reverse packet
-    pkt_rev = build_mock_tcp("5.6.7.8", "1.2.3.4", 80, 12345, 1000, b"World!")
-    packets.append(pkt_rev)
-
-    with patch("reversecore_mcp.tools.forensics.network._import_scapy") as mock_scapy_import:
-        mock_sc = MagicMock()
-        mock_sc.rdpcap.return_value = packets
-        mock_scapy_import.return_value = mock_sc
-
-        result = await pcap_reconstruct_stream(
-            tmp_pcap, src_ip="1.2.3.4", dst_ip="5.6.7.8", dst_port=80
-        )
+    result = await pcap_reconstruct_stream(
+        tmp_pcap, src_ip="1.2.3.4", dst_ip="5.6.7.8", dst_port=80
+    )
 
     assert result.status == "success"
     assert result.data["matching_packets"] == 2
@@ -972,34 +948,22 @@ async def test_pcap_extract_c2_empty_intervals(tmp_pcap):
 @pytest.mark.asyncio
 async def test_pcap_reconstruct_stream_truncation(tmp_pcap):
     """Happy path: stream reconstruction truncates when payload bytes exceed max_bytes."""
-    packets = []
+    scapy = pytest.importorskip("scapy.all")
 
     # TCP packet with a 10-byte payload, but we reconstruct with max_bytes=3
-    pkt = MagicMock()
-    pkt.haslayer = lambda lyr: lyr in ("IP", "TCP", "Raw")
-    ip = MagicMock()
-    ip.src = "1.2.3.4"
-    ip.dst = "5.6.7.8"
-    tcp = MagicMock()
-    tcp.sport = 12345
-    tcp.dport = 80
-    tcp.seq = 100
-    tcp.flags = 0x10
-    raw = MagicMock()
-    raw.load = b"0123456789"
-    pkt.__getitem__.side_effect = lambda key: (
-        ip if key == "IP" else tcp if key == "TCP" else raw if key == "Raw" else MagicMock()
+    scapy.wrpcap(
+        tmp_pcap,
+        [
+            scapy.Ether()
+            / scapy.IP(src="1.2.3.4", dst="5.6.7.8")
+            / scapy.TCP(sport=12345, dport=80, seq=100, flags="A")
+            / scapy.Raw(load=b"0123456789")
+        ],
     )
-    packets.append(pkt)
 
-    with patch("reversecore_mcp.tools.forensics.network._import_scapy") as mock_scapy_import:
-        mock_sc = MagicMock()
-        mock_sc.rdpcap.return_value = packets
-        mock_scapy_import.return_value = mock_sc
-
-        result = await pcap_reconstruct_stream(
-            tmp_pcap, src_ip="1.2.3.4", dst_ip="5.6.7.8", dst_port=80, max_bytes=3
-        )
+    result = await pcap_reconstruct_stream(
+        tmp_pcap, src_ip="1.2.3.4", dst_ip="5.6.7.8", dst_port=80, max_bytes=3
+    )
 
     assert result.status == "success"
     assert result.data["payload_bytes"] == 3

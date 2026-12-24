@@ -23,9 +23,10 @@ def report_generation_mode(filename: str = "target_binary") -> str:
     ```
     get_system_time()                    # Get server timestamp (prevents date hallucination)
     start_report_session(
-        binary_name="{filename}"
+        sample_path="{filename}"
     )
     ```
+    It returns a `session_id`. Keep it for STEP 7.
 
     [STEP 2] Perform Analysis & Collect Evidence
     Conduct your analysis using appropriate tools (e.g., dormant_detector, run_strings, r2_decompile, etc.).
@@ -34,14 +35,14 @@ def report_generation_mode(filename: str = "target_binary") -> str:
     As you find indicators, add them to the session:
 
     ```
-    add_ioc(ioc_type="hash", value="SHA256:abc123...", confidence="high")
-    add_ioc(ioc_type="ip", value="192.168.1.100", confidence="high")
-    add_ioc(ioc_type="domain", value="malware-c2.com", confidence="medium")
-    add_ioc(ioc_type="url", value="http://evil.com/payload.exe", confidence="high")
+    add_ioc(ioc_type="hashes", value="SHA256:abc123...")
+    add_ioc(ioc_type="ips", value="192.168.1.100")
+    add_ioc(ioc_type="domains", value="malware-c2.com")
+    add_ioc(ioc_type="urls", value="http://evil.com/payload.exe")
     ```
 
-    Valid ioc_types: hash, ip, domain, url, file, registry, mutex, email, other
-    Valid confidences: low, medium, high
+    Valid ioc_types: hashes, ips, domains, urls, files, registry, mutexes, emails, bitcoin_addresses, crypto_wallets
+    IOCs carry no confidence field: record how sure you are in an analysis note (STEP 5).
 
     [STEP 4] Document MITRE ATT&CK Techniques
     Map behaviors to MITRE framework:
@@ -78,10 +79,11 @@ def report_generation_mode(filename: str = "target_binary") -> str:
 
     [STEP 7] End Session and Generate Report
     ```
-    end_report_session(summary="Brief summary of findings...")
+    end_report_session(session_id="<session_id>", summary="Brief summary of findings...")
 
     create_analysis_report(
         template_type="full_analysis",     # full_analysis, quick_triage, ioc_summary, executive_brief
+        session_id="<session_id>",         # required: an ended session is no longer current
         classification="TLP:AMBER"
     )
     ```

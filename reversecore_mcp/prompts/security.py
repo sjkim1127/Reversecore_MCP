@@ -334,7 +334,7 @@ def autonomous_vuln_hunt_mode(filename: str = "target_binary") -> str:
         analyze_heap_exploit(
             file_path="{filename}",
             overflow_size=<estimated overflow bytes>,
-            has_double_free=<True/False>,
+            crash_file="<path to crashing input>",  # UAF / double-free are inferred from it
         )
 
     Decision logic after PHASE 3:
@@ -351,8 +351,8 @@ def autonomous_vuln_hunt_mode(filename: str = "target_binary") -> str:
 
     Generate a CVE-style structured report:
 
-        start_report_session(binary_name="{filename}")
-        add_ioc(ioc_type="hash", value="<SHA256>", confidence="high")
+        start_report_session(sample_path="{filename}")
+        add_ioc(ioc_type="hashes", value="<SHA256>")
         add_mitre_technique("T1203", "Exploitation for Client Execution", "Execution")
         set_severity("critical")
         add_analysis_note(
@@ -385,5 +385,5 @@ def autonomous_vuln_hunt_mode(filename: str = "target_binary") -> str:
     💥 FUZZ CRASH — AFL++ crash found, needs triage
     ⬜ FALSE POSITIVE — angr proved path unsatisfiable (dead code) → discard
 
-    Begin execution: call autonomous_vuln_hunt(enable_taint=True) for fastest path.
+    Begin execution: call autonomous_vuln_hunt(file_path="{filename}", enable_taint=True) for fastest path.
     """

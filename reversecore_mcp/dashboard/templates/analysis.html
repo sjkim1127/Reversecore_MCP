@@ -28,6 +28,6 @@
 
 <div class="actions-bar">
     <a href="/dashboard/" class="btn btn-secondary">← Back</a>
-    <a href="/dashboard/iocs/{{ file.name }}" class="btn btn-primary">Extract IOCs</a>
+    <a href="/dashboard/iocs/{{ file.name_raw | urlencode }}" class="btn btn-primary">Extract IOCs</a>
 </div>
 {% endblock %}

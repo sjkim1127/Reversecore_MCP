@@ -8,6 +8,57 @@ logging.getLogger("angr").setLevel(logging.ERROR)
 logging.getLogger("claripy").setLevel(logging.ERROR)
 logging.getLogger("cle").setLevel(logging.ERROR)
 
+# Bytes of symbolic data a hooked taint source provides
+_SOURCE_BYTES = 64
+# Sources whose destination buffer can be modelled:
+# name -> (index of the buffer argument, indexes of the arguments that multiply to its size).
+# Every other source is left to angr's own model of the function.
+_BUFFER_SOURCES: dict[str, tuple[int, tuple[int, ...]]] = {
+    "read": (1, (2,)),
+    "recv": (1, (2,)),
+    "recvfrom": (1, (2,)),
+    "fread": (0, (1, 2)),
+    "fgets": (0, (1,)),
+    "gets": (0, ()),
+}
+_ENV_SOURCES = ("getenv", "secure_getenv")
+
+
+def _not_analyzed(error: str, target_addr: int, source_addr: int | None = None) -> dict:
+    """Result for a run that could not tell anything about the target."""
+    return {
+        "satisfiable": False,
+        "reachability": "unknown",
+        "exploration_complete": False,
+        "reachability_only": False,
+        "taint_verified": False,
+        "data_flow_confirmed": False,
+        "error": error,
+        "target_address": hex(target_addr),
+        "source_address": hex(source_addr) if source_addr else None,
+    }
+
+
+def _exploration_gaps(simgr) -> list[str]:
+    """Say which paths an exploration that found nothing did not follow to their end."""
+    gaps = []
+    if simgr.errored:
+        errors = list(dict.fromkeys(str(record.error)[:200] for record in simgr.errored))
+        gaps.append(
+            f"{len(simgr.errored)} path(s) stopped on an execution error: " + "; ".join(errors[:3])
+        )
+    for stash, reason in (
+        ("unconstrained", "jumped or returned to a fully symbolic address"),
+        ("avoid", "were cut off at an avoided address"),
+        ("interrupted", "were interrupted by the constraint solver"),
+        ("deferred", "were never explored"),
+        ("active", "were still running"),
+    ):
+        count = len(simgr.stashes.get(stash, []))
+        if count:
+            gaps.append(f"{count} path(s) {reason}")
+    return gaps
+
 
 def run_symbolic_execution(
     binary_path: str,
@@ -21,7 +72,11 @@ def run_symbolic_execution(
 ) -> dict:
     try:
         import angr
-        import claripy
+
+        try:
+            import claripy
+        except ImportError:
+            from angr import claripy  # angr >= 10 ships claripy inside itself
     except ImportError:
         return {
             "error": "angr or claripy is not installed",
@@ -48,6 +103,14 @@ def run_symbolic_execution(
                     addr + base_addr if addr < base_addr else addr for addr in avoid_addrs
                 ]
 
+        # A target outside the binary would otherwise look unreachable
+        if project.loader.find_object_containing(target_addr) is None:
+            return _not_analyzed(
+                f"Target address {hex(target_addr)} is not mapped in the binary",
+                target_addr,
+                source_addr,
+            )
+
         # Tag for taint tracking
         taint_tag = f"taint_{source_api.lower()}" if source_api else "taint_source"
         if check_taint and source_api and source_api.lower() == "argv":
@@ -62,36 +125,61 @@ def run_symbolic_execution(
         else:
             state = project.factory.entry_state(args=args)
 
+        # Ways the hooked source explored less input than a real run can provide
+        input_limits: dict[str, str] = {}
+
         # Hook I/O source functions with SimProcedures when taint verification is requested
-        if check_taint and source_api and source_api.lower() != "argv":
-            norm_src = source_api.lower()
+        norm_src = (source_api or "").lower()
+        if check_taint and (norm_src in _BUFFER_SOURCES or norm_src in _ENV_SOURCES):
 
             class TaintSourceProcedure(angr.SimProcedure):
-                def run(self, *proc_args, **proc_kwargs):
-                    sym_buf = claripy.BVS(f"taint_{norm_src}_buf", 64 * 8)
-                    buf_ptr = None
-                    if norm_src in ("read", "recv", "recvfrom", "recvmsg"):
-                        if len(proc_args) > 1:
-                            buf_ptr = proc_args[1]
-                    elif norm_src in ("fgets", "fread", "gets", "getline", "scanf", "fscanf"):
-                        if len(proc_args) > 0:
-                            buf_ptr = proc_args[0]
+                # angr takes the argument count from this signature, so it must name them
+                def run(self, arg0, arg1, arg2):
+                    if norm_src in _ENV_SOURCES:
+                        sym_buf = claripy.BVS(f"taint_{norm_src}_buf", _SOURCE_BYTES * 8)
+                        env_mem = self.state.heap.allocate(_SOURCE_BYTES)
+                        self.state.memory.store(env_mem, sym_buf)
+                        self.state.globals["taint_data"] = (sym_buf,)
+                        input_limits[norm_src] = (
+                            f"{norm_src} values longer than {_SOURCE_BYTES} bytes were not explored"
+                        )
+                        return env_mem
 
-                    if buf_ptr is not None:
-                        try:
-                            self.state.memory.store(buf_ptr, sym_buf)
-                        except Exception:
-                            pass
+                    args = (arg0, arg1, arg2)
+                    buffer_index, size_indexes = _BUFFER_SOURCES[norm_src]
+                    size = 1
+                    for index in size_indexes:
+                        size *= self.state.solver.max_int(args[index])
+                    capped = not size_indexes or size > _SOURCE_BYTES
+                    size = min(size, _SOURCE_BYTES) if size_indexes else _SOURCE_BYTES
+                    buf_ptr = args[buffer_index]
+                    # fgets keeps the last byte for the terminating NUL
+                    length = size - 1 if norm_src == "fgets" else size
+                    if length > 0:
+                        sym_buf = claripy.BVS(f"taint_{norm_src}_buf", length * 8)
+                        self.state.memory.store(buf_ptr, sym_buf)
+                        seen = self.state.globals.get("taint_data", ())
+                        self.state.globals["taint_data"] = (*seen, sym_buf)
+                    if norm_src == "fgets" and size > 0:
+                        self.state.memory.store(buf_ptr + max(length, 0), claripy.BVV(0, 8))
 
-                    if norm_src == "getenv":
-                        try:
-                            env_mem = self.state.heap.allocate(64)
-                            self.state.memory.store(env_mem, sym_buf)
-                            return env_mem
-                        except Exception:
-                            return claripy.BVV(0, self.state.arch.bits)
+                    # fgets reports its length through the data, so only a cap limits it
+                    if norm_src not in ("fgets", "gets"):
+                        input_limits[norm_src] = (
+                            f"{norm_src} always returned {size} bytes; "
+                            "shorter or longer reads were not explored"
+                        )
+                    elif capped:
+                        input_limits[norm_src] = (
+                            f"{norm_src} input longer than {_SOURCE_BYTES} bytes was not explored"
+                        )
 
-                    return claripy.BVV(64, self.state.arch.bits)
+                    if norm_src in ("fgets", "gets"):
+                        return buf_ptr
+                    if norm_src == "fread":
+                        item_size = self.state.solver.max_int(arg1)
+                        size = size // item_size if item_size else 0
+                    return claripy.BVV(size, self.state.arch.bits)
 
             for sym_variant in [
                 source_api,
@@ -139,9 +227,25 @@ def run_symbolic_execution(
             except Exception:
                 pass
 
-            # Primary concrete input selection: prefer argv1 if resolved, otherwise stdin
+            # 3. Resolve the data a hooked source provided
+            try:
+                chunks = found_state.globals.get("taint_data", ())
+                source_data = b"".join(
+                    found_state.solver.eval(chunk, cast_to=bytes).rstrip(b"\x00")
+                    for chunk in chunks
+                )
+                source_str = source_data.decode("utf-8", errors="ignore")
+                if source_str:
+                    concrete_results[norm_src] = source_str
+            except Exception:
+                pass
+
+            # Primary concrete input selection: argv1, then stdin, then the hooked source
             raw_concrete_input = (
-                concrete_results.get("argv1") or concrete_results.get("stdin") or ""
+                concrete_results.get("argv1")
+                or concrete_results.get("stdin")
+                or concrete_results.get(norm_src)
+                or ""
             )
 
             # Check taint data flow
@@ -243,6 +347,7 @@ def run_symbolic_execution(
 
             return {
                 "satisfiable": True,
+                "reachability": "reachable",
                 "reachability_only": reachability_only,
                 "taint_verified": taint_verified,
                 "data_flow_confirmed": data_flow_confirmed,
@@ -255,8 +360,33 @@ def run_symbolic_execution(
                 "error": None,
             }
         else:
+            # Every path failing on its very first block means nothing was explored
+            if (
+                simgr.errored
+                and not any(simgr.stashes.values())
+                and all(record.state.addr == state.addr for record in simgr.errored)
+            ):
+                return _not_analyzed(
+                    f"Symbolic execution could not start: {simgr.errored[0].error}",
+                    target_addr,
+                    source_addr,
+                )
+
+            gaps = _exploration_gaps(simgr) + list(input_limits.values())
             return {
                 "satisfiable": False,
+                # "unreachable" is a statement about the model below, not about every input
+                "reachability": "not_found" if gaps else "unreachable",
+                "exploration_complete": not gaps,
+                "incomplete_reasons": gaps,
+                "errored_states": len(simgr.errored),
+                "note": (
+                    "The target was not reached, but not every path was explored, so it may "
+                    "still be reachable."
+                    if gaps
+                    else "No explored path reaches the target from the start state, with a "
+                    "50-byte argv[1] and stdin as symbolic inputs and library calls simulated."
+                ),
                 "reachability_only": False,
                 "taint_verified": False,
                 "data_flow_confirmed": False,
@@ -267,15 +397,7 @@ def run_symbolic_execution(
             }
 
     except Exception as e:
-        return {
-            "satisfiable": False,
-            "reachability_only": False,
-            "taint_verified": False,
-            "data_flow_confirmed": False,
-            "error": str(e),
-            "target_address": hex(target_addr),
-            "source_address": hex(source_addr) if source_addr else None,
-        }
+        return _not_analyzed(str(e), target_addr, source_addr)
 
 
 def main():

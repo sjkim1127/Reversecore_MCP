@@ -27,7 +27,7 @@ env:
   YARA_VERSION: "4.3.1"
   RADARE2_VERSION: "6.0.4"
   # NOTE: Ghidra/JDK are NOT installed — we use r2ghidra (embedded Ghidra decompiler in radare2).
-  BASE_TAG: "yara4.3.1-r2-6.0.4-r2ghidra-v9"
+  BASE_TAG: "yara4.3.1-r2-6.0.4-r2ghidra-v10"
 
 jobs:
   # ──────────────────────────────────────────────────────────────────────────
@@ -107,7 +107,10 @@ jobs:
         run: bandit -r reversecore_mcp/ -c pyproject.toml -ll
 
       - name: Run pip-audit (dependency vulnerabilities)
-        run: pip-audit
+        # CVE-2026-137940: crash in Pillow's ImageMath integer division. Nothing here
+        # imports ImageMath and Pillow has no fixed release yet. Remove this exception
+        # as soon as one is published.
+        run: pip-audit --ignore-vuln CVE-2026-137940
 
 
       - name: Create test workspace for security tests

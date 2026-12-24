@@ -149,6 +149,9 @@ async def triage_crash(
             else:
                 f.write(f"run {shlex.quote(str(valid_crash))}\n")
 
+            # $_exitcode/$_exitsignal stay void only while the process is stopped, i.e.
+            # it crashed. "info registers" without a process aborts the whole script.
+            f.write("if $_isvoid($_exitcode) && $_isvoid($_exitsignal)\n")
             f.write("echo \\n---CRASH_INFO_START---\\n\n")
             f.write("echo \\n[SIGNAL]\\n\n")
             f.write("info program\n")
@@ -159,6 +162,7 @@ async def triage_crash(
             f.write("echo \\n[INSTRUCTION]\\n\n")
             f.write("x/i $pc\n")
             f.write("echo \\n---CRASH_INFO_END---\\n\n")
+            f.write("end\n")
             f.write("quit\n")
 
         try:
@@ -177,12 +181,19 @@ async def triage_crash(
                             "raw_output": stdout[:1000],
                         }
                     )
-                else:
+                killed = re.search(r"Program terminated with signal (SIG[A-Z0-9]+)", stdout)
+                if killed:
                     return failure(
                         "GDB_ERROR",
-                        "Failed to get crash info from GDB.",
+                        f"The process was terminated by {killed.group(1)} before GDB could "
+                        "inspect it, so no crash state is available.",
                         details={"stdout": stdout[-1000:]},
                     )
+                return failure(
+                    "GDB_ERROR",
+                    "Failed to get crash info from GDB.",
+                    details={"stdout": stdout[-1000:]},
+                )
 
             crash_info = _parse_gdb_output(stdout)
 

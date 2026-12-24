@@ -8,6 +8,7 @@ from typing import Any
 
 from reversecore_mcp.tools.analysis.die_tools.entropy import calculate_shannon_entropy
 from reversecore_mcp.tools.analysis.die_tools.fallbacks import (
+    _on_disk_extent,
     _pure_python_header_fallback,
 )
 
@@ -51,6 +52,10 @@ def inspect_binary_overlay(
         if isinstance(sec_dir, dict):
             sec_dir_offset = sec_dir.get("offset", 0)
             sec_dir_size = sec_dir.get("size", 0)
+
+    # ELF and Mach-O headers describe the whole file, so they override the
+    # section-derived extent supplied by the caller.
+    extent = _on_disk_extent(data) or extent
 
     # If extent was not provided, attempt pure python fallback to calculate physical extent
     if extent <= 0:

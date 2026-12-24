@@ -1,10 +1,45 @@
 """Unit tests for capa_tools module."""
 
-from unittest.mock import patch
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from reversecore_mcp.core.result import ToolError, ToolSuccess, failure, success
+
+
+def _rule(**meta):
+    return MagicMock(meta=meta)
+
+
+@contextmanager
+def _fake_capa(
+    rules_dir, rules=None, matches=None, rules_error=None, extractor_error=None, analysis_error=None
+):
+    """Stand in for the capa engine. autospec keeps every call true to the real API."""
+    pytest.importorskip("capa")
+    import capa.capabilities.common
+    import capa.helpers
+    import capa.loader
+    import capa.rules
+    import capa.rules.cache  # noqa: F401
+
+    module = "reversecore_mcp.tools.analysis.capa_tools"
+    with (
+        patch(f"{module}.validate_file_path", return_value="/mock/bin"),
+        patch(f"{module}._rules_directory", return_value=rules_dir),
+        patch("capa.helpers.get_auto_format", autospec=True, return_value="pe"),
+        patch("capa.rules.get_rules", autospec=True) as get_rules,
+        patch("capa.loader.get_extractor", autospec=True) as get_extractor,
+        patch("capa.capabilities.common.find_capabilities", autospec=True) as find,
+    ):
+        get_rules.return_value = rules or {}
+        get_rules.side_effect = rules_error
+        get_extractor.side_effect = extractor_error
+        find.return_value = SimpleNamespace(matches=matches or {})
+        find.side_effect = analysis_error
+        yield
 
 
 class TestCapaAvailability:
@@ -59,262 +94,117 @@ class TestRunCapa:
                 assert "not installed" in result.message.lower()
 
     @pytest.mark.asyncio
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools._is_capa_available",
-        return_value=True,
-    )
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools.validate_file_path",
-        return_value="/mock/bin",
-    )
-    async def test_run_capa_success(self, mock_validate, mock_avail):
-        """Test the successful CAPA analysis execution path using mocked classes."""
-        import sys
-        from unittest.mock import MagicMock
-
+    async def test_run_capa_success(self, tmp_path):
+        """Test the successful CAPA analysis path against the real capa signatures."""
         from reversecore_mcp.tools.analysis.capa_tools import run_capa
 
-        # Mock objects for capa submodules
-        mock_capa = MagicMock()
-        mock_loader = MagicMock()
-        mock_main = MagicMock()
-        mock_rules = MagicMock()
-
-        # Bind submodules as attributes to avoid import cache issues
-        mock_capa.loader = mock_loader
-        mock_capa.main = mock_main
-        mock_capa.rules = mock_rules
-
-        # Set default root and backend constant
-        mock_main.get_default_root.return_value = "/mock/rules"
-        mock_main.BACKEND_VIV = "vivisect"
-
-        # Mock three rule objects with varying properties:
-        # Rule 1: High-risk namespace, MITRE ATT&CK technique and MBC technique
-        mock_rule1 = MagicMock()
-        mock_rule1.meta = {
-            "namespace": "defense-evasion/obfuscation",
-            "description": "Obfuscated code",
-            "scope": "basic block",
-            "att&ck": ["T1027"],
-            "mbc": ["B0002"],
+        rules = {
+            # High-risk namespace, MITRE ATT&CK technique and MBC technique
+            "rule1": _rule(
+                namespace="defense-evasion/obfuscation",
+                description="Obfuscated code",
+                scopes={"static": "basic block"},
+                **{"att&ck": ["T1027"], "mbc": ["B0002"]},
+            ),
+            # Duplicate MITRE ATT&CK technique to verify deduplication
+            "rule2": _rule(
+                namespace="persistence/registry",
+                description="Registry Run Key",
+                scopes={"static": "function"},
+                **{"att&ck": ["T1027"], "mbc": ["B0003"]},
+            ),
+            # Not high-risk, no att&ck or mbc metadata
+            "rule3": _rule(
+                namespace="file-system",
+                description="Check file exists",
+                scopes={"static": "function"},
+            ),
+        }
+        matches = {
+            "rule1": [(0x401000, None)],
+            "rule2": [(0x401000, None), (0x402000, None)],
+            "rule3": [(0x403000, None)],
         }
 
-        # Rule 2: High-risk namespace, duplicate MITRE ATT&CK technique to verify duplication prevention
-        mock_rule2 = MagicMock()
-        mock_rule2.meta = {
-            "namespace": "persistence/registry",
-            "description": "Registry Run Key",
-            "scope": "function",
-            "att&ck": ["T1027"],  # duplicate
-            "mbc": ["B0003"],
-        }
+        with _fake_capa(tmp_path, rules=rules, matches=matches):
+            result = await run_capa("/mock/bin")
 
-        # Rule 3: Non-high-risk namespace, no att&ck or mbc metadata to verify missing metadata handling
-        mock_rule3 = MagicMock()
-        mock_rule3.meta = {
-            "namespace": "file-system",
-            "description": "Check file exists",
-            "scope": "function",
-        }
+        assert isinstance(result, ToolSuccess), result
+        data = result.data
+        assert len(data["capabilities"]) == 3
 
-        # rules, _ = capa.rules.get_rules([rules_path])
-        mock_rules.get_rules.return_value = (
-            {
-                "rule1": mock_rule1,
-                "rule2": mock_rule2,
-                "rule3": mock_rule3,
-            },
-            None,
+        # Verify MITRE ATT&CK mapping and deduplication
+        assert data["mitre_attack"] == ["T1027"]
+
+        # Verify MBC mapping
+        assert sorted(data["mbc"]) == ["B0002", "B0003"]
+
+        # defense-evasion and persistence are high-risk
+        assert result.metadata["high_risk_count"] == 2
+        assert result.metadata["mitre_count"] == 1
+        assert "2 high-risk" in result.metadata["message"]
+
+        caps_by_name = {cap["name"]: cap for cap in data["capabilities"]}
+        assert caps_by_name["rule1"]["match_count"] == 1
+        assert caps_by_name["rule1"]["namespace"] == "defense-evasion/obfuscation"
+        assert caps_by_name["rule1"]["scope"] == "basic block"
+        assert caps_by_name["rule2"]["match_count"] == 2
+        assert caps_by_name["rule2"]["namespace"] == "persistence/registry"
+        assert caps_by_name["rule3"]["description"] == "Check file exists"
+        assert caps_by_name["rule3"]["scope"] == "function"
+
+    @pytest.mark.asyncio
+    async def test_run_capa_limitation_rule_is_reported_not_listed(self, tmp_path):
+        """A file-limitation rule (e.g. packed sample) must warn that results are incomplete."""
+        from reversecore_mcp.tools.analysis.capa_tools import run_capa
+
+        rules = {"packed sample": _rule(namespace="internal/limitation/static")}
+
+        with _fake_capa(tmp_path, rules=rules, matches={"packed sample": [(0, None)]}):
+            result = await run_capa("/mock/bin")
+
+        assert result.data["capabilities"] == []
+        assert any(
+            "packed sample" in note for note in result.data["scan_diagnostics"]["limitations"]
         )
 
-        # extractor = capa.loader.get_extractor(...)
-        mock_extractor = MagicMock()
-        mock_loader.get_extractor.return_value = mock_extractor
-
-        # capabilities, counts = capa.main.find_capabilities(rules, extractor)
-        mock_capabilities = {
-            "rule1": ["match1"],
-            "rule2": ["match1", "match2"],
-            "rule3": ["match1"],
-        }
-        mock_main.find_capabilities.return_value = (mock_capabilities, {})
-
-        with patch.dict(
-            sys.modules,
-            {
-                "capa": mock_capa,
-                "capa.loader": mock_loader,
-                "capa.main": mock_main,
-                "capa.rules": mock_rules,
-            },
-        ):
-            result = await run_capa("/mock/bin")
-            assert isinstance(result, ToolSuccess)
-            assert result.status == "success"
-
-            data = result.data
-            assert "capabilities" in data
-            assert len(data["capabilities"]) == 3
-
-            # Verify MITRE ATT&CK mapping and deduplication
-            assert len(data["mitre_attack"]) == 1
-            assert "T1027" in data["mitre_attack"]
-
-            # Verify MBC mapping
-            assert len(data["mbc"]) == 2
-            assert "B0002" in data["mbc"]
-            assert "B0003" in data["mbc"]
-
-            # Verify namespace counting and high-risk calculation (defense-evasion & persistence are high-risk)
-            assert result.metadata["high_risk_count"] == 2
-            assert result.metadata["mitre_count"] == 1
-            assert "2 high-risk" in result.metadata["message"]
-
-            caps_by_name = {cap["name"]: cap for cap in data["capabilities"]}
-            assert caps_by_name["rule1"]["match_count"] == 1
-            assert caps_by_name["rule1"]["namespace"] == "defense-evasion/obfuscation"
-            assert caps_by_name["rule1"]["scope"] == "basic block"
-
-            assert caps_by_name["rule2"]["match_count"] == 2
-            assert caps_by_name["rule2"]["namespace"] == "persistence/registry"
-
-            assert caps_by_name["rule3"]["match_count"] == 1
-            assert caps_by_name["rule3"]["namespace"] == "file-system"
-            assert caps_by_name["rule3"]["description"] == "Check file exists"
-            assert caps_by_name["rule3"]["scope"] == "function"
-
     @pytest.mark.asyncio
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools._is_capa_available",
-        return_value=True,
-    )
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools.validate_file_path",
-        return_value="/mock/bin",
-    )
-    async def test_run_capa_rules_load_failed(self, mock_validate, mock_avail):
+    async def test_run_capa_rules_load_failed(self, tmp_path):
         """Test failure when get_rules raises an exception."""
-        import sys
-        from unittest.mock import MagicMock
-
         from reversecore_mcp.tools.analysis.capa_tools import run_capa
 
-        mock_capa = MagicMock()
-        mock_loader = MagicMock()
-        mock_main = MagicMock()
-        mock_rules = MagicMock()
-
-        # Bind submodules as attributes to avoid import cache issues
-        mock_capa.loader = mock_loader
-        mock_capa.main = mock_main
-        mock_capa.rules = mock_rules
-
-        mock_main.get_default_root.return_value = "/mock/rules"
-        mock_rules.get_rules.side_effect = Exception("Rules database not found or corrupted")
-
-        with patch.dict(
-            sys.modules,
-            {
-                "capa": mock_capa,
-                "capa.loader": mock_loader,
-                "capa.main": mock_main,
-                "capa.rules": mock_rules,
-            },
-        ):
+        error = Exception("Rules database not found or corrupted")
+        with _fake_capa(tmp_path, rules_error=error):
             result = await run_capa("/mock/bin")
-            assert isinstance(result, ToolError)
-            assert result.error_code == "CAPA_RULES_LOAD_FAILED"
-            assert "Rules database not found or corrupted" in result.message
+
+        assert isinstance(result, ToolError)
+        assert result.error_code == "CAPA_RULES_LOAD_FAILED"
+        assert "Rules database not found or corrupted" in result.message
 
     @pytest.mark.asyncio
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools._is_capa_available",
-        return_value=True,
-    )
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools.validate_file_path",
-        return_value="/mock/bin",
-    )
-    async def test_run_capa_file_load_failed(self, mock_validate, mock_avail):
+    async def test_run_capa_file_load_failed(self, tmp_path):
         """Test failure when get_extractor raises an exception."""
-        import sys
-        from unittest.mock import MagicMock
-
         from reversecore_mcp.tools.analysis.capa_tools import run_capa
 
-        mock_capa = MagicMock()
-        mock_loader = MagicMock()
-        mock_main = MagicMock()
-        mock_rules = MagicMock()
-
-        # Bind submodules as attributes to avoid import cache issues
-        mock_capa.loader = mock_loader
-        mock_capa.main = mock_main
-        mock_capa.rules = mock_rules
-
-        mock_main.get_default_root.return_value = "/mock/rules"
-        mock_rules.get_rules.return_value = ({}, None)
-        mock_loader.get_extractor.side_effect = Exception("Invalid binary format")
-
-        with patch.dict(
-            sys.modules,
-            {
-                "capa": mock_capa,
-                "capa.loader": mock_loader,
-                "capa.main": mock_main,
-                "capa.rules": mock_rules,
-            },
-        ):
+        with _fake_capa(tmp_path, extractor_error=Exception("Invalid binary format")):
             result = await run_capa("/mock/bin")
-            assert isinstance(result, ToolError)
-            assert result.error_code == "CAPA_LOAD_FILE_FAILED"
-            assert "Invalid binary format" in result.message
+
+        assert isinstance(result, ToolError)
+        assert result.error_code == "CAPA_LOAD_FILE_FAILED"
+        assert "Invalid binary format" in result.message
 
     @pytest.mark.asyncio
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools._is_capa_available",
-        return_value=True,
-    )
-    @patch(
-        "reversecore_mcp.tools.analysis.capa_tools.validate_file_path",
-        return_value="/mock/bin",
-    )
-    async def test_run_capa_general_exception(self, mock_validate, mock_avail):
-        """Test general exception handling (e.g. find_capabilities raises unexpected exception)."""
-        import sys
-        from unittest.mock import MagicMock
-
+    async def test_run_capa_general_exception(self, tmp_path):
+        """Test general exception handling (find_capabilities raises unexpectedly)."""
         from reversecore_mcp.tools.analysis.capa_tools import run_capa
 
-        mock_capa = MagicMock()
-        mock_loader = MagicMock()
-        mock_main = MagicMock()
-        mock_rules = MagicMock()
-
-        # Bind submodules as attributes to avoid import cache issues
-        mock_capa.loader = mock_loader
-        mock_capa.main = mock_main
-        mock_capa.rules = mock_rules
-
-        mock_main.get_default_root.return_value = "/mock/rules"
-        mock_rules.get_rules.return_value = ({}, None)
-        mock_loader.get_extractor.return_value = MagicMock()
-        mock_main.find_capabilities.side_effect = RuntimeError("Fatal hardware memory fault")
-
-        with patch.dict(
-            sys.modules,
-            {
-                "capa": mock_capa,
-                "capa.loader": mock_loader,
-                "capa.main": mock_main,
-                "capa.rules": mock_rules,
-            },
-        ):
+        error = RuntimeError("Fatal hardware memory fault")
+        with _fake_capa(tmp_path, analysis_error=error):
             result = await run_capa("/mock/bin")
-            assert isinstance(result, ToolError)
-            assert result.error_code == "CAPA_ANALYSIS_FAILED"
-            assert "Fatal hardware memory fault" in result.message
+
+        assert isinstance(result, ToolError)
+        assert result.error_code == "CAPA_ANALYSIS_FAILED"
+        assert "Fatal hardware memory fault" in result.message
 
 
 class TestRunCapaQuick:

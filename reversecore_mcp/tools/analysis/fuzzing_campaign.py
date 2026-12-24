@@ -67,14 +67,81 @@ def _asan_available() -> bool:
     return shutil.which("clang") is not None or shutil.which("gcc") is not None
 
 
-def _validate_afl_extra_args(extra_args: list[str]) -> None:
-    """Reject options that override managed paths or resource limits."""
-    forbidden = {"-i", "--input", "-o", "--output", "-f", "--file", "--", "-m"}
-    for arg in extra_args:
-        option = arg.split("=", 1)[0]
-        # Short options can carry their value attached, e.g. "-o/tmp/out"
-        if option in forbidden or arg.startswith(("-i", "-o", "-f", "-m")):
+# AFL++ options a caller may pass. Everything else is rejected: afl-fuzz stops
+# option parsing at the first non-option argument and runs it as the target, so
+# any unrecognised token could replace the validated binary.
+_AFL_SWITCHES = ("-C", "-D", "-d", "-n", "-O", "-Q", "-Z")
+_AFL_VALUE_OPTIONS: dict[str, str] = {
+    "-p": r"explore|fast|exploit|seek|rare|mmopt|coe|lin|quad",
+    "-L": r"-1|[0-9]{1,6}",
+    "-c": r"0",
+    "-l": r"[0-9AXTR]{1,8}",
+    "-a": r"text|binary",
+    "-V": r"[0-9]{1,9}",
+    "-E": r"[0-9]{1,12}",
+    "-s": r"[0-9]{1,19}",
+    "-g": r"[0-9]{1,9}",
+    "-G": r"[0-9]{1,9}",
+    "-b": r"[0-9]{1,4}",
+    "-t": r"[0-9]{1,7}\+?",
+}
+# Takes a path, which must pass the workspace check
+_AFL_DICTIONARY_OPTION = "-x"
+_AFL_MANAGED_PREFIXES = ("-i", "-o", "-f", "-m", "--")
+_AFL_ALLOWED_HELP = (
+    f"Allowed: {', '.join(_AFL_SWITCHES)}, {', '.join(_AFL_VALUE_OPTIONS)} <value>, "
+    f"{_AFL_DICTIONARY_OPTION} <workspace dictionary>."
+)
+
+
+def _validate_afl_extra_args(extra_args: list[str]) -> list[str]:
+    """Validate caller-supplied afl-fuzz options against an allow-list.
+
+    Args:
+        extra_args: Tokens from ``afl_extra_args``.
+
+    Returns:
+        The options to place on the afl-fuzz command line, with values split
+        from their flags and dictionary paths resolved.
+
+    Raises:
+        ValueError: If a token is not an allowed option or has a bad value.
+        ValidationError: If a dictionary path is outside the workspace.
+    """
+    normalized: list[str] = []
+    tokens = iter(extra_args)
+    for token in tokens:
+        if token in _AFL_SWITCHES:
+            normalized.append(token)
+            continue
+        if token.startswith(_AFL_MANAGED_PREFIXES):
+            option = token.split("=", 1)[0]
             raise ValueError(f"AFL option '{option}' is managed by Reversecore_MCP")
+
+        flag, value = token[:2], token[2:]
+        if flag != _AFL_DICTIONARY_OPTION and flag not in _AFL_VALUE_OPTIONS:
+            raise ValueError(f"AFL argument '{token}' is not allowed. {_AFL_ALLOWED_HELP}")
+        value = value or next(tokens, "")
+        if flag == _AFL_DICTIONARY_OPTION:
+            if not value:
+                raise ValueError(f"AFL option '{flag}' needs a dictionary file")
+            value = str(validate_file_path(value))
+        elif not re.fullmatch(_AFL_VALUE_OPTIONS[flag], value):
+            raise ValueError(f"Invalid value for AFL option '{flag}': {value!r}")
+        normalized.extend([flag, value])
+    return normalized
+
+
+def _output_tail(output: str, limit: int = 1500) -> str:
+    """Return the end of AFL++'s console output without terminal escapes."""
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output or "")[-limit:].strip()
+
+
+def _wrote_fuzzer_stats(output_dir: Path) -> bool:
+    """Return True if AFL++ got as far as writing its statistics file."""
+    return any(
+        (output_dir / relative).exists() for relative in ("default/fuzzer_stats", "fuzzer_stats")
+    )
 
 
 def _crash_signature(crash_path: Path, chunk_size: int = 65536) -> str:
@@ -143,6 +210,7 @@ async def _run_afl(
     output_dir: Path,
     timeout_secs: int,
     extra_args: list[str],
+    use_stdin: bool = False,
 ) -> tuple[int, str]:
     """Run afl-fuzz through the shared bounded and sandbox-aware executor.
 
@@ -151,10 +219,13 @@ async def _run_afl(
         seed_dir: Directory containing initial seed corpus.
         output_dir: AFL++ output directory.
         timeout_secs: How long to run AFL++ in seconds.
-        extra_args: Additional AFL++ CLI arguments.
+        extra_args: Validated additional AFL++ CLI arguments.
+        use_stdin: Deliver inputs on stdin instead of as a file argument.
+            Python targets always receive a file argument.
 
     Returns:
-        Tuple of (return_code, stderr_output).
+        Tuple of (return_code, console_output). The return code is -1 when
+        AFL++ never fuzzed.
     """
     config = get_config()
     memory_limit_mb: int | None = None
@@ -173,8 +244,7 @@ async def _run_afl(
         str(seed_dir),
         "-o",
         str(output_dir),
-        "-t",
-        "5000",  # Per-run timeout: 5s
+        *([] if "-t" in extra_args else ["-t", "5000"]),  # Per-run timeout: 5s
         *extra_args,
     ]
     if memory_limit_mb is not None:
@@ -184,6 +254,8 @@ async def _run_afl(
     cmd.extend(["--"])
     if binary_path.name.endswith(".py"):
         cmd.extend(["python3", str(binary_path), "@@"])
+    elif use_stdin:
+        cmd.append(str(binary_path))
     else:
         cmd.extend([str(binary_path), "@@"])
 
@@ -197,15 +269,22 @@ async def _run_afl(
             capture_stderr=True,
             kill_process_group=True,
         )
-        return 0, output
+        rc = 0
     except ExecutionTimeoutError:
-        return 0, f"AFL++ ran for {timeout_secs}s then terminated"
+        rc, output = 0, f"AFL++ ran for {timeout_secs}s then terminated"
     except ToolNotFoundError:
         return -1, "afl-fuzz not found in PATH"
     except subprocess.CalledProcessError as exc:
         return exc.returncode, str(exc.output or exc.stderr or "")
     except Exception as exc:
         return -1, str(exc)
+
+    if not _wrote_fuzzer_stats(output_dir) and not _collect_crashes(output_dir, max_crashes=1):
+        return -1, (
+            "AFL++ stopped before writing fuzzer_stats, so nothing was fuzzed. "
+            f"Increase timeout_seconds or check the output: {_output_tail(output)}"
+        )
+    return rc, output
 
 
 async def _triage_crashes(
@@ -323,8 +402,8 @@ async def run_fuzzing_campaign(
     complete, automated fuzzing pipeline:
 
     1. **Setup**: Creates a temporary seed corpus and output directory.
-    2. **Fuzz**: Runs ``afl-fuzz`` for ``timeout_seconds``, sending inputs via
-       ``@@`` file substitution or stdin depending on ``use_stdin``.
+    2. **Fuzz**: Runs ``afl-fuzz`` for ``timeout_seconds``, sending inputs on
+       stdin, or through ``@@`` file substitution when ``use_stdin`` is False.
     3. **Collect**: Gathers all unique crash files from the AFL++ output
        directory, deduplicated by content signature.
     4. **Triage**: Runs ``triage_crash`` (GDB) on each unique crash to assess
@@ -335,7 +414,8 @@ async def run_fuzzing_campaign(
     Prerequisites:
         - ``afl-fuzz`` must be installed and on PATH.
         - ``gdb`` must be installed for crash triage.
-        - The target binary must accept file input via stdin or as ``@@``.
+        - The target binary must read stdin, or a file named on its command line
+          (``use_stdin=False``).
 
     Args:
         file_path: Workspace-relative or absolute path to the target binary.
@@ -343,26 +423,34 @@ async def run_fuzzing_campaign(
             For meaningful coverage, use at least 3600 (1 hour) in production.
         seed_corpus: Optional path to a directory containing seed input files.
             If ``None``, a minimal corpus (empty file + single byte) is created.
-        use_stdin: If ``True``, crash files are fed via stdin for triage.
-            Set to ``False`` if the binary expects a file path as argv[1].
+        use_stdin: If ``True`` (default), inputs are fed on stdin, both while
+            fuzzing and during triage. Set to ``False`` if the binary expects a
+            file path as argv[1]. ``.py`` targets always receive a file path.
         max_crashes_to_triage: Maximum number of unique crashes to triage with GDB.
             Higher values give more coverage but take longer. Default: 20.
-        afl_extra_args: Space-separated extra arguments for afl-fuzz (e.g.,
-            ``"-D"`` for deterministic mode, ``"-p exploit"`` for exploit schedule).
-        target_function_or_addr: If provided, automatically generates a fuzzing harness
-            for this target function or address before fuzzing.
+        afl_extra_args: Space-separated extra arguments for afl-fuzz. Only these
+            are accepted: ``-C -D -d -n -O -Q -Z``; ``-p <schedule>``,
+            ``-L <minutes|-1>``, ``-c 0``, ``-l <level>``, ``-a text|binary``,
+            ``-V <seconds>``, ``-E <execs>``, ``-s <seed>``, ``-g <min>``,
+            ``-G <max>``, ``-b <cpu>``, ``-t <msec>`` and
+            ``-x <dictionary inside the workspace>``.
+        target_function_or_addr: If provided, generates a fuzzing harness for this
+            function or address and returns it without fuzzing
+            (``campaign_status="NOT_RUN"``): its input handling must be completed
+            by hand first.
         fuzzer_type: The type of harness to generate (default: "qiling").
         ctx: Optional FastMCP context for streaming progress messages.
 
     Returns:
         ToolResult containing:
+        - ``campaign_status``: ``COMPLETED``, ``ABORTED`` (AFL++ failed after
+          finding crashes) or ``NOT_RUN`` (harness generation only).
         - ``campaign_summary``: Statistics (duration, executions/sec, crashes found).
         - ``unique_crashes``: Total unique crash count after deduplication.
         - ``triaged_crashes``: List of crash triage results sorted by exploitability.
         - ``exploitable_count``: Number of CONFIRMED + LIKELY exploitable crashes.
         - ``top_crash``: The highest-severity crash with full triage details.
         - ``next_steps``: Researcher action items.
-        - ``afl_output_dir``: Path to AFL++ output directory (preserved for inspection).
 
     Raises:
         ValidationError: If ``file_path`` or ``seed_corpus`` is invalid.
@@ -385,8 +473,13 @@ async def run_fuzzing_campaign(
 
     validated_path = validate_file_path(file_path)
 
-    # Automatically generate harness if target is provided
-    harness_path = None
+    # Parse extra args before doing any work
+    try:
+        extra_args = _validate_afl_extra_args(afl_extra_args.split())
+    except ValueError as exc:
+        return failure("INVALID_PARAMETER", str(exc))
+
+    # A generated harness is returned for completion, never fuzzed as-is
     if target_function_or_addr:
         from reversecore_mcp.tools.analysis.fuzz_tools import generate_fuzzing_harness
 
@@ -403,21 +496,35 @@ async def run_fuzzing_campaign(
         if harness_res.status == "error":
             return harness_res
 
-        harness_path = Path(harness_res.data["saved_path"])
-        validated_path = harness_path
+        harness_path = harness_res.data["saved_path"]
+        return success(
+            {
+                "campaign_status": "NOT_RUN",
+                "fuzzing_performed": False,
+                "reason": (
+                    "The generated harness does not read the fuzzer input until its TODO "
+                    "section is completed, so running it would fuzz nothing."
+                ),
+                "harness_path": harness_path,
+                "harness_code": harness_res.data.get("harness_code"),
+                "next_steps": [
+                    f"Complete the TODO section of {harness_path} so the input reaches the target.",
+                    "Run it under AFL++: afl-fuzz -i in/ -o out/ -Q -m none -- "
+                    f"python3 {harness_path} @@",
+                ],
+            }
+        )
 
-    if not harness_path and not os.access(validated_path, os.X_OK):
+    if not os.access(validated_path, os.X_OK):
         return failure(
             "NOT_EXECUTABLE",
             f"Binary {validated_path.name} is not executable. Run: chmod +x {validated_path}",
         )
 
-    # Parse extra args
-    extra_args = afl_extra_args.split() if afl_extra_args.strip() else []
-    try:
-        _validate_afl_extra_args(extra_args)
-    except ValueError as exc:
-        return failure("INVALID_PARAMETER", str(exc))
+    # A .py target reads the file named in argv[1], not stdin
+    if validated_path.name.endswith(".py"):
+        use_stdin = False
+    input_mode = "stdin" if use_stdin else "argument"
 
     if ctx:
         await ctx.info(f"🚀 Fuzzing Campaign → {validated_path.name}")
@@ -496,6 +603,7 @@ async def run_fuzzing_campaign(
             output_dir=output_dir,
             timeout_secs=timeout_seconds,
             extra_args=extra_args,
+            use_stdin=use_stdin,
         )
         elapsed = time.monotonic() - start_time
 
@@ -537,6 +645,16 @@ async def run_fuzzing_campaign(
                 f"💥 Found {total_crash_count} crashes ({unique_crash_count} unique after dedup)"
             )
             await ctx.report_progress(60, 100)
+
+        # A non-zero exit means AFL++ gave up (our own timeout is reported as 0)
+        if rc != 0 and not total_crash_count:
+            return failure(
+                "AFL_LAUNCH_ERROR",
+                f"AFL++ exited with status {rc} without fuzzing to completion: "
+                f"{_output_tail(afl_stderr)}",
+                hint="Check instrumentation (or pass -Q / -n), core_pattern and the seeds.",
+            )
+        campaign_status = "ABORTED" if rc != 0 else "COMPLETED"
 
         # ── Parse AFL++ stats ────────────────────────────────────────────────
         afl_stats: dict[str, Any] = {
@@ -593,10 +711,20 @@ async def run_fuzzing_campaign(
                 f"[HIGH] {exploitable_count} LIKELY exploitable crashes. "
                 "Run build_rop_chain() to attempt automatic chain construction."
             )
+        if campaign_status == "ABORTED":
+            next_steps.append(
+                f"[WARNING] AFL++ exited with status {rc}; the campaign is incomplete. "
+                "See afl_output_tail."
+            )
         if unique_crash_count == 0:
             next_steps.append(
                 "[INFO] No crashes found. Try: increase timeout, use better seed corpus, "
                 "or compile with -fsanitize=address for better crash detection."
+            )
+            other = "use_stdin=False" if use_stdin else "use_stdin=True"
+            next_steps.append(
+                f"[INFO] Inputs were delivered as {input_mode}. If the target reads them "
+                f"the other way, rerun with {other}."
             )
         if unique_crash_count > 0 and exploitable_count == 0:
             next_steps.append(
@@ -617,10 +745,18 @@ async def run_fuzzing_campaign(
                 f"{exploitable_count} exploitable"
             )
 
+        report: dict[str, Any] = {}
+        if campaign_status == "ABORTED":
+            report["afl_output_tail"] = _output_tail(afl_stderr)
+
         return success(
             {
+                **report,
+                "campaign_status": campaign_status,
+                "fuzzing_performed": True,
                 "campaign_summary": {
                     "binary": validated_path.name,
+                    "input_mode": input_mode,
                     "duration_seconds": round(elapsed, 1),
                     "timeout_requested": timeout_seconds,
                     "total_crashes_raw": total_crash_count,

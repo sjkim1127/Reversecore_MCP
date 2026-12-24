@@ -47,7 +47,7 @@ def incident_reconstruction_mode(
     Query available forensic sources incrementally:
 
     A. Binary Artifacts:
-       - Call `extract_iocs(file_path="{primary_indicator or "/app/workspace/malware.exe"}")`
+       - Call `extract_iocs(file_path="/app/workspace/<binary sample>")`
        - Extract embedded C2 domains, IP addresses, mutexes, and file hashes.
 
     B. Network PCAP Evidence (if PCAP present):
@@ -59,7 +59,7 @@ def incident_reconstruction_mode(
     C. Memory Forensic Evidence (if Memory dump present):
        - Call `memory_list_processes(dump_path="memory.raw")`
        - Call `memory_detect_injections(dump_path="memory.raw")`
-       - Call `memory_extract_strings(dump_path="memory.raw", pid=...)`
+       - Call `memory_extract_strings(dump_path="memory.raw")` (whole dump; no per-process filter)
        - Record running process trees, injected threads, and in-memory config blocks.
 
     D. Disk & Filesystem Evidence (if Disk image / MFT present):

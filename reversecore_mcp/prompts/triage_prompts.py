@@ -44,9 +44,8 @@ def vulnerability_triage_mode(crash_log: str = "") -> str:
     - Instruction Pointer (PC/RIP): Address and function where crash occurred.
 
     Tool command for automated ASan parsing:
-        triage_asan_log(
-            log_content="<raw ASan/UBSan text>",
-            binary_path="<target binary in workspace>"
+        cve_triage_crash(
+            crash_log_or_text="<raw ASan/UBSan text>"
         )
 
     PHASE 2: CALLSTACK & LIFECYCLE RECONSTRUCTION
@@ -100,7 +99,7 @@ def vulnerability_triage_mode(crash_log: str = "") -> str:
     PHASE 5: REMEDIATION & POC MINIMIZATION
     ---------------------------------------------------------------------------
     - Provide exact C/C++ diff or patch recommendations (e.g., bounds checking, safe allocators, RAII).
-    - Minimize the crash input with `minimize_poc_file()` to produce the smallest reproducible payload.
+    - Minimize the crash input with `cve_minimize_poc(binary_path=..., crash_input_path=...)` to produce the smallest reproducible payload.
     - Provide ASan reproduction commands: `clang -fsanitize=address,undefined -g ...`
 
     ═══════════════════════════════════════════════════════════════════════════

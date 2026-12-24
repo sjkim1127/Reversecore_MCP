@@ -412,18 +412,6 @@ async def batch_execute(
     results.sort(key=lambda x: x["index"])
     errors.sort(key=lambda x: x["index"])
 
-    tx_status = None
-    if atomic and tx_id is not None:
-        from reversecore_mcp.core.transaction import get_transaction_manager
-
-        mgr = get_transaction_manager()
-        if errors:
-            mgr.rollback(tx_id=tx_id, reason="Batch item failed in atomic mode")
-            tx_status = "ROLLED_BACK"
-        else:
-            mgr.commit(tx_id=tx_id)
-            tx_status = "COMMITTED"
-
     resp_data: dict[str, Any] = {
         "requested": len(operations),
         "completed": len(results),
@@ -431,9 +419,42 @@ async def batch_execute(
         "results": results,
         "errors": errors,
     }
-    if atomic:
+
+    if atomic and tx_id is not None:
+        from reversecore_mcp.core.exceptions import TransactionError
+        from reversecore_mcp.core.transaction import (
+            TransactionRestoreError,
+            get_transaction_manager,
+        )
+
+        mgr = get_transaction_manager()
         resp_data["transaction_id"] = tx_id
-        resp_data["transaction_status"] = tx_status
+        try:
+            if errors:
+                mgr.rollback(tx_id=tx_id, reason="Batch item failed in atomic mode")
+                resp_data["transaction_status"] = "ROLLED_BACK"
+            else:
+                mgr.commit(tx_id=tx_id)
+                resp_data["transaction_status"] = "COMMITTED"
+        except TransactionRestoreError as exc:
+            resp_data["transaction_status"] = "ROLLBACK_FAILED"
+            return failure(
+                "TRANSACTION_RESTORE_FAILED",
+                f"Atomic batch failed and could not be rolled back: {exc}",
+                recovery_hint=(
+                    "Changes made by the batch may still be in place. Remove the cause, "
+                    "then call transaction_rollback."
+                ),
+                **resp_data,
+            )
+        except TransactionError as exc:
+            resp_data["transaction_status"] = "UNKNOWN"
+            return failure(
+                "TRANSACTION_ERROR",
+                f"Could not finish the atomic batch transaction: {exc}",
+                recovery_hint="Call transaction_status to see which changes were kept.",
+                **resp_data,
+            )
 
     return success(
         resp_data,

@@ -69,9 +69,10 @@ async def run_deobfuscation_pipeline_impl(
         timeout: Maximum execution timeout in seconds.
 
     Returns:
-        ToolResult with the integrated analysis and per-engine status. Partial
-        runs use ``INCOMPLETE`` for ``obfuscation_level``; total engine failure
-        returns ``ANALYSIS_FAILED`` with diagnostics instead of a clean verdict.
+        ToolResult with the integrated analysis and per-engine status. Runs with
+        a failed or incomplete engine use ``INCOMPLETE`` for
+        ``obfuscation_level``; total engine failure returns ``ANALYSIS_FAILED``
+        with diagnostics instead of a clean verdict.
     """
     safe_path = validate_file_path(file_path)
     if not safe_path.exists() or not safe_path.is_file():
@@ -106,8 +107,15 @@ async def run_deobfuscation_pipeline_impl(
 
     for engine_name, engine_result in engine_results.items():
         if isinstance(engine_result, ToolSuccess) and isinstance(engine_result.data, dict):
-            engine_status[engine_name] = {"status": "success"}
-            engine_data[engine_name] = engine_result.data
+            data = engine_result.data
+            if data.get("analysis_complete") is False:
+                engine_status[engine_name] = {
+                    "status": "incomplete",
+                    "message": str(data.get("summary") or "The engine skipped part of the file."),
+                }
+            else:
+                engine_status[engine_name] = {"status": "success"}
+            engine_data[engine_name] = data
         elif isinstance(engine_result, ToolError):
             diagnostic: dict[str, Any] = {
                 "status": "error",
@@ -193,7 +201,8 @@ async def run_deobfuscation_pipeline_impl(
     else:
         observed_obfuscation_level = "LOW"
 
-    pipeline_status = "complete" if successful_engine_count == len(engine_results) else "partial"
+    all_succeeded = all(status["status"] == "success" for status in engine_status.values())
+    pipeline_status = "complete" if all_succeeded else "partial"
     obfuscation_level = (
         observed_obfuscation_level if pipeline_status == "complete" else "INCOMPLETE"
     )

@@ -23,6 +23,15 @@ from reversecore_mcp.tools.cve_hunter.poc_minimizer import (
 )
 
 
+def _reproducible_baseline():
+    """Treat the input as crashing: the stand-in binaries here cannot be executed."""
+    return patch(
+        "reversecore_mcp.tools.cve_hunter.poc_minimizer._classify_input_crash",
+        new_callable=AsyncMock,
+        return_value=CrashClassification(kind="signal", detail="SIGSEGV"),
+    )
+
+
 @pytest.fixture
 def workspace_file():
     ws = get_workspace_config().workspace
@@ -374,9 +383,12 @@ class TestPocMinimizer:
         async def mock_causes_crash(binary_path, data, timeout=5):
             return b"CRASH" in data
 
-        with patch(
-            "reversecore_mcp.tools.cve_hunter.poc_minimizer._test_input_causes_crash",
-            side_effect=mock_causes_crash,
+        with (
+            _reproducible_baseline(),
+            patch(
+                "reversecore_mcp.tools.cve_hunter.poc_minimizer._test_input_causes_crash",
+                side_effect=mock_causes_crash,
+            ),
         ):
             res = await minimize_poc_impl(
                 binary_path=str(test_bin),
@@ -406,9 +418,12 @@ class TestPocMinimizer:
         async def mock_causes_crash(binary_path, data, timeout=5):
             return len(data) > 600 and data[600] == 0xCC
 
-        with patch(
-            "reversecore_mcp.tools.cve_hunter.poc_minimizer._test_input_causes_crash",
-            side_effect=mock_causes_crash,
+        with (
+            _reproducible_baseline(),
+            patch(
+                "reversecore_mcp.tools.cve_hunter.poc_minimizer._test_input_causes_crash",
+                side_effect=mock_causes_crash,
+            ),
         ):
             res = await minimize_poc_impl(
                 binary_path=str(test_bin),
@@ -438,6 +453,7 @@ class TestPocMinimizer:
             return True
 
         with (
+            _reproducible_baseline(),
             patch(
                 "reversecore_mcp.tools.cve_hunter.poc_minimizer._test_input_causes_crash",
                 side_effect=mock_causes_crash,

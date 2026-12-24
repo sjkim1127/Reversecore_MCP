@@ -357,7 +357,8 @@ class TestExtractMitigations:
 
         with patch("builtins.isinstance", side_effect=TypeError("mock error")):
             result = _extract_mitigations(None)
-            assert result["nx"] is False
+            # Nothing was determined, so nothing may be reported as disabled.
+            assert result["nx"] is None
 
     def test_extract_mitigations_elf_partial_relro_only(self):
         from reversecore_mcp.tools.analysis.lief_tools import _extract_mitigations

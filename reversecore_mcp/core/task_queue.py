@@ -15,6 +15,7 @@ from typing import Any, cast
 from arq import create_pool
 from arq.connections import RedisSettings
 from arq.jobs import Job, JobStatus
+from arq.worker import func
 
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.logging_config import get_logger
@@ -161,79 +162,63 @@ async def run_task_or_fallback(
     fallback_func: Callable[..., Coroutine[Any, Any, ToolResult]],
     *args: Any,
     run_async: bool = False,
-    timeout_seconds: float | None = None,
     **kwargs: Any,
 ) -> ToolResult:
-    """Submit a task to the queue or fall back to direct execution.
+    """Run a task in-process, or submit it to the queue as a background job.
+
+    Only ``run_async=True`` uses the queue. A synchronous call runs in-process,
+    so it never waits for a worker that may not exist.
 
     Args:
         task_name: The registered ARQ function name (e.g. 'task_run_yara').
-        fallback_func: The actual local implementation to run if queue is bypassed/unavailable.
-        run_async: If True, return job ID immediately instead of waiting for result.
-        timeout_seconds: Optional timeout for waiting for the job result.
-        args, kwargs: Arguments passed to the function.
+        fallback_func: The local implementation, used in-process.
+        run_async: If True, enqueue the job and return its ID immediately. Runs
+            in-process when the queue is unavailable.
+        args, kwargs: Arguments passed to the function. ``_bypass_queue`` is
+            managed here and never forwarded to the queue.
 
     Returns:
-        ToolResult from the task execution or fallback.
+        ToolResult with the queued job ID, or the result of the in-process run.
     """
     import inspect
 
+    kwargs.pop("_bypass_queue", None)
+
     sig = inspect.signature(fallback_func)
-    has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-    has_bypass = "_bypass_queue" in sig.parameters
+    accepts_bypass = "_bypass_queue" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
-    def get_fallback_kwargs(bypass: bool = False) -> dict[str, Any]:
-        fk = kwargs.copy()
-        if bypass:
-            fk["_bypass_queue"] = True
-        if not (has_kwargs or has_bypass):
-            fk.pop("_bypass_queue", None)
-        return fk
+    async def run_in_process() -> ToolResult:
+        # The flag stops the tool from dispatching back to this function.
+        bypass = {"_bypass_queue": True} if accepts_bypass else {}
+        return await fallback_func(*args, **kwargs, **bypass)
 
-    _bypass_queue = kwargs.get("_bypass_queue", False)
-    if _bypass_queue:
-        logger.debug(f"Bypassing queue for task '{task_name}' (executing directly in-process).")
-        return await fallback_func(*args, **get_fallback_kwargs(bypass=True))
+    if not run_async:
+        return await run_in_process()
 
     pool = await get_arq_pool()
     if pool is None:
         logger.info(f"Task queue unavailable. Executing '{task_name}' directly in-process.")
-        return await fallback_func(*args, **get_fallback_kwargs(bypass=True))
+        return await run_in_process()
 
     try:
-        # Enqueue the job on ARQ
-        # Map arguments to worker task
         job = await pool.enqueue_job(task_name, *args, **kwargs)
-        logger.info(f"Enqueued job {job.job_id} for task '{task_name}'.")
-
-        if run_async:
-            return success(
-                {
-                    "status": "queued",
-                    "job_id": job.job_id,
-                    "message": f"Job enqueued. Query status using 'get_job_result' tool with job ID: {job.job_id}",
-                }
-            )
-
-        # Wait for the job to complete and return its result
-        # Ensure we pass the configured default timeout or custom timeout
-        effective_timeout = timeout_seconds or get_config().default_tool_timeout or 300.0
-        try:
-            result = await job.result(timeout=effective_timeout)
-            return cast(ToolResult, result)
-        except asyncio.TimeoutError:
-            logger.error(f"Job {job.job_id} ({task_name}) timed out after {effective_timeout}s.")
-            return failure(
-                "TIMEOUT",
-                f"Task execution timed out after {effective_timeout} seconds on queue.",
-                timeout_seconds=int(effective_timeout),
-            )
-
+        job_id = job.job_id
     except Exception as e:
         logger.warning(
             f"Queue submission failed for '{task_name}': {e}. Falling back to direct execution."
         )
-        return await fallback_func(*args, **get_fallback_kwargs(bypass=True))
+        return await run_in_process()
+
+    logger.info(f"Enqueued job {job_id} for task '{task_name}'.")
+    return success(
+        {
+            "status": "queued",
+            "job_id": job_id,
+            "message": f"Job enqueued. Query status using 'get_job_result' tool with job ID: {job_id}",
+        }
+    )
 
 
 # =============================================================================
@@ -258,7 +243,13 @@ async def task_smart_decompile(
     )
 
 
-async def task_run_yara(ctx: Any, file_path: str, rule_file: str, timeout: int) -> ToolResult:
+async def task_run_yara(
+    ctx: Any,
+    file_path: str,
+    rule_file: str | None = None,
+    category: str | None = None,
+    timeout: int = 300,
+) -> ToolResult:
     """ARQ Worker proxy for run_yara."""
     logger.info(f"Worker executing task_run_yara for {file_path}")
     from reversecore_mcp.tools.malware.yara_tools import run_yara
@@ -267,6 +258,7 @@ async def task_run_yara(ctx: Any, file_path: str, rule_file: str, timeout: int) 
     return await run_yara(
         file_path=file_path,
         rule_file=rule_file,
+        category=category,
         timeout=timeout,
         _bypass_queue=True,
     )
@@ -332,6 +324,11 @@ async def shutdown(ctx: Any) -> None:
     logger.info("ARQ Worker shutting down...")
 
 
+# Ceiling for one background job. ARQ's default of 300s would cancel exactly the
+# long analyses the queue exists for; each tool still applies its own timeout.
+_JOB_TIMEOUT_SECONDS = 4 * 3600
+
+
 class WorkerSettings:
     """Settings class for ARQ Worker.
 
@@ -339,10 +336,13 @@ class WorkerSettings:
     """
 
     functions = [
-        task_smart_decompile,
-        task_run_yara,
-        task_run_strings,
-        task_vulnerability_hunter,
+        func(task, timeout=_JOB_TIMEOUT_SECONDS)
+        for task in (
+            task_smart_decompile,
+            task_run_yara,
+            task_run_strings,
+            task_vulnerability_hunter,
+        )
     ]
     # Dynamically grab the redis url from configuration
     redis_settings = _redis_settings_from_config()

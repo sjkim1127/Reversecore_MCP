@@ -1,5 +1,6 @@
 """Unit tests for Radare2 MCP tools module (security-hardened)."""
 
+import base64
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -736,12 +737,26 @@ class TestMcpToolsMocked:
         """Radare2_set_function_prototype should set and confirm."""
         plugin = registered_plugin
 
+        applied = []
+
+        def fake_cmd(command):
+            if command.startswith("afij"):
+                return '[{"addr": 4198400, "name": "fcn.00401000"}]'
+            if command.startswith("?v"):
+                return "0x401000"
+            if command.startswith("afs void"):
+                applied.append(command)
+                return ""
+            return "void foo ();" if applied else "fcn.00401000 ();"
+
+        mock_session.cmd.side_effect = fake_cmd
+
         with patch.object(plugin, "_get_or_create_session", return_value=mock_session):
             tool = plugin._tools["Radare2_set_function_prototype"]
             result = await tool("/app/test.bin", address="0x401000", prototype="void foo()")
 
         assert result["status"] == "success"
-        mock_session.cmd.assert_called()
+        assert applied == ["afs void foo() @ 0x401000"]
 
     @pytest.mark.asyncio
     async def test_Radare2_set_function_prototype_empty(self, registered_plugin):
@@ -808,16 +823,25 @@ class TestMcpToolsMocked:
     @pytest.mark.asyncio
     async def test_Radare2_xrefs_to_success(self, registered_plugin, mock_session):
         plugin = registered_plugin
-        mock_session.cmd.return_value = "xref from 0x401020"
+        mock_session.cmd.return_value = '[{"from": 4198432, "type": "CALL"}]'
         with patch.object(plugin, "_get_or_create_session", return_value=mock_session):
             tool = plugin._tools["Radare2_xrefs_to"]
             result = await tool("/app/test.bin", address="0x401000")
         assert result["status"] == "success"
+        assert result["xref_count"] == 1
 
     @pytest.mark.asyncio
     async def test_Radare2_rename_function_success(self, registered_plugin, mock_session):
         plugin = registered_plugin
-        mock_session.cmd.return_value = ""
+
+        def fake_cmd(command):
+            if command.startswith("afij"):
+                return '[{"addr": 4198400, "name": "new_name"}]'
+            if command.startswith("?v"):
+                return "0x401000"
+            return ""
+
+        mock_session.cmd.side_effect = fake_cmd
         with patch.object(plugin, "_get_or_create_session", return_value=mock_session):
             tool = plugin._tools["Radare2_rename_function"]
             result = await tool("/app/test.bin", address="0x401000", name="new_name")
@@ -826,7 +850,16 @@ class TestMcpToolsMocked:
     @pytest.mark.asyncio
     async def test_Radare2_set_comment_success(self, registered_plugin, mock_session):
         plugin = registered_plugin
-        mock_session.cmd.return_value = ""
+        stored = []
+
+        def fake_cmd(command):
+            if command.startswith("CCu base64:"):
+                encoded = command.removeprefix("CCu base64:").split(" @ ")[0]
+                stored[:] = [base64.b64decode(encoded).decode()]
+                return ""
+            return "".join(stored)
+
+        mock_session.cmd.side_effect = fake_cmd
         with patch.object(plugin, "_get_or_create_session", return_value=mock_session):
             tool = plugin._tools["Radare2_set_comment"]
             result = await tool("/app/test.bin", address="0x401000", message="test comment")
@@ -920,7 +953,16 @@ class TestMcpToolsMocked:
     @pytest.mark.asyncio
     async def test_Radare2_rename_flag_success(self, registered_plugin, mock_session):
         plugin = registered_plugin
-        mock_session.cmd.return_value = ""
+        flags = ["old_flag"]
+
+        def fake_cmd(command):
+            if command == "fj":
+                return "[" + ",".join(f'{{"name": "{name}"}}' for name in flags) + "]"
+            if command.startswith("fr "):
+                flags[:] = [command.split()[2]]
+            return ""
+
+        mock_session.cmd.side_effect = fake_cmd
         with patch.object(plugin, "_get_or_create_session", return_value=mock_session):
             tool = plugin._tools["Radare2_rename_flag"]
             result = await tool(

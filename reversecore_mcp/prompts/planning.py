@@ -39,6 +39,8 @@ def auto_planning_mode(
     3. `stop_conditions`: Definite criteria for early stopping when the objective is met.
     4. `missing_dependencies`: Host environment or profile constraints with suggested fallbacks.
 
+    A step with a non-empty `needs_input` cannot run yet: supply those parameters first.
+
     PHASE 2: DEPTH-TIERED EXECUTION
     ---------------------------------------------------------------------------
     Follow the tiered depth model:

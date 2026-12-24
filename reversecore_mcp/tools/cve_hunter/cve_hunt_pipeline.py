@@ -23,6 +23,7 @@ from reversecore_mcp.tools.cve_hunter.poc_minimizer import (
     MAX_C_POC_PAYLOAD_SIZE,
     generate_c_poc_harness,
     generate_python_poc_script,
+    is_c_linkable,
 )
 
 logger = get_logger(__name__)
@@ -203,6 +204,8 @@ async def hunt_cve_pipeline_impl(
         fuzz_data = {}
         fuzz_success = False
     fuzz_execution_status = fuzz_data.get("execution_status", "failed")
+    warnings = list(fuzz_res.warnings) if fuzz_success else []
+    unlinked_diagnostics = fuzz_data.get("unlinked_diagnostics", [])
     fuzz_completed = fuzz_success and fuzz_execution_status in {"completed", "crash_detected"}
     fuzzed_executable = (
         fuzz_data.get("target_binary")
@@ -241,7 +244,7 @@ async def hunt_cve_pipeline_impl(
             )
 
         external_triage = triage_asan_log(raw_crash_log)
-        if not external_triage["is_sanitizer_report"]:
+        if not (external_triage["is_sanitizer_report"] or external_triage["is_libfuzzer_report"]):
             return failure(
                 "INVALID_CRASH_LOG",
                 "The supplied text does not contain a recognized sanitizer crash report.",
@@ -346,10 +349,23 @@ async def hunt_cve_pipeline_impl(
 
     if not triaged_crashes and external_triage is None:
         # A completed clean run is a valid result, but it is not a vulnerability finding.
+        if unlinked_diagnostics:
+            finding_status = "unclassified"
+            summary = (
+                f"Fuzzing completed for '{safe_path.name}' without a crash, but UBSan reported "
+                "undefined behavior that no crash input accounts for (see "
+                "unlinked_diagnostics); no vulnerability classification was produced."
+            )
+        else:
+            finding_status = "none"
+            summary = (
+                f"Fuzzing completed for '{safe_path.name}' with no sanitizer crash observed; "
+                "no vulnerability finding was produced."
+            )
         result_payload: dict[str, Any] = {
             "target_file": str(safe_path),
             "fuzzed_executable": fuzzed_executable,
-            "finding_status": "none",
+            "finding_status": finding_status,
             "analysis_status": "complete",
             "execution_status": "completed",
             "target_function": None,
@@ -368,12 +384,13 @@ async def hunt_cve_pipeline_impl(
                 "findings_count": 0,
             },
             "triaged_crashes": [],
+            "unlinked_diagnostics": unlinked_diagnostics,
             "standalone_python_poc": None,
             "standalone_c_poc": None,
             "cve_security_advisory_markdown": None,
-            "summary": f"Fuzzing completed for '{safe_path.name}' with no sanitizer crash observed; no vulnerability finding was produced.",
+            "summary": summary,
         }
-        return success(result_payload)
+        return success(result_payload, warnings=warnings)
 
     if not triaged_crashes and external_triage is not None:
         triaged_crashes.append(external_triage)
@@ -386,6 +403,7 @@ async def hunt_cve_pipeline_impl(
         crash_count = reported_crashes if isinstance(reported_crashes, int) else 0
         artifact_paths = fuzz_data.get("crash_artifacts", [])
         analysis_status = "complete" if fuzz_completed else "partial"
+        evidence_kind = "libFuzzer" if primary_triage.get("is_libfuzzer_report") else "Sanitizer"
         return success(
             {
                 "target_file": str(safe_path),
@@ -411,15 +429,17 @@ async def hunt_cve_pipeline_impl(
                     "crash_artifacts": artifact_paths,
                 },
                 "triaged_crashes": triaged_crashes,
+                "unlinked_diagnostics": unlinked_diagnostics,
                 "standalone_python_poc": None,
                 "standalone_c_poc": None,
                 "cve_security_advisory_markdown": None,
                 "summary": (
-                    f"Sanitizer evidence for '{safe_path.name}' was preserved as "
+                    f"{evidence_kind} evidence for '{safe_path.name}' was preserved as "
                     f"'{primary_triage.get('bug_type', 'unknown')}', but its error class has "
                     "no CWE/CVSS mapping; no vulnerability classification, PoC, or advisory was generated."
                 ),
-            }
+            },
+            warnings=warnings,
         )
 
     # Stage 4: Generate PoCs only from the linked crash artifact bytes.
@@ -433,9 +453,15 @@ async def hunt_cve_pipeline_impl(
             cwe_id=primary_triage["cwe_id"],
             bug_name=primary_triage["cwe_name"],
         )
-        if 0 < len(primary_payload) <= MAX_C_POC_PAYLOAD_SIZE:
+        faulting_function = primary_triage.get("faulting_function", "unknown")
+        if not is_c_linkable(faulting_function):
+            poc_note = (
+                f"The C harness was omitted because `{faulting_function}` is not a function "
+                "a C program can declare and call (unresolved or C++ symbol)."
+            )
+        elif 0 < len(primary_payload) <= MAX_C_POC_PAYLOAD_SIZE:
             c_poc = generate_c_poc_harness(
-                target_function=primary_triage.get("faulting_function", "parse_data"),
+                target_function=faulting_function,
                 payload_bytes=primary_payload,
                 cwe_id=primary_triage["cwe_id"],
             )
@@ -492,6 +518,7 @@ async def hunt_cve_pipeline_impl(
             "crash_artifacts": artifact_paths,
         },
         "triaged_crashes": triaged_crashes,
+        "unlinked_diagnostics": unlinked_diagnostics,
         "standalone_python_poc": py_poc,
         "standalone_c_poc": c_poc,
         "cve_security_advisory_markdown": advisory_md,
@@ -503,4 +530,4 @@ async def hunt_cve_pipeline_impl(
         ),
     }
 
-    return success(result_payload)
+    return success(result_payload, warnings=warnings)

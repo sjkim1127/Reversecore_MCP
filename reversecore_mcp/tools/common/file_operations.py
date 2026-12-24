@@ -1,8 +1,9 @@
 """File operation tools for managing workspace and file handling."""
 
+import re
 import shutil
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastmcp import Context
 from pydantic import Field
@@ -26,6 +27,29 @@ from reversecore_mcp.core.security import validate_file_path
 
 DEFAULT_TIMEOUT = get_config().default_tool_timeout
 
+_IMAGE_DESCRIPTIONS = (
+    ("png image data", "image/png"),
+    ("jpeg image data", "image/jpeg"),
+    ("gif image data", "image/gif"),
+    ("tiff image data", "image/tiff"),
+    ("riff (little-endian) data, web/p image", "image/webp"),
+    ("svg scalable vector graphics image", "image/svg+xml"),
+)
+
+
+def _infer_mime_type(description: str) -> str:
+    """Infer a MIME type from a ``file`` description, which must not contain the path."""
+    # Universal binaries add one line per architecture, each repeating the path
+    summary = description.split("\n", 1)[0].lower()
+    for prefix, mime_type in _IMAGE_DESCRIPTIONS:
+        if summary.startswith(prefix):
+            return mime_type
+    if re.search(r"\btext\b", summary):
+        return "text/plain"
+    if "executable" in summary:
+        return "application/x-executable"
+    return "application/octet-stream"
+
 
 @log_execution(tool_name="run_file")
 @track_metrics("run_file")
@@ -34,29 +58,23 @@ async def run_file(file_path: str, timeout: int = DEFAULT_TIMEOUT) -> ToolResult
     """Identify file metadata using the ``file`` CLI utility."""
 
     validated_path = validate_file_path(file_path)
-    cmd = ["file", str(validated_path)]
-    output, bytes_read = await execute_subprocess_async(
+    # -b keeps the path out of the text that is classified below
+    cmd = ["file", "-b", str(validated_path)]
+    description, bytes_read = await execute_subprocess_async(
         cmd,
         max_output_size=1_000_000,
         timeout=timeout,
     )
-    output = output.strip()
-
-    # Try to infer mime type from output (simple heuristic)
-    mime_type = "application/octet-stream"
-    if "text" in output.lower():
-        mime_type = "text/plain"
-    elif "executable" in output.lower():
-        mime_type = "application/x-executable"
-    elif "image" in output.lower():
-        mime_type = "image/" + output.split()[0].lower()
+    description = description.strip()
+    output = f"{validated_path}: {description}"
 
     return success(
         {
             "file_type": output,
+            "description": description,
             "file_path": str(validated_path),
             "file_name": validated_path.name,
-            "mime_type": mime_type,
+            "mime_type": _infer_mime_type(description),
         },
         bytes_read=bytes_read,
         raw_output=output,
@@ -336,18 +354,17 @@ async def scan_workspace(
     ctx: Context | None = None,
 ) -> ToolResult:
     """
-    Batch scan all files in the workspace using multiple tools in parallel.
+    Batch identify the files in the workspace and parse the binaries among them.
 
-    This tool performs a comprehensive scan of the workspace to identify files,
-    analyze binaries, and detect threats. It runs 'run_file', 'parse_binary_with_lief',
-    and 'run_yara' (if rules exist) on all matching files concurrently.
+    Runs 'run_file' on every matching file and 'parse_binary_with_lief' on the
+    executables, concurrently. YARA is not run and no threat detection is done:
+    call 'run_yara' with a rule file for that.
 
     **Workflow:**
     1. Identify files matching patterns (default: all files)
     2. Run 'file' command on all files
     3. Run 'LIEF' analysis on executable files
-    4. Run 'YARA' scan if rules are available
-    5. Aggregate results into a single report
+    4. Aggregate results into a single report
 
     Args:
         file_patterns: List of glob patterns to include (e.g., ["*.exe", "*.dll"]).
@@ -356,7 +373,10 @@ async def scan_workspace(
         ctx: FastMCP Context for progress reporting (auto-injected)
 
     Returns:
-        ToolResult with aggregated scan results for all files.
+        ToolResult with results keyed by workspace-relative path. When the timeout
+        is reached, metadata ``status`` is 'timeout' and the data holds
+        ``partial_results`` and ``unfinished_files``; if no file finished, the
+        call fails with TIMEOUT.
     """
     import asyncio
 
@@ -369,16 +389,21 @@ async def scan_workspace(
     if not file_patterns:
         file_patterns = ["*"]
 
-    # 1. Collect files
-    # OPTIMIZATION: Use set to avoid duplicates during collection instead of after
-    files_to_scan_set = set()
+    # 1. Collect files, keyed by workspace-relative path so that each file has
+    # exactly one entry and same-named files in different folders stay apart
+    root = workspace.resolve()
+    files_by_key: dict[str, Path] = {}
     for pattern in file_patterns:
         for f in workspace.glob(pattern):
             # Skip matches that escape the workspace via ".." or symlinks
-            if f.is_file() and f.resolve().is_relative_to(workspace.resolve()):
-                files_to_scan_set.add(f)
+            if not (f.is_file() and f.resolve().is_relative_to(root)):
+                continue
+            located = f.parent.resolve() / f.name  # collapses ".." in the pattern
+            if not located.is_relative_to(root):
+                located = f.resolve()
+            files_by_key[located.relative_to(root).as_posix()] = located
 
-    files_to_scan = list(files_to_scan_set)
+    files_to_scan = sorted(files_by_key.items())
 
     if not files_to_scan:
         return success({"files": [], "summary": "No files found matching patterns"}, file_count=0)
@@ -386,14 +411,17 @@ async def scan_workspace(
     total_files = len(files_to_scan)
 
     # 2. Define scan tasks
-    results = {}
+    results: dict[str, dict[str, Any]] = {}
     completed_count = 0
 
-    async def scan_single_file(file_path: Path, index: int):
+    async def scan_single_file(key: str, file_path: Path) -> None:
         nonlocal completed_count
         path_str = str(file_path)
-        file_name = file_path.name
-        file_result = {"name": file_name, "path": path_str}
+        file_result: dict[str, Any] = {
+            "name": file_path.name,
+            "relative_path": key,
+            "path": path_str,
+        }
 
         # Task 1: run_file (async)
         # We call the tool function directly. Since it's async, we await it.
@@ -407,9 +435,11 @@ async def scan_workspace(
 
         # Task 2: LIEF (sync, run in thread)
         # Only for likely binaries
-        if "executable" in str(
-            file_result.get("file_type", "")
-        ).lower() or file_path.suffix.lower() in [
+        file_info = file_result.get("file_type")
+        is_executable = (
+            isinstance(file_info, dict) and file_info.get("mime_type") == "application/x-executable"
+        )
+        if is_executable or file_path.suffix.lower() in [
             ".exe",
             ".dll",
             ".so",
@@ -432,48 +462,58 @@ async def scan_workspace(
             except Exception as e:
                 file_result["lief_error"] = str(e)
 
-        # Task 3: YARA (sync, run in thread)
-        # Check if we have a default yara rule file or if user provided one (not supported in this batch mode yet, skipping for now or using default)
-        # For now, we skip YARA in batch mode unless we have a default rule path in config,
-        # but let's assume we might want to add it later.
-        # To keep it simple and robust, we'll skip YARA for now in this initial implementation
-        # unless we want to scan against a specific rule file which isn't passed here.
+        # Recorded as soon as it is complete, so that a timeout keeps it
+        results[key] = file_result
 
         # Report progress
         completed_count += 1
         if ctx:
             await ctx.report_progress(completed_count, total_files)
 
-        return file_name, file_result
-
     # 3. Run scans in parallel
     # Limit concurrency to avoid overwhelming the system
     semaphore = asyncio.Semaphore(5)  # Process 5 files at a time
 
-    async def sem_scan(file_path, index):
+    async def sem_scan(key: str, file_path: Path) -> None:
         async with semaphore:
-            return await scan_single_file(file_path, index)
+            await scan_single_file(key, file_path)
 
-    tasks = [sem_scan(f, i) for i, f in enumerate(files_to_scan)]
+    tasks = [sem_scan(key, path) for key, path in files_to_scan]
 
     # Wait for all tasks with global timeout
+    timed_out = False
     try:
-        scan_results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
-        for name, res in scan_results:
-            results[name] = res
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout)
     except asyncio.TimeoutError:
+        timed_out = True
+
+    scanned = {key: results[key] for key, _ in files_to_scan if key in results}
+    if timed_out:
+        unfinished = [key for key, _ in files_to_scan if key not in results]
+        if not scanned:
+            return failure(
+                "TIMEOUT",
+                f"Scan timed out after {timeout}s before any file finished",
+                recovery_hint="Raise the timeout or narrow file_patterns.",
+                retryable=True,
+                unfinished_files=unfinished,
+            )
         return success(
-            {"partial_results": results, "error": "Scan timed out"},
-            file_count=len(files_to_scan),
-            scanned_count=len(results),
+            {
+                "partial_results": scanned,
+                "unfinished_files": unfinished,
+                "error": "Scan timed out",
+            },
+            file_count=total_files,
+            scanned_count=len(scanned),
             status="timeout",
         )
 
     return success(
-        {"files": results},
-        file_count=len(files_to_scan),
+        {"files": scanned},
+        file_count=total_files,
         status="completed",
-        description=f"Batch scan completed for {len(files_to_scan)} files",
+        description=f"Batch scan completed for {total_files} files",
     )
 
 

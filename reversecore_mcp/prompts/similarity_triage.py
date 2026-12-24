@@ -63,7 +63,7 @@ def similarity_triage_mode(
        - Extract domain suffixes, URI paths, C2 communication protocols, mutexes, and named pipes.
 
     4. Cryptographic Primitives (STRONG):
-       - Call `find_crypto_constants(file_path="{target_file}")`
+       - Call `scan_crypto_constants(file_path="{target_file}")`
        - Identify crypto algorithms (e.g. ChaCha20 constants, AES S-boxes, RC4 key schedules).
 
     5. Function Bytecode Signatures (STRONG):

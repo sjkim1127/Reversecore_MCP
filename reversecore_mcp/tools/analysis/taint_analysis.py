@@ -562,6 +562,21 @@ async def _find_source_calls(binary_path: str, timeout: int) -> list[dict[str, A
 # ---------------------------------------------------------------------------
 
 
+def _is_resolved(call: dict[str, Any]) -> bool:
+    """Return True if the call site has a concrete address."""
+    return bool(call.get("resolved", bool(call.get("call_address"))))
+
+
+def _one_call_per_api(calls: list[dict[str, Any]], api_key: str) -> list[dict[str, Any]]:
+    """Keep one call site per API, preferring a resolved one."""
+    chosen: dict[str, dict[str, Any]] = {}
+    for call in calls:
+        current = chosen.get(call[api_key])
+        if current is None or (_is_resolved(call) and not _is_resolved(current)):
+            chosen[call[api_key]] = call
+    return list(chosen.values())
+
+
 @log_execution(tool_name="taint_trace")
 @track_metrics("taint_trace")
 @handle_tool_errors
@@ -602,7 +617,8 @@ async def taint_trace(
             to verify path reachability and extract concrete inputs.
             Set to ``False`` for fast static-only analysis (no angr).
         max_paths: Maximum number of source→sink paths to analyse and return.
-            Default: 10.
+            Every sink API gets one path before any sink gets a second one;
+            ``statistics`` reports how many pairs were left out. Default: 10.
         timeout: Total analysis timeout in seconds. Default: 300.
         ctx: Optional FastMCP context for streaming progress.
 
@@ -629,6 +645,8 @@ async def taint_trace(
         ...     print(f"{path['source_api']} → {path['sink_api']}: {path['concrete_input']}")
     """
     validated_path = validate_file_path(file_path)
+    if max_paths < 1:
+        return failure("VALIDATION_ERROR", "max_paths must be at least 1")
 
     # Validate / filter sources and sinks
     active_sources = (
@@ -700,19 +718,21 @@ async def taint_trace(
     # ── Step 2: Build source→sink path candidates ───────────────────────────
     severity_order = {"critical": 4, "high": 3, "medium": 2, "low": 1}
 
-    # Create path candidates (source × sink combinations)
-    path_candidates: list[dict[str, Any]] = []
-    for sink in sink_calls[:max_paths]:
-        for source in source_calls[:5]:  # Max 5 sources per sink
-            path_candidates.append(
+    # One candidate per (source API, sink API) pair. Call sites are collapsed
+    # first, so an API with many of them cannot use up max_paths on its own.
+    path_candidates: list[tuple[int, dict[str, Any]]] = []
+    for sink in _one_call_per_api(sink_calls, "sink_api"):
+        sink_paths: list[dict[str, Any]] = []
+        for source in _one_call_per_api(source_calls, "source_api"):
+            sink_paths.append(
                 {
                     "source_api": source["source_api"],
                     "source_category": source["category"],
                     "source_address": source.get("call_address"),
-                    "source_resolved": source.get("resolved", bool(source.get("call_address"))),
+                    "source_resolved": _is_resolved(source),
                     "sink_api": sink["sink_api"],
                     "sink_address": sink.get("call_address"),
-                    "sink_resolved": sink.get("resolved", bool(sink.get("call_address"))),
+                    "sink_resolved": _is_resolved(sink),
                     "cwe": sink["cwe"],
                     "severity": sink["severity"],
                     "severity_score": severity_order.get(sink["severity"], 0),
@@ -726,28 +746,26 @@ async def taint_trace(
                     "confidence": "low",
                 }
             )
+        sink_paths.sort(key=lambda p: not p["source_resolved"])
+        path_candidates.extend(enumerate(sink_paths))
 
-    # Sort candidates so resolved pairs appear first before unresolved
+    # Every sink's first path is chosen before any sink's second one
     path_candidates.sort(
-        key=lambda p: (
-            1 if (p.get("source_resolved") and p.get("sink_resolved")) else 0,
-            p["severity_score"],
-        ),
-        reverse=True,
+        key=lambda item: (
+            item[0],
+            not (item[1]["source_resolved"] and item[1]["sink_resolved"]),
+            -item[1]["severity_score"],
+        )
     )
-
-    # Deduplicate by (source, sink) pair
-    seen_pairs: set[tuple[str, str]] = set()
-    deduped_paths: list[dict[str, Any]] = []
-    for p in path_candidates:
-        key = (p["source_api"], p["sink_api"])
-        if key not in seen_pairs:
-            seen_pairs.add(key)
-            deduped_paths.append(p)
-
-    # Sort by severity
-    deduped_paths.sort(key=lambda p: p["severity_score"], reverse=True)
-    analysis_paths = deduped_paths[:max_paths]
+    analysis_paths = [path for _, path in path_candidates[:max_paths]]
+    analysis_paths.sort(
+        key=lambda p: (-p["severity_score"], not (p["source_resolved"] and p["sink_resolved"]))
+    )
+    paths_omitted = len(path_candidates) - len(analysis_paths)
+    sinks_not_analyzed = sorted(
+        {path["sink_api"] for _, path in path_candidates}
+        - {path["sink_api"] for path in analysis_paths}
+    )
 
     if ctx:
         await ctx.info(f"   Analyzing {len(analysis_paths)} source→sink path candidates")
@@ -885,6 +903,11 @@ async def taint_trace(
             f"[HIGH] {len(static_paths)} static taint path(s) found but not yet angr-verified. "
             "Run run_fuzzing_campaign() to confirm exploitability with real crash data."
         )
+    if paths_omitted:
+        next_steps.append(
+            f"[WARNING] {paths_omitted} source→sink pair(s) were not analysed because "
+            f"max_paths={max_paths}; raise max_paths to cover them."
+        )
     if top_path:
         next_steps.append(
             f"[INFO] Top path: {top_path['source_api']} → {top_path['sink_api']} "
@@ -914,6 +937,9 @@ async def taint_trace(
                 "sources_present": len(source_calls),
                 "sinks_present": len(sink_calls),
                 "paths_analysed": len(analysis_paths),
+                "paths_candidate_total": len(path_candidates),
+                "paths_omitted": paths_omitted,
+                "sinks_not_analyzed": sinks_not_analyzed,
                 "paths_verified": len(verified_paths),
                 "paths_reachability_only": sum(
                     1 for p in static_paths if p.get("reachability_only")

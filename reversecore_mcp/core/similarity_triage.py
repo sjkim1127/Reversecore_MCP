@@ -8,7 +8,7 @@ per-signal provenance across multiple dimensions:
 - API hash resolvers (resolve_api_hashes)
 - Persistence mechanisms (run_capa, decompilation)
 - C2 infrastructure and indicators (extract_iocs)
-- Crypto constants (find_crypto_constants)
+- Crypto constants (scan_crypto_constants)
 - Normalized function signatures (generate_signature)
 - Behavioral capabilities (run_capa)
 - Notable IOCs (mutexes, named pipes, user-agents)
@@ -655,7 +655,7 @@ def derive_sample_fingerprint(
                 key=f"constant:{c.lower()}",
                 value=c,
                 strength=SignalStrength.STRONG,
-                provenance_tool="find_crypto_constants",
+                provenance_tool="scan_crypto_constants",
                 description=f"Cryptographic constant: {c}",
             )
 

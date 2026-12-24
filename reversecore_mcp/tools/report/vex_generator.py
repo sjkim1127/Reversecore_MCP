@@ -8,6 +8,7 @@ VEX JSON documents based on vulnerability analysis results.
 from __future__ import annotations
 
 import datetime
+import re
 import uuid
 from typing import Any
 
@@ -31,14 +32,15 @@ CONFIDENCE_TO_STATUS = {
 }
 
 # Mapping internal evidence levels (from vulnerability_hunter) to CSAF Justifications
-# Used when status is 'known_not_affected'
+# Used when status is 'known_not_affected'. Evidence that is not listed here does not
+# support any justification, so none is claimed for it.
 EVIDENCE_TO_JUSTIFICATION = {
     "dead_code": "vulnerable_code_not_in_execute_path",
     "static_sink": "vulnerable_code_cannot_be_controlled_by_adversary",
     "guarded_sink": "vulnerable_code_cannot_be_controlled_by_adversary",
-    # default fallback
-    "default": "component_not_present",
 }
+
+_CVE_ID_PATTERN = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)
 
 
 def _generate_document_tracking(
@@ -120,14 +122,13 @@ def generate_csaf_vex(
     # Build Vulnerabilities list
     csaf_vulns = []
     for vuln in vulnerabilities:
-        vuln_id = vuln.get("id", f"VULN-{uuid.uuid4().hex[:8]}")
+        vuln_id = str(vuln.get("id") or f"VULN-{uuid.uuid4().hex[:8]}")
         confidence = vuln.get("confidence", "under_investigation")
-        evidence = vuln.get("evidence_level", "default")
+        evidence = vuln.get("evidence_level")
 
         status = CONFIDENCE_TO_STATUS.get(confidence, "under_investigation")
 
         vuln_entry: dict[str, Any] = {
-            "cve": vuln_id if vuln_id.startswith("CVE-") else None,
             "notes": [
                 {
                     "category": "description",
@@ -138,20 +139,26 @@ def generate_csaf_vex(
             "product_status": {status: [product_id]},
         }
 
-        # Remove null CVE if not applicable
-        if not vuln_entry["cve"]:
-            del vuln_entry["cve"]
+        # "cve" only accepts CVE identifiers; anything else goes into "ids"
+        if _CVE_ID_PATTERN.fullmatch(vuln_id):
+            vuln_entry["cve"] = vuln_id.upper()
+        else:
+            vuln_entry["ids"] = [{"system_name": "Reversecore MCP", "text": vuln_id}]
 
         # If known_not_affected, we must provide a justification via threats section or specific fields
         # In CSAF 2.0, threats category "impact" can be used to describe justifications.
         if status == "known_not_affected":
-            justification = EVIDENCE_TO_JUSTIFICATION.get(
-                evidence, EVIDENCE_TO_JUSTIFICATION["default"]
+            justification = EVIDENCE_TO_JUSTIFICATION.get(str(evidence))
+            details = (
+                f"Justification: {justification}"
+                if justification
+                else "Classified as a false positive. No evidence supporting a CSAF "
+                "justification was recorded by this analysis."
             )
             vuln_entry["threats"] = [
                 {
                     "category": "impact",
-                    "details": f"Justification: {justification}",
+                    "details": details,
                     "product_ids": [product_id],
                 }
             ]

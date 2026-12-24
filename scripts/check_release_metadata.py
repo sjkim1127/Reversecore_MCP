@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MCP_NAME = "io.github.sjkim1127/reversecore-mcp"
 PYPI_NAME = "reversecore-mcp"
 OCI_PREFIX = "ghcr.io/sjkim1127/reversecore_mcp:"
+# A registry reference in a shell script, up to the next space, quote or backslash
+_GHCR_REFERENCE = re.compile(r"""ghcr\.io/[^\s"'\\]+""")
 
 
 def _load_toml(path: Path) -> dict[str, Any]:
@@ -46,6 +48,35 @@ def _project_readme(project: dict[str, Any]) -> Path:
     if isinstance(readme, dict) and isinstance(readme.get("file"), str):
         return ROOT / readme["file"]
     raise ValueError("project.readme must reference a file")
+
+
+def _setup_images() -> list[str]:
+    """Return the image reference that ``reversecore-setup`` writes into client configs."""
+    module = ast.parse((ROOT / "reversecore_mcp" / "setup.py").read_text(encoding="utf-8"))
+    return [
+        node.value.value
+        for node in module.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "DOCKER_IMAGE" for t in node.targets)
+        and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+    ]
+
+
+def _check_image_names(errors: list[str]) -> None:
+    """Require the published image name wherever users are told to run the image."""
+    references = {
+        "reversecore_mcp/setup.py": _setup_images(),
+        "install.sh": _GHCR_REFERENCE.findall((ROOT / "install.sh").read_text(encoding="utf-8")),
+    }
+    for name, images in references.items():
+        if not images:
+            errors.append(f"{name} names no Docker image; expected {OCI_PREFIX}<tag>")
+        errors.extend(
+            f"{name} uses the Docker image {image!r}; expected {OCI_PREFIX}<tag>"
+            for image in images
+            if not image.startswith(OCI_PREFIX)
+        )
 
 
 def validate_release_metadata(tag: str | None = None) -> list[str]:
@@ -97,6 +128,8 @@ def validate_release_metadata(tag: str | None = None) -> list[str]:
             errors.append(f"OCI identifier must be {expected_oci!r}")
         if oci.get("transport", {}).get("type") != "stdio":
             errors.append("OCI package transport must be stdio")
+
+    _check_image_names(errors)
 
     readme_path = _project_readme(project)
     marker = f"<!-- mcp-name: {MCP_NAME} -->"

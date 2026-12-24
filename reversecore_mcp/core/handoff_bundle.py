@@ -38,6 +38,7 @@ from reversecore_mcp.core.analysis_cache import calculate_file_sha256
 from reversecore_mcp.core.case_state import (
     CaseState,
     HypothesisStatus,
+    case_lock,
     get_case_state_manager,
 )
 from reversecore_mcp.core.config import get_config
@@ -309,6 +310,26 @@ def verify_bundle(bundle: Any) -> dict[str, Any]:
     return {"valid": not problems, "problems": problems}
 
 
+def is_bundle_file(path: Path, max_bytes: int) -> bool:
+    """Tell whether an existing file is a handoff bundle.
+
+    Export uses this to decide whether the file may be replaced. Integrity is
+    not checked: a previous export that was edited by hand is still a bundle.
+    """
+    try:
+        if not path.is_file() or path.stat().st_size > max_bytes:
+            return False
+        data = _stdjson.loads(path.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("format") == BUNDLE_FORMAT
+        and isinstance(data.get("manifest"), dict)
+        and isinstance(data.get("sections"), dict)
+    )
+
+
 def _verify_artifacts(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     """Check each referenced artifact against the receiving workspace."""
     workspace = get_config().workspace.resolve()
@@ -440,33 +461,35 @@ async def import_bundle(
     case_dict = sections.get("case_state")
     if case_dict:
         original_id = case_dict["case_id"]
-        existing = await manager.get_case(original_id)
-        new_id = original_id
-        if existing is not None:
-            new_id = f"{original_id}_imported_{uuid.uuid4().hex[:6]}"
-            report["warnings"].append(
-                f"Case {original_id} already exists locally; imported as {new_id} "
-                "(existing case left untouched)."
-            )
-        report["case_state"] = {
-            "status": "would_import" if dry_run else "imported",
-            "original_case_id": original_id,
-            "case_id": new_id,
-            "phase": case_dict.get("phase"),
-        }
-        if not dry_run:
-            imported = CaseState.from_dict({**case_dict, "case_id": new_id})
-            imported.session_id = new_session_id or imported.session_id
-            imported.metadata = {
-                **imported.metadata,
-                "handoff": {
-                    "source_bundle_sha256": bundle_hash,
-                    "original_case_id": original_id,
-                    "imported_at": _utc_now_iso(),
-                    "exported_with": manifest.get("environment", {}),
-                },
+        # Held from the existence check to the save, like every other writer of a case.
+        async with case_lock(original_id):
+            existing = await manager.get_case(original_id)
+            new_id = original_id
+            if existing is not None:
+                new_id = f"{original_id}_imported_{uuid.uuid4().hex[:6]}"
+                report["warnings"].append(
+                    f"Case {original_id} already exists locally; imported as {new_id} "
+                    "(existing case left untouched)."
+                )
+            report["case_state"] = {
+                "status": "would_import" if dry_run else "imported",
+                "original_case_id": original_id,
+                "case_id": new_id,
+                "phase": case_dict.get("phase"),
             }
-            await manager.save_case(imported)
+            if not dry_run:
+                imported = CaseState.from_dict({**case_dict, "case_id": new_id})
+                imported.session_id = new_session_id or imported.session_id
+                imported.metadata = {
+                    **imported.metadata,
+                    "handoff": {
+                        "source_bundle_sha256": bundle_hash,
+                        "original_case_id": original_id,
+                        "imported_at": _utc_now_iso(),
+                        "exported_with": manifest.get("environment", {}),
+                    },
+                }
+                await manager.save_case(imported)
 
     # --- annotations ---
     ann = sections.get("annotations")

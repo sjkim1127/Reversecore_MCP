@@ -1,8 +1,8 @@
 # Docker Compose for Reversecore MCP
 #
 # Usage:
-#   # For x86_64 (Intel/AMD) - Default
-#   docker compose up
+#   # For x86_64 (Intel/AMD). Every service has a profile, so one must be selected.
+#   docker compose --profile x86 up
 #
 #   # For ARM64 (Apple Silicon)
 #   docker compose --profile arm64 up

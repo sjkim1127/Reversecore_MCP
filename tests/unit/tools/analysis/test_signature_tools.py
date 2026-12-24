@@ -14,6 +14,17 @@ from reversecore_mcp.tools.analysis.signature_tools import (
 )
 
 
+@pytest.fixture(autouse=True)
+def resolved_address():
+    """These tests mock radare2 output, so the address lookup is mocked too."""
+    with patch(
+        "reversecore_mcp.tools.analysis.signature_tools._resolve_address",
+        new_callable=AsyncMock,
+        return_value=(0x401000, 4096),
+    ):
+        yield
+
+
 class TestValidateAddressOrFail:
     """Tests for _validate_address_or_fail."""
 
@@ -90,15 +101,8 @@ class TestGenerateSignature:
                 "reversecore_mcp.tools.analysis.signature_tools._execute_r2_command",
                 new_callable=AsyncMock,
             ) as mock_r2,
-            patch(
-                "reversecore_mcp.tools.analysis.signature_tools.execute_subprocess_async",
-                new_callable=AsyncMock,
-            ) as mock_exec,
         ):
-            # First attempt returns all zeros, with analysis_level="-n"
-            # Second attempt returns a valid code block or zeros again
             mock_r2.return_value = ("00000000", 4)
-            mock_exec.return_value = ("00000000", 4)
             result = await generate_signature(str(test_file), "0x401000")
 
         assert result.status == "error"
