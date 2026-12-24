@@ -932,6 +932,30 @@ async def test_e12_signature_db_is_loaded_and_applied(elf, workspace_dir):
     assert [m["address"] for m in matched] == [hex(_r2_value(elf, "sym.copy"))]
 
 
+@pytest.mark.asyncio
+async def test_e12_every_signature_in_the_db_is_counted(elf, workspace_dir):
+    from reversecore_mcp.tools.analysis.diff_tools import match_libraries
+
+    database = workspace_dir / "two.z"
+    subprocess.run(
+        [
+            "r2",
+            "-q",
+            "-c",
+            f"aa;zaf sym.copy a.first;zaf sym.spin second_2;zos {database}",
+            str(elf),
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+
+    result = await match_libraries(str(elf), signature_db=str(database))
+
+    assert result.status == "success", result.message
+    assert result.data["signatures_loaded"] == 2
+
+
 # ---------------------------------------------------------------------------
 # E13: max_paths must not drop whole sinks or sources
 # ---------------------------------------------------------------------------

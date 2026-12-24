@@ -303,7 +303,7 @@ class CrossBinaryTransferEngine:
         return ""
 
     async def _run_radiff2_graphdiff(self, path_a: Path, path_b: Path) -> list[dict[str, Any]]:
-        """Run ``radiff2 -A -C`` to obtain native function diffing if radiff2 exists.
+        """Run radiff2 code diffing (``-C``) to obtain native function matches, if it exists.
 
         The text table is read because radare2 5.x ignores ``-j`` together with ``-C``.
 
@@ -317,10 +317,13 @@ class CrossBinaryTransferEngine:
         if not shutil.which("radiff2"):
             return []
 
-        from reversecore_mcp.tools.analysis.diff_tools import _parse_code_diff
+        from reversecore_mcp.tools.analysis.diff_tools import (
+            _code_diff_command,
+            _parse_code_diff,
+        )
 
         try:
-            cmd = ["radiff2", "-A", "-C", str(path_a), str(path_b)]
+            cmd = _code_diff_command(path_a, path_b)
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.DEVNULL,

@@ -266,7 +266,7 @@ async def deobfuscate_strings_impl(
                 stack_register = _stack_pointer_register(ops)
                 # ``aeip @`` puts the emulated PC on this function; without
                 # it emulation would start at the entry point.
-                esil_cmd = f"aei; aeim; aeip @ {f_offset}; aes 500; pxj 128 @ {stack_register}"
+                esil_cmd = f"aei; aeim; aeip @ {f_offset}; 500aes; pxj 128 @ {stack_register}"
                 px_output = await _run_r2_command(safe_path, esil_cmd, timeout=min(calc_timeout, 5))
                 px_bytes = parse_json_output(px_output)
                 if not px_bytes or not isinstance(px_bytes, list):

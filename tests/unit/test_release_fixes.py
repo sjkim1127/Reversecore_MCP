@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -12,6 +14,7 @@ import pytest_asyncio
 
 from reversecore_mcp.core import r2_helpers
 from reversecore_mcp.core.exceptions import ExecutionTimeoutError
+from reversecore_mcp.tools.analysis import diff_tools
 from reversecore_mcp.tools.radare2 import r2_analysis, r2ghidra_tools
 from reversecore_mcp.tools.radare2.radare2_mcp_tools import Radare2ToolsPlugin
 from tests.unit.test_followup_r2 import HELPER, _build_tiny_elf, _CapturingMCP
@@ -391,3 +394,41 @@ def test_ordinary_text_is_not_a_crash(text):
     from reversecore_mcp.tools.common import meta_tools
 
     assert meta_tools._parse_crash_trace(text) is None
+
+
+# ---------------------------------------------------------------------------
+# radare2 version differences
+# ---------------------------------------------------------------------------
+
+
+def test_no_command_relies_on_a_step_count_argument_for_aes():
+    """radare2 before 6.2 mis-executes "aes N" across a call or jump; "Naes" is exact."""
+    package = Path(r2_helpers.__file__).resolve().parents[1]
+    counted = re.compile(r"""(?<=["'; ])aes (\{|\d)""")
+    offenders = [
+        f"{path.relative_to(package)}:{number}"
+        for path in package.rglob("*.py")
+        for number, line in enumerate(path.read_text().splitlines(), 1)
+        if counted.search(line) and not line.lstrip().startswith("#")
+    ]
+
+    assert offenders == []
+
+
+@pytest.mark.parametrize(
+    ("help_text", "expected"),
+    [
+        ("  -c [cmd]   run given command on every RCore instance\n", ["-A", "-c", "aac", "-C"]),
+        ("  -c         count of changes\n", ["-A", "-C"]),
+    ],
+)
+def test_radiff2_is_only_given_commands_when_it_can_run_them(help_text, expected):
+    """In radare2 5.x "-c" takes no value, so "aac" would be read as a file name."""
+    diff_tools._radiff2_takes_commands.cache_clear()
+    completed = subprocess.CompletedProcess(["radiff2", "-h"], 1, stdout=help_text, stderr="")
+
+    with patch.object(diff_tools.subprocess, "run", return_value=completed):
+        command = diff_tools._code_diff_command("a", "b")
+    diff_tools._radiff2_takes_commands.cache_clear()
+
+    assert command == ["radiff2", *expected, "a", "b"]

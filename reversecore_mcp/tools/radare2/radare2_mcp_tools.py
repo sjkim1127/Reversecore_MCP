@@ -2212,7 +2212,7 @@ async def emulate_machine_code(
         "aei",  # Initialize ESIL VM
         "aeim",  # Initialize ESIL memory (stack)
         "aeip",  # Initialize program counter to current seek
-        f"aes {instructions}",  # Step through N instructions
+        f"{instructions}aes",  # Step N times ("aes N" misbehaves before radare2 6.2)
         "ar",  # Show all registers
     ]
 

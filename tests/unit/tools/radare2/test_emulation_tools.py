@@ -173,8 +173,8 @@ async def test_emulate_machine_code_default_instructions(
     )
 
     assert result.status == "success"
-    # Check that 'aes 50' was in the command
-    assert any("aes 50" in str(cmd) for cmd in executed_commands)
+    # Check that 50 steps were in the command
+    assert any("50aes" in str(cmd) for cmd in executed_commands)
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import asyncio
 import filecmp
 import os
 import re
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -89,14 +90,32 @@ def _parse_code_diff(output: str) -> list[dict[str, Any]]:
     return rows
 
 
+@lru_cache(maxsize=1)
+def _radiff2_takes_commands() -> bool:
+    """Tell whether this radiff2 has ``-c [cmd]``. In 5.x ``-c`` only counts changes."""
+    try:
+        help_text = subprocess.run(
+            ["radiff2", "-h"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,  # printing the help exits non-zero on some versions
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "-c [cmd]" in help_text
+
+
 def _code_diff_command(path_a: str | Path, path_b: str | Path) -> list[str]:
     """Return the radiff2 command that compares the functions of two binaries.
 
-    ``-A`` alone only finds functions that have a symbol. ``aac`` adds the
-    functions found by following calls, which is all a stripped binary has.
-    (-g is not used: it cannot report equality.)
+    A stripped binary has only the functions found by following calls. radare2 5.x
+    finds them with ``-A``; 6.x also needs ``aac``. (-g is not used: it cannot
+    report equality.)
     """
-    return ["radiff2", "-A", "-c", "aac", "-C", str(path_a), str(path_b)]
+    analysis = ["-A", "-c", "aac"] if _radiff2_takes_commands() else ["-A"]
+    return ["radiff2", *analysis, "-C", str(path_a), str(path_b)]
 
 
 def _files_identical(path_a: Path, path_b: Path) -> bool | None:
@@ -785,7 +804,8 @@ async def match_libraries(
                 r2_commands = [
                     f"zo {validated_sig_path}",
                     f"?e {_DIFF_MARKER}",
-                    "zj",
+                    # Not "zj": radare2 5.x prints invalid JSON for signatures with variables
+                    "z*",
                     f"?e {_DIFF_MARKER}",
                     "z/",
                     "fs sign;fj",
@@ -813,7 +833,8 @@ async def match_libraries(
             )
             load_error = is_flirt and bool(_FLIRT_ERROR.search(messages))
             if not is_flirt and len(chunks) == expected:
-                signatures_loaded = len(_parse_json_output(chunks[1]) or [])
+                # "z*" lists several "za <name> ..." lines for every signature
+                signatures_loaded = len(set(re.findall(r"^za (\S+) ", chunks[1], re.MULTILINE)))
                 load_error = not signatures_loaded
             if load_error or len(chunks) != expected:
                 return failure(
