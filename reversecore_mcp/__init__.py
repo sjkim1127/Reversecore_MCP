@@ -6,4 +6,4 @@ CLI tools and libraries, enabling AI agents to perform reverse engineering
 tasks through natural language commands.
 """
 
-__version__ = "3.2.1"
+__version__ = "3.3.0"

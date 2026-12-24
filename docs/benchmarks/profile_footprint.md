@@ -70,7 +70,7 @@ docker run -i --rm \
   -e REVERSECORE_WORKSPACE=/app/workspace \
   -e REVERSECORE_PROFILE=tiered \
   -e MCP_TRANSPORT=stdio \
-  ghcr.io/sjkim1127/reversecore_mcp:3.2.1
+  ghcr.io/sjkim1127/reversecore_mcp:3.3.0
 ```
 
 ### MCP Client Configuration (`claude_desktop_config.json`)
@@ -85,7 +85,7 @@ docker run -i --rm \
         "-e", "REVERSECORE_WORKSPACE=/app/workspace",
         "-e", "REVERSECORE_PROFILE=tiered",
         "-e", "MCP_TRANSPORT=stdio",
-        "ghcr.io/sjkim1127/reversecore_mcp:3.2.1"
+        "ghcr.io/sjkim1127/reversecore_mcp:3.3.0"
       ]
     }
   }

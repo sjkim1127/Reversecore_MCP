@@ -31,7 +31,7 @@ from reversecore_mcp import server
 # plus trace_execution's resource_limits parameter,
 # plus Crypto tools: scan_crypto_constants, extract_crypto_keys_dynamic.
 EXPECTED_TOOL_COUNT = 196
-EXPECTED_SCHEMA_SHA256 = "a40d05a1fb563881f97b443746f8a7613c1fb4ed5e0e00f88c500784c722ede6"
+EXPECTED_SCHEMA_SHA256 = "a8465b4b5fcaabedbec3237d1590e2c5c8f78d9bc2453835edb58117704bcca0"
 VALID_SCHEMA_SHA256S = {
     "6e867eb923220a64ffa8cb5742a0fe94f7ea0119c5311a8f0c6d576cf3e112e3",
     "9b49a0443713b4d140ccdc3cf131eb9c252fb8fe365e8331eba6dc59a8cfc31d",
@@ -41,6 +41,7 @@ VALID_SCHEMA_SHA256S = {
     "e8fcbdcebf2834ed77e3dd04b6ad5167504e4c1c46958bf831291c2987036611",
     "3ce420bbe5250b5fe5fe103ea3c5c1aff7428929b99ba2bd40d65c5f3ed520d7",
     "df1cfbe102bd650b68a84dfc6e17738bbe3382dcfa783c0e2ed1f2a89586ff46",
+    "a40d05a1fb563881f97b443746f8a7613c1fb4ed5e0e00f88c500784c722ede6",
     EXPECTED_SCHEMA_SHA256,
 }
 

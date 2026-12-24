@@ -9,7 +9,7 @@ This guide helps AI agents understand the codebase structure and be immediately 
 - **Language**: Python 3.10+
 - **Framework**: [FastMCP](https://github.com/jlowin/fastmcp) 2.13.1+
 - **Architecture**: Layered (Prompts → Tools → Core Infrastructure → External Tools)
-- **Test Coverage**: 85%+ with 3,800+ tests
+- **Test Coverage**: 85%+ with 5,100+ tests
 - **Key External Dependencies**: Radare2 (disassembly/emulation), YARA (detection)
 
 ## Quick Commands
