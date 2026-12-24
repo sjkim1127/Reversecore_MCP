@@ -1,6 +1,7 @@
 """Regression tests for the packaging, report, dashboard and benchmark follow-ups."""
 
 import glob
+import re
 import shutil
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -91,6 +92,16 @@ def test_tomli_is_declared_for_python_without_tomllib():
         assert tomli.marker.evaluate({"python_version": "3.10"})
         assert not tomli.marker.evaluate({"python_version": "3.11"})
         assert not tomli.specifier.contains("1.2.3")
+
+
+@pytest.mark.parametrize("name", ["r2pipe", "lief", "pefile", "yara-python"])
+def test_a_plain_install_provides_the_engines_of_the_default_server(name):
+    """``uvx reversecore-mcp`` installs no extras, and that is what setup registers."""
+    core = _requirements(_pyproject()["project"]["dependencies"])
+    locked = (ROOT / "requirements-core.txt").read_text(encoding="utf-8")
+
+    assert name in core
+    assert re.search(rf"^{name}==", locked, re.MULTILINE)
 
 
 def test_limits_is_declared_next_to_the_http_rate_limiter():

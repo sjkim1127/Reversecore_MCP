@@ -49,6 +49,14 @@ dependencies = [
     "msgspec>=0.21.1",
     "regex>=2024.11.6",
 
+    # Engines of the default server. A plain install (what `uvx` runs, and what
+    # reversecore-setup registers) has no extras.
+    "r2pipe>=1.9.8",
+    "lief>=0.17.6",
+    "pefile>=2023.0.0",
+    # No Python 3.14 wheels yet; do not force a source build there.
+    "yara-python>=4.5.4; python_version < '3.14'",
+
     # Core functionality dependencies
     "jinja2>=3.1.6",
     "async-lru>=2.0.0",
