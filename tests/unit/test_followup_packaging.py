@@ -1,6 +1,7 @@
 """Regression tests for the packaging, report, dashboard and benchmark follow-ups."""
 
 import glob
+import importlib
 import re
 import shutil
 from contextlib import asynccontextmanager
@@ -352,11 +353,13 @@ async def test_thresholds_are_refused_without_cve_results(stub_benchmarks, tmp_p
 class _FakeR2:
     def __init__(self, functions: list[dict]):
         self.functions = functions
+        self.commands: list[str] = []
 
     def cmd(self, command: str) -> str:
         return ""
 
     def cmdj(self, command: str):
+        self.commands.append(command)
         return self.functions if command == "aflj" else {}
 
 
@@ -366,7 +369,10 @@ def _use_fake_r2(monkeypatch, r2: _FakeR2) -> None:
         async def async_session(self, path):
             yield r2
 
-    monkeypatch.setattr("reversecore_mcp.core.container.get_r2_pool", Pool)
+    # As a string, "reversecore_mcp.core.container" resolves to the ServiceContainer
+    # instance the package re-exports, not to the module the adapter imports from.
+    module = importlib.import_module("reversecore_mcp.core.container")
+    monkeypatch.setattr(module, "get_r2_pool", Pool)
     monkeypatch.setattr(Radare2EngineAdapter, "is_available", AsyncMock(return_value=True))
 
 
@@ -374,10 +380,12 @@ def _use_fake_r2(monkeypatch, r2: _FakeR2) -> None:
 async def test_radare2_run_without_functions_is_an_error(monkeypatch, tmp_path):
     binary = tmp_path / "empty.bin"
     binary.write_bytes(b"\0" * 64)
-    _use_fake_r2(monkeypatch, _FakeR2([]))
+    r2 = _FakeR2([])
+    _use_fake_r2(monkeypatch, r2)
 
     result = await Radare2EngineAdapter().analyze(binary, expected_symbols=["main"])
 
+    assert "aflj" in r2.commands
     assert result.error_message and "no functions" in result.error_message
     assert result.symbols_recovery_rate_pct == 0.0
 

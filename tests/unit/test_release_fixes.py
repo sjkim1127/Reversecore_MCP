@@ -164,7 +164,8 @@ async def test_background_child_of_a_sample_is_reported(workspace_dir, patched_w
     # On Linux the process-group kill has already removed the child when the scan runs
     nothing_left = {"detected": False, "killed_pids": []}
     with patch.object(process_supervision, "_kill_survivors", return_value=nothing_left):
-        result = await trace_execution(str(sample), timeout=3)
+        # bwrap's PID namespace would take the child down before it could be seen
+        result = await trace_execution(str(sample), timeout=3, isolation_backend="host")
 
     assert result.status == "success", result.message
     assert result.data["timed_out"] or result.data["surviving_processes"]["detected"], result.data
