@@ -125,6 +125,9 @@ def run_symbolic_execution(
         else:
             state = project.factory.entry_state(args=args)
 
+        # Ways the hooked source explored less input than a real run can provide
+        input_limits: dict[str, str] = {}
+
         # Hook I/O source functions with SimProcedures when taint verification is requested
         norm_src = (source_api or "").lower()
         if check_taint and (norm_src in _BUFFER_SOURCES or norm_src in _ENV_SOURCES):
@@ -137,6 +140,9 @@ def run_symbolic_execution(
                         env_mem = self.state.heap.allocate(_SOURCE_BYTES)
                         self.state.memory.store(env_mem, sym_buf)
                         self.state.globals["taint_data"] = (sym_buf,)
+                        input_limits[norm_src] = (
+                            f"{norm_src} values longer than {_SOURCE_BYTES} bytes were not explored"
+                        )
                         return env_mem
 
                     args = (arg0, arg1, arg2)
@@ -144,6 +150,7 @@ def run_symbolic_execution(
                     size = 1
                     for index in size_indexes:
                         size *= self.state.solver.max_int(args[index])
+                    capped = not size_indexes or size > _SOURCE_BYTES
                     size = min(size, _SOURCE_BYTES) if size_indexes else _SOURCE_BYTES
                     buf_ptr = args[buffer_index]
                     # fgets keeps the last byte for the terminating NUL
@@ -155,6 +162,17 @@ def run_symbolic_execution(
                         self.state.globals["taint_data"] = (*seen, sym_buf)
                     if norm_src == "fgets" and size > 0:
                         self.state.memory.store(buf_ptr + max(length, 0), claripy.BVV(0, 8))
+
+                    # fgets reports its length through the data, so only a cap limits it
+                    if norm_src not in ("fgets", "gets"):
+                        input_limits[norm_src] = (
+                            f"{norm_src} always returned {size} bytes; "
+                            "shorter or longer reads were not explored"
+                        )
+                    elif capped:
+                        input_limits[norm_src] = (
+                            f"{norm_src} input longer than {_SOURCE_BYTES} bytes was not explored"
+                        )
 
                     if norm_src in ("fgets", "gets"):
                         return buf_ptr
@@ -354,7 +372,7 @@ def run_symbolic_execution(
                     source_addr,
                 )
 
-            gaps = _exploration_gaps(simgr)
+            gaps = _exploration_gaps(simgr) + list(input_limits.values())
             return {
                 "satisfiable": False,
                 # "unreachable" is a statement about the model below, not about every input

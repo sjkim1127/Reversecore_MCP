@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -432,3 +434,72 @@ def test_radiff2_is_only_given_commands_when_it_can_run_them(help_text, expected
     diff_tools._radiff2_takes_commands.cache_clear()
 
     assert command == ["radiff2", *expected, "a", "b"]
+
+
+# ---------------------------------------------------------------------------
+# symbolic execution must not claim more than its input model explored
+# ---------------------------------------------------------------------------
+
+_GUARDED_SINK = """
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+void sink(void) {{ system("id"); }}
+int main(void) {{ {body} sink(); return 0; }}
+"""
+
+
+def _explore_sink(tmp_path: Path, body: str, source_api: str) -> dict:
+    """Compile a program that calls sink() behind ``body`` and ask angr for a path to it."""
+    angr = pytest.importorskip("angr")
+    if not sys.platform.startswith("linux") or not shutil.which("gcc"):
+        pytest.skip("needs a Linux C toolchain")
+    source = tmp_path / "guard.c"
+    source.write_text(_GUARDED_SINK.format(body=body))
+    binary = tmp_path / "guard"
+    subprocess.run(
+        ["gcc", "-O0", "-fno-stack-protector", "-no-pie", "-o", str(binary), str(source)],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    symbol = angr.Project(str(binary), auto_load_libs=False).loader.find_symbol("sink")
+    worker = importlib.import_module("scripts.angr_worker")
+    return worker.run_symbolic_execution(
+        str(binary),
+        None,
+        symbol.rebased_addr,
+        source_api=source_api,
+        sink_api="system",
+        check_taint=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_api", "body"),
+    [
+        ("fread", "char h[128] = {0}; if (fread(h, sizeof h, 1, stdin) != 1) return 1;"),
+        ("read", "char b[64] = {0}; long n = read(0, b, 63); if (n <= 0 || n > 16) return 1;"),
+    ],
+)
+def test_a_modelled_read_length_is_not_proof_of_unreachability(tmp_path, source_api, body):
+    result = _explore_sink(tmp_path, body, source_api)
+
+    assert result["satisfiable"] is False, result
+    assert result["reachability"] == "not_found", result
+    assert result["exploration_complete"] is False
+    assert any(source_api in reason for reason in result["incomplete_reasons"]), result
+
+
+def test_a_sink_that_no_input_reaches_is_still_unreachable(tmp_path):
+    body = "volatile int off = 0; if (!off) return 1;"
+
+    result = _explore_sink(tmp_path, body, "read")
+
+    assert result["reachability"] == "unreachable", result
+
+
+def test_dormant_detector_does_not_advertise_a_hypothesis_it_rejects():
+    from reversecore_mcp.tools.malware.dormant_detector import dormant_detector
+
+    assert '"args"' not in (dormant_detector.__doc__ or "")
