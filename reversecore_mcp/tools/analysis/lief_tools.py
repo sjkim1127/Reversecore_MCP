@@ -7,13 +7,15 @@ from concurrent.futures.process import BrokenProcessPool
 from itertools import islice
 from typing import Any, cast
 
-# Use high-performance JSON implementation (3-5x faster)
 from reversecore_mcp.core import json_utils as json
 from reversecore_mcp.core.config import get_config
 from reversecore_mcp.core.decorators import log_execution
 from reversecore_mcp.core.error_handling import handle_tool_errors
 from reversecore_mcp.core.metrics import track_metrics
 from reversecore_mcp.core.next_tool_hints import build_lief_hints, finalize_hints
+
+# Use high-performance JSON implementation (3-5x faster)
+from reversecore_mcp.core.process_pool import isolated_process_pool
 from reversecore_mcp.core.result import ToolResult, failure, success
 from reversecore_mcp.core.security import validate_file_path
 from reversecore_mcp.tools.analysis.die_tools import (
@@ -69,7 +71,7 @@ def _get_lief_pool() -> concurrent.futures.ProcessPoolExecutor:
     global _lief_pool
     with _lief_pool_lock:
         if _lief_pool is None:
-            _lief_pool = concurrent.futures.ProcessPoolExecutor(max_workers=1)
+            _lief_pool = isolated_process_pool()
         return _lief_pool
 
 
